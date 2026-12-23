@@ -65,6 +65,7 @@ export interface VoiceSettings {
   geminiLiveModel: string;
   geminiLiveVoice: string;
   autoListenAfterReply: boolean;
+  wakeWordEnabled: boolean;
   bargeInEnabled: boolean;
   speechLang: string;
 }

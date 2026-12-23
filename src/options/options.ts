@@ -24,6 +24,7 @@ const ttsRateInput = $<HTMLInputElement>('ttsRateInput');
 const ttsRateVal = $('ttsRateVal');
 const openaiTtsVoiceSelect = $<HTMLSelectElement>('openaiTtsVoiceSelect');
 const geminiLiveModelInput = $<HTMLInputElement>('geminiLiveModelInput');
+const wakeWordInput = $<HTMLInputElement>('wakeWordInput');
 const bargeInInput = $<HTMLInputElement>('bargeInInput');
 const grantMicBtn = $<HTMLButtonElement>('grantMicBtn');
 
@@ -138,6 +139,7 @@ function renderAll(): void {
   ttsRateVal.textContent = settings.voice.ttsRate.toFixed(2);
   openaiTtsVoiceSelect.value = settings.voice.openaiTtsVoice;
   geminiLiveModelInput.value = settings.voice.geminiLiveModel;
+  wakeWordInput.checked = settings.voice.wakeWordEnabled;
   bargeInInput.checked = settings.voice.bargeInEnabled;
 
   confPayment.checked = settings.safety.confirmCategories.payment;
@@ -239,6 +241,10 @@ function bindEvents(): void {
   });
   geminiLiveModelInput.addEventListener('input', () => {
     settings.voice.geminiLiveModel = geminiLiveModelInput.value.trim();
+    scheduleSave();
+  });
+  wakeWordInput.addEventListener('change', () => {
+    settings.voice.wakeWordEnabled = wakeWordInput.checked;
     scheduleSave();
   });
   bargeInInput.addEventListener('change', () => {

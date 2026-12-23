@@ -73,6 +73,9 @@ export function mergeSettings(raw: unknown): VectraSettings {
     if (typeof raw.voice.autoListenAfterReply === 'boolean') {
       voice.autoListenAfterReply = raw.voice.autoListenAfterReply;
     }
+    if (typeof raw.voice.wakeWordEnabled === 'boolean') {
+      voice.wakeWordEnabled = raw.voice.wakeWordEnabled;
+    }
     if (typeof raw.voice.bargeInEnabled === 'boolean') {
       voice.bargeInEnabled = raw.voice.bargeInEnabled;
     }

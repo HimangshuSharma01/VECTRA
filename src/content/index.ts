@@ -31,7 +31,6 @@ if (!window.__VECTRA_LOADED__) {
   let doubleEscEnabled = true;
   let pauseOnOverride = true;
   let lastEscTime = 0;
-  let lastMousePos: { x: number; y: number } | null = null;
 
   const voice = new ContentVoiceEngine({
     onInterim: (text) => {
@@ -93,7 +92,7 @@ if (!window.__VECTRA_LOADED__) {
   window.addEventListener(
     'keydown',
     (ev) => {
-      if (ev.key === 'Escape' && doubleEscEnabled) {
+      if (ev.isTrusted && ev.key === 'Escape' && doubleEscEnabled) {
         const now = performance.now();
         if (now - lastEscTime < 520) {
           lastEscTime = 0;
@@ -128,31 +127,8 @@ if (!window.__VECTRA_LOADED__) {
     true
   );
 
-  // Human mouse override detector while Drive mode is actively executing
-  window.addEventListener(
-    'mousemove',
-    (ev) => {
-      if (!pauseOnOverride || !ev.isTrusted) return;
-      if (currentState?.status !== 'acting' || wasRecentAgentAction(650)) {
-        lastMousePos = { x: ev.clientX, y: ev.clientY };
-        return;
-      }
-      if (lastMousePos) {
-        const dist = Math.hypot(ev.clientX - lastMousePos.x, ev.clientY - lastMousePos.y);
-        if (dist > 70) {
-          lastMousePos = { x: ev.clientX, y: ev.clientY };
-          safeSend({
-            type: 'VECTRA_USER_OVERRIDE',
-            reason: 'Paused — you moved the mouse.',
-          });
-        }
-      } else {
-        lastMousePos = { x: ev.clientX, y: ev.clientY };
-      }
-    },
-    true
-  );
-
+  // Only pause Drive mode on intentional user interaction (clicking or typing on the page),
+  // never on passive mouse movement / hovering so glancing at the screen doesn't interrupt tasks.
   window.addEventListener(
     'mousedown',
     (ev) => {

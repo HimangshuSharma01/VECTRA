@@ -18,13 +18,14 @@ Talk or type to your browser. VECTRA observes the active tab through a **hybrid 
   - OpenRouter, DeepSeek, **Ollama (Local)**, **LM Studio**, and **Custom OpenAI-compatible** endpoints
   - Built-in **Test Connection** button with latency measurement.
 - **Voice Pipeline**:
+  - Opt-in hands-free **Wake Word** (`"Hey Vectra"` / `"Hi Vectra"`) via the Side Panel `Wake` pill (supports both two-step Siri-style listening with a chime and one-shot commands while the Side Panel is open).
   - Continuous **Web Speech API** STT running inside the Side Panel origin (one-time mic permission for all websites, 2.2s silence grace timer, tap mic again to send early, voice stop phrases).
   - Optional **OpenAI Whisper STT + OpenAI TTS** and opt-in **Gemini Live Full-Duplex** WebSocket audio.
   - Audio replies (TTS) default to **off** (silent chat mode); toggle anytime with the header Speaker icon.
 - **Safety & Privacy Guardrails**:
   - Pre-capture privacy masking over password, credit-card, OTP, and custom CSS selector fields (including open Shadow DOMs & same-origin iframes), plus `[REDACTED]` DOM values and secret pattern scrubbing.
   - Confirmation gates for payments, deletes, sending messages/emails/forms (including Enter-to-send on messaging sites), auth changes, file transfers, and optional cross-domain navigation.
-  - Human-override auto-pause on real mouse/keyboard input (`isTrusted`), **double-`Escape` hard kill-switch**, editable domain blocklist, and **DOM-only** mode.
+  - Human-override auto-pause on intentional click or typing (`isTrusted`, passive mouse hover won't interrupt), **double-`Escape` hard kill-switch**, editable domain blocklist, and **DOM-only** mode.
 
 ## Build & Load in Chrome
 
@@ -54,7 +55,7 @@ Then select **Ollama (Local)** in VECTRA Settings and click **Test Connection**.
 ```bash
 npm run check
 cd dist
-zip -r ../vectra-v1.0.0.zip . -x "*.map"
+zip -r ../vectra-v1.1.0.zip . -x "*.map"
 ```
 
 ## Keyboard Shortcuts

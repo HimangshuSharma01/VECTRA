@@ -105,6 +105,26 @@ html, body {
 .mode-btn.active,
 .mode-btn.guide.active { background: #ffffff; color: #000000; }
 
+.wake-pill {
+  border: 1px solid var(--border);
+  background: #0d0d0d;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 4px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 140ms ease;
+}
+.wake-pill:hover { border-color: rgba(255, 255, 255, 0.45); color: #ffffff; }
+.wake-pill.active {
+  background: #ffffff;
+  border-color: #ffffff;
+  color: #000000;
+  box-shadow: 0 0 12px rgba(255, 255, 255, 0.35);
+}
+
 .provider-select {
   flex: 1;
   min-width: 0;

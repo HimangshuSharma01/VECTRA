@@ -202,6 +202,20 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
       }
 
       await new Promise((r) => setTimeout(r, 80));
+      // If clicking a navigation link while a search combobox/input stays focused (e.g. YouTube SPA),
+      // dismiss the lingering autocomplete popup so it doesn't cover the new content.
+      if (el.closest('a[href]')) {
+        const active = document.activeElement;
+        if (
+          active instanceof HTMLElement &&
+          active !== el &&
+          (active instanceof HTMLInputElement || active.getAttribute('role') === 'combobox')
+        ) {
+          markAgentAction();
+          dispatchKeyCombo(active, 'Escape');
+          active.blur();
+        }
+      }
       const afterLabel = el.isConnected ? summarizeEl(el) : beforeLabel;
       const verb = action.type === 'double_click' ? 'Double-clicked' : 'Clicked';
       const stateChange =
@@ -262,6 +276,13 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
             } catch {
               // ignore if no submit handler/constraint
             }
+          }
+          // Dismiss autocomplete / search suggestion dropdowns on SPAs (YouTube, Google, Amazon, etc.)
+          await new Promise((r) => setTimeout(r, 80));
+          if (el.isConnected) {
+            markAgentAction();
+            dispatchKeyCombo(el, 'Escape');
+            el.blur();
           }
         }
         return {

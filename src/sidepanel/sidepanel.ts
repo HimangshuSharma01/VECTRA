@@ -1,5 +1,7 @@
 import { ContentVoiceEngine } from '../content/voice';
+import { WakeWordEngine } from '../content/wakeword';
 import { PROVIDER_ORDER, PROVIDER_PRESETS } from '../shared/providers';
+import { updateSettings } from '../shared/storage';
 import type { ExtMessage, VectraSettings, ProviderId, SessionState } from '../shared/types';
 
 const headerOrb = document.getElementById('headerOrb') as HTMLDivElement;
@@ -13,6 +15,7 @@ const clearBtn = document.getElementById('clearBtn') as HTMLButtonElement;
 const settingsBtn = document.getElementById('settingsBtn') as HTMLButtonElement;
 const driveModeBtn = document.getElementById('driveModeBtn') as HTMLButtonElement;
 const guideModeBtn = document.getElementById('guideModeBtn') as HTMLButtonElement;
+const wakeToggleBtn = document.getElementById('wakeToggleBtn') as HTMLButtonElement;
 const providerSelect = document.getElementById('providerSelect') as HTMLSelectElement;
 const stepBadge = document.getElementById('stepBadge') as HTMLSpanElement;
 const keyBanner = document.getElementById('keyBanner') as HTMLDivElement;
@@ -38,6 +41,57 @@ const privacyPill = document.getElementById('privacyPill') as HTMLSpanElement;
 let currentState: SessionState | null = null;
 let currentSettings: VectraSettings | null = null;
 let lastTranscriptSignature = '';
+let wakeListeningActive = false;
+
+const wakeWord = new WakeWordEngine({
+  onWake: (trailingCommand) => {
+    const cmd = trailingCommand.trim();
+    if (cmd) {
+      // One-shot: "Hey Vectra, open YouTube" runs immediately then resumes wake-word listening
+      if (/^(stop|cancel|halt|pause)$/i.test(cmd.replace(/[.!?,]/g, ''))) {
+        void chrome.runtime.sendMessage({ type: 'VECTRA_STOP', reason: 'Stopped by voice.' });
+      } else {
+        void chrome.runtime.sendMessage({ type: 'VECTRA_RUN_PROMPT', text: cmd, source: 'voice' });
+      }
+      wakeWord.resume();
+      return;
+    }
+    // Two-step Siri style: "Hey Vectra" -> chime -> actively listen for the command
+    if (currentSettings?.voice) {
+      sidePanelVoice.configure({
+        lang: currentSettings.voice.speechLang,
+        ttsRate: currentSettings.voice.ttsRate,
+        ttsVoice: currentSettings.voice.ttsVoice,
+        bargeIn: currentSettings.voice.bargeInEnabled,
+      });
+    }
+    sidePanelVoice.start();
+  },
+  onStatus: (listening, error) => {
+    wakeListeningActive = listening;
+    wakeToggleBtn.classList.toggle('active', wakeWord.isEnabled());
+    if (error === 'not-allowed') {
+      void chrome.runtime.sendMessage({ type: 'VECTRA_OPEN_MIC_PERMISSION' });
+      void chrome.runtime.sendMessage({
+        type: 'VECTRA_VOICE_STATE',
+        isVoiceActive: false,
+        isSpeaking: false,
+        error: 'Click "Allow Microphone" once in the opened tab, then turn Wake back on.',
+      });
+      void updateSettings((s) => ({ ...s, voice: { ...s.voice, wakeWordEnabled: false } }));
+    } else if (error) {
+      void chrome.runtime.sendMessage({
+        type: 'VECTRA_VOICE_STATE',
+        isVoiceActive: false,
+        isSpeaking: false,
+        error,
+      });
+    }
+    if (currentState && currentState.status === 'idle') {
+      statusText.textContent = listening ? 'Say "Hey Vectra"' : 'Ready';
+    }
+  },
+});
 
 // Run Web Speech API inside the Side Panel (extension origin chrome-extension://<id>)
 // so Chrome asks for mic permission ONCE globally instead of on every website!
@@ -49,6 +103,9 @@ const sidePanelVoice = new ContentVoiceEngine({
     void chrome.runtime.sendMessage({ type: 'VECTRA_VOICE_FINAL', text });
   },
   onState: (isVoiceActive, isSpeaking, error) => {
+    if (!isVoiceActive) {
+      wakeWord.resume();
+    }
     if (error && /not-allowed|permission denied/i.test(error)) {
       void chrome.runtime.sendMessage({ type: 'VECTRA_OPEN_MIC_PERMISSION' });
       void chrome.runtime.sendMessage({
@@ -95,7 +152,11 @@ function render(state: SessionState, settings?: VectraSettings | null): void {
     stopped: 'Stopped',
     error: 'Error',
   };
-  statusText.textContent = statusLabels[state.status] ?? state.status;
+  statusText.textContent =
+    state.status === 'idle' && wakeListeningActive
+      ? 'Say "Hey Vectra"'
+      : (statusLabels[state.status] ?? state.status);
+  wakeToggleBtn.classList.toggle('active', wakeWord.isEnabled());
   ttsToggleBtn.classList.toggle('active', state.ttsEnabled);
   ttsToggleBtn.title = state.ttsEnabled
     ? 'Voice replies ON — click to mute (chat only)'
@@ -230,6 +291,8 @@ async function hydrate(): Promise<void> {
         ttsVoice: res.settings.voice.ttsVoice,
         bargeIn: res.settings.voice.bargeInEnabled,
       });
+      wakeWord.configure({ lang: res.settings.voice.speechLang });
+      wakeWord.setEnabled(Boolean(res.settings.voice.wakeWordEnabled));
     }
     render(res.state, res.settings ?? null);
   }
@@ -250,10 +313,13 @@ chrome.runtime.onMessage.addListener((msg: ExtMessage) => {
         ttsVoice: mergedSettings.voice.ttsVoice,
         bargeIn: mergedSettings.voice.bargeInEnabled,
       });
+      wakeWord.configure({ lang: mergedSettings.voice.speechLang });
+      wakeWord.setEnabled(Boolean(mergedSettings.voice.wakeWordEnabled));
     }
     render(msg.state, mergedSettings);
   } else if (msg.type === 'SIDEPANEL_VOICE_CONTROL') {
     if (msg.command === 'start') {
+      wakeWord.pause();
       if (currentSettings?.voice) {
         sidePanelVoice.configure({
           lang: currentSettings.voice.speechLang,
@@ -265,6 +331,7 @@ chrome.runtime.onMessage.addListener((msg: ExtMessage) => {
       sidePanelVoice.start();
     } else {
       sidePanelVoice.stop();
+      wakeWord.resume();
     }
   }
 });
@@ -311,6 +378,18 @@ driveModeBtn.addEventListener('click', () => {
 guideModeBtn.addEventListener('click', () => {
   void chrome.runtime.sendMessage({ type: 'VECTRA_SET_MODE', mode: 'guide' });
 });
+wakeToggleBtn.addEventListener('click', async () => {
+  const next = !wakeWord.isEnabled();
+  const updated = await updateSettings((s) => ({
+    ...s,
+    voice: { ...s.voice, wakeWordEnabled: next },
+  }));
+  currentSettings = updated;
+  wakeWord.configure({ lang: updated.voice.speechLang });
+  wakeWord.setEnabled(next);
+  wakeToggleBtn.classList.toggle('active', next);
+  void chrome.runtime.sendMessage({ type: 'VECTRA_SETTINGS_UPDATED' });
+});
 providerSelect.addEventListener('change', () => {
   const provider = providerSelect.value as ProviderId;
   void chrome.runtime.sendMessage({ type: 'VECTRA_SET_PROVIDER', provider }).then(() => hydrate());
@@ -321,7 +400,9 @@ micBtn.addEventListener('click', () => {
   if (sttEngine === 'webspeech') {
     if (sidePanelVoice.isActive() || currentState?.isVoiceActive) {
       sidePanelVoice.stop();
+      wakeWord.resume();
     } else {
+      wakeWord.pause();
       if (currentSettings?.voice) {
         sidePanelVoice.configure({
           lang: currentSettings.voice.speechLang,
