@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>VECTRA Settings</title>
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <div class="page">
+      <header class="hero">
+        <div class="hero-left">
+          <img src="icons/icon48.png" width="44" height="44" alt="VECTRA" />
+          <div>
+            <h1>VECTRA</h1>
+            <p>Virtual Execution, Control &amp; Task Reasoning Agent — 100% local Chrome extension (keys stay in your browser and are sent only to your chosen provider).</p>
+          </div>
+        </div>
+        <div class="save-badge" id="saveBadge">All changes saved</div>
+      </header>
+
+      <section class="card">
+        <h2>AI Provider & Model (BYOM)</h2>
+        <div class="provider-grid" id="providerGrid"></div>
+
+        <div class="form-grid" id="providerEditor">
+          <label class="field span-2">
+            <span id="providerNote" class="note-box"></span>
+          </label>
+          <label class="field">
+            <span>API Key <a id="keyHelpLink" target="_blank" rel="noreferrer">Get key</a></span>
+            <div class="inline-row">
+              <input id="apiKeyInput" type="password" placeholder="sk-..." autocomplete="off" />
+              <button type="button" class="btn-ghost" id="toggleKeyBtn">Show</button>
+            </div>
+          </label>
+          <label class="field">
+            <span>Base URL</span>
+            <input id="baseUrlInput" type="url" placeholder="https://api.openai.com/v1" />
+          </label>
+          <label class="field">
+            <span>Model Preset</span>
+            <select id="modelPresetSelect"></select>
+          </label>
+          <label class="field">
+            <span>Model ID (customizable)</span>
+            <input id="modelIdInput" type="text" placeholder="gpt-4o-mini" />
+          </label>
+          <label class="checkbox-row span-2">
+            <input id="supportsVisionInput" type="checkbox" />
+            <span>Model supports vision (screenshots). Uncheck for fast text-only DOM Set-of-Marks mode.</span>
+          </label>
+          <div class="action-row span-2">
+            <button type="button" class="btn-primary" id="testConnBtn">Test Connection</button>
+            <span id="testResult" class="test-result"></span>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Voice (STT & TTS)</h2>
+        <div class="form-grid">
+          <label class="field">
+            <span>Speech-to-Text Engine</span>
+            <select id="sttEngineSelect">
+              <option value="webspeech">Browser Web Speech API (Free, zero key)</option>
+              <option value="whisper">OpenAI Whisper API (Works in all browsers)</option>
+              <option value="gemini-live">Gemini Live Full-Duplex Audio (Opt-in barge-in)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Text-to-Speech Engine</span>
+            <select id="ttsEngineSelect">
+              <option value="browser">Browser Speech Synthesis (Free, instant)</option>
+              <option value="openai">OpenAI TTS (Uses OpenAI key)</option>
+              <option value="off">Off (captions only)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Speech Language</span>
+            <input id="speechLangInput" type="text" placeholder="en-US" />
+          </label>
+          <label class="field">
+            <span>TTS Speed (<span id="ttsRateVal">1.05</span>x)</span>
+            <input id="ttsRateInput" type="range" min="0.6" max="1.8" step="0.05" />
+          </label>
+          <label class="field">
+            <span>OpenAI TTS Voice</span>
+            <select id="openaiTtsVoiceSelect">
+              <option value="coral">coral</option>
+              <option value="alloy">alloy</option>
+              <option value="ash">ash</option>
+              <option value="ballad">ballad</option>
+              <option value="echo">echo</option>
+              <option value="fable">fable</option>
+              <option value="nova">nova</option>
+              <option value="onyx">onyx</option>
+              <option value="sage">sage</option>
+              <option value="shimmer">shimmer</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Gemini Live Model (opt-in)</span>
+            <input id="geminiLiveModelInput" type="text" />
+          </label>
+          <label class="checkbox-row span-2">
+            <input id="bargeInInput" type="checkbox" />
+            <span>Enable barge-in (speaking or clicking interrupts the agent's voice immediately)</span>
+          </label>
+          <div class="action-row span-2">
+            <button type="button" class="btn-ghost" id="grantMicBtn">Enable Extension Microphone Permission</button>
+            <span class="hint">Needed once for Whisper or Gemini Live background audio.</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Safety & Privacy Guardrails</h2>
+        <div class="form-grid">
+          <div class="span-2">
+            <div class="sub-label">Ask for confirmation before:</div>
+            <div class="check-grid">
+              <label class="checkbox-row"><input type="checkbox" id="confPayment" /> <span>Payments, checkout & purchases</span></label>
+              <label class="checkbox-row"><input type="checkbox" id="confDelete" /> <span>Deletes, removals & account closing</span></label>
+              <label class="checkbox-row"><input type="checkbox" id="confSubmit" /> <span>Sending emails, posts & form submits</span></label>
+              <label class="checkbox-row"><input type="checkbox" id="confAuth" /> <span>Password, logout & API key actions</span></label>
+              <label class="checkbox-row"><input type="checkbox" id="confFile" /> <span>File uploads & downloads</span></label>
+              <label class="checkbox-row"><input type="checkbox" id="confExtNav" /> <span>Navigating to external domains</span></label>
+            </div>
+          </div>
+
+          <label class="checkbox-row span-2">
+            <input type="checkbox" id="maskPasswordsInput" />
+            <span>Mask password, credit-card, OTP & sensitive fields before screenshots (and redact values from DOM)</span>
+          </label>
+          <label class="checkbox-row span-2">
+            <input type="checkbox" id="domOnlyModeInput" />
+            <span>DOM-only privacy mode (never send screenshots to any AI provider)</span>
+          </label>
+          <label class="checkbox-row span-2">
+            <input type="checkbox" id="pauseOverrideInput" />
+            <span>Pause immediately when I move my mouse, click, or type during Drive mode</span>
+          </label>
+          <label class="checkbox-row span-2">
+            <input type="checkbox" id="doubleEscInput" />
+            <span>Double-tap Escape kill-switch on any webpage</span>
+          </label>
+
+          <label class="field span-2">
+            <span>Blocked Domains (one pattern per line, supports <code>*.example.com</code>)</span>
+            <textarea id="blocklistInput" rows="4"></textarea>
+          </label>
+          <label class="field span-2">
+            <span>Custom Privacy CSS Selectors to Mask (one per line)</span>
+            <textarea id="customSelectorsInput" rows="2" placeholder=".account-balance, #secret-token"></textarea>
+          </label>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Agent Tuning & Shortcuts</h2>
+        <div class="form-grid">
+          <label class="field">
+            <span>Max Steps per Task</span>
+            <input id="maxStepsInput" type="number" min="1" max="50" />
+          </label>
+          <label class="field">
+            <span>Step Delay (ms)</span>
+            <input id="stepDelayInput" type="number" min="100" max="4000" step="50" />
+          </label>
+          <label class="field">
+            <span>Screenshot Mode</span>
+            <select id="screenshotModeSelect">
+              <option value="auto">Auto (when model supports vision)</option>
+              <option value="always">Always include screenshot</option>
+              <option value="never">Never (DOM only)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Screenshot Max Width (px)</span>
+            <input id="maxWidthInput" type="number" min="640" max="1920" step="80" />
+          </label>
+          <label class="checkbox-row span-2">
+            <input id="showSomInput" type="checkbox" />
+            <span>Show Set-of-Marks numbered boxes inside screenshots sent to the model</span>
+          </label>
+          <label class="checkbox-row span-2">
+            <input id="streamActionsInput" type="checkbox" />
+            <span>Stream & execute action lines immediately (Freefall low-latency style)</span>
+          </label>
+          <label class="checkbox-row span-2">
+            <input id="autoOpenOverlayInput" type="checkbox" />
+            <span>Show floating capsule automatically on every page load</span>
+          </label>
+          <label class="field span-2">
+            <span>Custom System Instructions (optional)</span>
+            <textarea id="customPromptInput" rows="3" placeholder="e.g. Prefer concise answers. Always use Guide mode for banking/admin pages."></textarea>
+          </label>
+        </div>
+        <div class="shortcuts-list">
+          <span><kbd>Alt+Shift+D</kbd> Toggle floating capsule</span>
+          <span><kbd>Alt+Shift+Space</kbd> Toggle voice</span>
+          <span><kbd>Alt+Shift+S</kbd> Open side panel</span>
+          <span><kbd>Alt+Shift+X</kbd> Stop agent</span>
+          <span><kbd>Esc</kbd> × 2 Hard kill-switch</span>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Backup & Reset</h2>
+        <div class="action-row">
+          <button type="button" class="btn-ghost" id="exportNoKeysBtn">Export Settings (no API keys)</button>
+          <button type="button" class="btn-ghost" id="exportWithKeysBtn">Export Settings (with keys)</button>
+          <label class="btn-ghost file-label">
+            Import JSON
+            <input type="file" id="importInput" accept="application/json" hidden />
+          </label>
+          <button type="button" class="btn-danger" id="resetBtn">Reset Defaults</button>
+        </div>
+      </section>
+    </div>
+    <script type="module" src="options.js"></script>
+  </body>
+</html>

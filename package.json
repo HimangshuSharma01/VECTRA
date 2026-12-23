@@ -1,0 +1,22 @@
+{
+  "name": "vectra",
+  "version": "1.0.0",
+  "description": "VECTRA — Virtual Execution, Control & Task Reasoning Agent (Chrome MV3 extension).",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "icons": "node scripts/gen-icons.mjs",
+    "build": "node build.mjs",
+    "watch": "node build.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests-dist/*.test.mjs",
+    "build:test": "node build.mjs --tests",
+    "check": "npm run typecheck && npm run build && npm run build:test && npm run test"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.305",
+    "@types/node": "^22.13.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

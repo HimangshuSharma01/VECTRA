@@ -1,0 +1,390 @@
+import type { ExtMessage, OffscreenEvent } from '../shared/types';
+
+function emit(event: OffscreenEvent): void {
+  chrome.runtime.sendMessage({ type: 'OFFSCREEN_EVENT', event }).catch(() => {});
+}
+
+// ── OpenAI TTS Audio Playback ────────────────────────────────────────────────
+let currentAudio: HTMLAudioElement | null = null;
+let currentAudioUrl: string | null = null;
+
+function stopTtsAudio(): void {
+  if (currentAudio) {
+    currentAudio.pause();
+    currentAudio.src = '';
+    currentAudio = null;
+  }
+  if (currentAudioUrl) {
+    URL.revokeObjectURL(currentAudioUrl);
+    currentAudioUrl = null;
+  }
+  stopGeminiPlaybackQueue();
+}
+
+async function speakOpenAi(opts: {
+  text: string;
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+  voice: string;
+}): Promise<void> {
+  stopTtsAudio();
+  const base = opts.baseUrl.replace(/\/+$/, '');
+  try {
+    emit({ kind: 'tts_started' });
+    const resp = await fetch(`${base}/audio/speech`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${opts.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: opts.model || 'gpt-4o-mini-tts',
+        voice: opts.voice || 'coral',
+        input: opts.text,
+        response_format: 'mp3',
+      }),
+    });
+    if (!resp.ok) {
+      throw new Error(`OpenAI TTS HTTP ${resp.status}`);
+    }
+    const blob = await resp.blob();
+    currentAudioUrl = URL.createObjectURL(blob);
+    currentAudio = new Audio(currentAudioUrl);
+    currentAudio.onended = () => {
+      stopTtsAudio();
+      emit({ kind: 'tts_ended' });
+    };
+    currentAudio.onerror = () => {
+      stopTtsAudio();
+      emit({ kind: 'tts_error', error: 'Audio playback error' });
+    };
+    await currentAudio.play();
+  } catch (err) {
+    stopTtsAudio();
+    emit({ kind: 'tts_error', error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+// ── Whisper STT Recording ────────────────────────────────────────────────────
+let whisperRecorder: MediaRecorder | null = null;
+let whisperStream: MediaStream | null = null;
+let whisperChunks: Blob[] = [];
+let whisperConfig: { apiKey: string; baseUrl: string; model: string; lang?: string } | null = null;
+
+async function startWhisper(cfg: { apiKey: string; baseUrl: string; model: string; lang?: string }): Promise<void> {
+  stopWhisper();
+  whisperConfig = cfg;
+  whisperChunks = [];
+  try {
+    whisperStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    whisperRecorder = new MediaRecorder(whisperStream, { mimeType: 'audio/webm' });
+    whisperRecorder.ondataavailable = (e) => {
+      if (e.data.size > 0) whisperChunks.push(e.data);
+    };
+    whisperRecorder.onstop = async () => {
+      const chunks = whisperChunks;
+      whisperChunks = [];
+      const localCfg = whisperConfig;
+      releaseWhisperStream();
+      if (!localCfg || chunks.length === 0) {
+        emit({ kind: 'whisper_stopped' });
+        return;
+      }
+      const blob = new Blob(chunks, { type: 'audio/webm' });
+      const fd = new FormData();
+      fd.append('file', blob, 'speech.webm');
+      fd.append('model', localCfg.model || 'whisper-1');
+      if (localCfg.lang) fd.append('language', localCfg.lang.split('-')[0] ?? 'en');
+      try {
+        const base = localCfg.baseUrl.replace(/\/+$/, '');
+        const resp = await fetch(`${base}/audio/transcriptions`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${localCfg.apiKey}` },
+          body: fd,
+        });
+        if (!resp.ok) throw new Error(`Whisper HTTP ${resp.status}`);
+        const json = (await resp.json()) as { text?: string };
+        emit({ kind: 'whisper_transcript', text: (json.text ?? '').trim() });
+      } catch (err) {
+        emit({ kind: 'whisper_error', error: err instanceof Error ? err.message : String(err) });
+      }
+    };
+    whisperRecorder.start();
+    emit({ kind: 'whisper_started' });
+  } catch (err) {
+    releaseWhisperStream();
+    emit({ kind: 'whisper_error', error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+function releaseWhisperStream(): void {
+  if (whisperStream) {
+    for (const track of whisperStream.getTracks()) track.stop();
+    whisperStream = null;
+  }
+}
+
+function stopWhisper(): void {
+  if (whisperRecorder && whisperRecorder.state !== 'inactive') {
+    whisperRecorder.stop();
+  } else {
+    releaseWhisperStream();
+  }
+  whisperRecorder = null;
+}
+
+// ── Gemini Live Full-Duplex Audio WebSocket ──────────────────────────────────
+let liveWs: WebSocket | null = null;
+let liveMicStream: MediaStream | null = null;
+let liveAudioCtx: AudioContext | null = null;
+let liveProcessor: ScriptProcessorNode | null = null;
+let playbackCtx: AudioContext | null = null;
+let nextPlayTime = 0;
+let activeSources: AudioBufferSourceNode[] = [];
+
+function stopGeminiPlaybackQueue(): void {
+  for (const src of activeSources) {
+    try {
+      src.stop();
+    } catch {
+      // ignore
+    }
+  }
+  activeSources = [];
+  if (playbackCtx) {
+    nextPlayTime = playbackCtx.currentTime;
+  }
+}
+
+function playPcm24k(base64Pcm: string): void {
+  if (!playbackCtx) {
+    playbackCtx = new AudioContext({ sampleRate: 24000 });
+    nextPlayTime = playbackCtx.currentTime;
+  }
+  const binary = atob(base64Pcm);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  const int16 = new Int16Array(bytes.buffer);
+  const float32 = new Float32Array(int16.length);
+  for (let i = 0; i < int16.length; i++) float32[i] = (int16[i] ?? 0) / 32768;
+
+  const buffer = playbackCtx.createBuffer(1, float32.length, 24000);
+  buffer.copyToChannel(float32, 0);
+  const src = playbackCtx.createBufferSource();
+  src.buffer = buffer;
+  src.connect(playbackCtx.destination);
+  const startAt = Math.max(nextPlayTime, playbackCtx.currentTime + 0.02);
+  src.start(startAt);
+  nextPlayTime = startAt + buffer.duration;
+  activeSources.push(src);
+  src.onended = () => {
+    activeSources = activeSources.filter((s) => s !== src);
+  };
+}
+
+function float32ToPcm16Base64(samples: Float32Array): string {
+  const pcm = new Int16Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i] ?? 0));
+    pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  const bytes = new Uint8Array(pcm.buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i] ?? 0);
+  return btoa(binary);
+}
+
+async function startGeminiLive(opts: {
+  apiKey: string;
+  model: string;
+  voiceName: string;
+  systemInstruction: string;
+}): Promise<void> {
+  stopGeminiLive();
+  try {
+    liveMicStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch (err) {
+    emit({ kind: 'gemini_error', error: err instanceof Error ? err.message : String(err) });
+    return;
+  }
+
+  const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(
+    opts.apiKey
+  )}`;
+  const ws = new WebSocket(wsUrl);
+  liveWs = ws;
+
+  ws.onopen = () => {
+    const modelPath = opts.model.startsWith('models/') ? opts.model : `models/${opts.model}`;
+    ws.send(
+      JSON.stringify({
+        setup: {
+          model: modelPath,
+          generationConfig: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: { prebuiltVoiceConfig: { voiceName: opts.voiceName || 'Puck' } },
+            },
+          },
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          systemInstruction: {
+            parts: [{ text: opts.systemInstruction }],
+          },
+        },
+      })
+    );
+
+    // Stream 16kHz PCM mic input
+    liveAudioCtx = new AudioContext({ sampleRate: 16000 });
+    const src = liveAudioCtx.createMediaStreamSource(liveMicStream!);
+    liveProcessor = liveAudioCtx.createScriptProcessor(2048, 1, 1);
+    liveProcessor.onaudioprocess = (ev) => {
+      if (!liveWs || liveWs.readyState !== WebSocket.OPEN) return;
+      const input = ev.inputBuffer.getChannelData(0);
+      liveWs.send(
+        JSON.stringify({
+          realtimeInput: {
+            mediaChunks: [
+              {
+                mimeType: 'audio/pcm;rate=16000',
+                data: float32ToPcm16Base64(input),
+              },
+            ],
+          },
+        })
+      );
+    };
+    src.connect(liveProcessor);
+    liveProcessor.connect(liveAudioCtx.destination);
+    emit({ kind: 'gemini_connected' });
+  };
+
+  ws.onmessage = async (ev) => {
+    try {
+      const text = typeof ev.data === 'string' ? ev.data : await (ev.data as Blob).text();
+      const msg = JSON.parse(text) as {
+        serverContent?: {
+          interrupted?: boolean;
+          inputTranscription?: { text?: string };
+          outputTranscription?: { text?: string };
+          modelTurn?: { parts?: Array<{ inlineData?: { mimeType?: string; data?: string } }> };
+        };
+      };
+      const sc = msg.serverContent;
+      if (!sc) return;
+      if (sc.interrupted) {
+        stopGeminiPlaybackQueue();
+        emit({ kind: 'gemini_interrupted' });
+      }
+      if (sc.inputTranscription?.text) {
+        emit({ kind: 'gemini_transcript_in', text: sc.inputTranscription.text });
+      }
+      if (sc.outputTranscription?.text) {
+        emit({ kind: 'gemini_transcript_out', text: sc.outputTranscription.text });
+      }
+      const parts = sc.modelTurn?.parts;
+      if (Array.isArray(parts)) {
+        for (const p of parts) {
+          if (p.inlineData?.data && (p.inlineData.mimeType ?? '').includes('audio/pcm')) {
+            playPcm24k(p.inlineData.data);
+          }
+        }
+      }
+    } catch {
+      // ignore malformed frame
+    }
+  };
+
+  ws.onerror = () => {
+    emit({ kind: 'gemini_error', error: 'Gemini Live WebSocket error. Check your API key & model ID.' });
+  };
+  ws.onclose = (ev) => {
+    if (liveWs === ws) {
+      cleanupGeminiLive();
+      emit({
+        kind: 'gemini_disconnected',
+        reason: ev.reason ? `Gemini Live closed: ${ev.reason}` : undefined,
+      });
+    }
+  };
+}
+
+function cleanupGeminiLive(): void {
+  stopGeminiPlaybackQueue();
+  if (liveProcessor) {
+    liveProcessor.disconnect();
+    liveProcessor = null;
+  }
+  if (liveAudioCtx) {
+    void liveAudioCtx.close();
+    liveAudioCtx = null;
+  }
+  if (liveMicStream) {
+    for (const track of liveMicStream.getTracks()) track.stop();
+    liveMicStream = null;
+  }
+  liveWs = null;
+}
+
+function stopGeminiLive(): void {
+  if (liveWs) {
+    const ws = liveWs;
+    liveWs = null;
+    try {
+      ws.close();
+    } catch {
+      // ignore
+    }
+  }
+  cleanupGeminiLive();
+}
+
+chrome.runtime.onMessage.addListener((msg: ExtMessage) => {
+  switch (msg.type) {
+    case 'OFFSCREEN_START_WHISPER':
+      void startWhisper(msg);
+      break;
+    case 'OFFSCREEN_STOP_WHISPER':
+      stopWhisper();
+      break;
+    case 'OFFSCREEN_SPEAK_OPENAI':
+      void speakOpenAi(msg);
+      break;
+    case 'OFFSCREEN_STOP_AUDIO':
+      stopTtsAudio();
+      break;
+    case 'OFFSCREEN_START_GEMINI_LIVE':
+      void startGeminiLive(msg);
+      break;
+    case 'OFFSCREEN_STOP_GEMINI_LIVE':
+      stopGeminiLive();
+      break;
+    case 'OFFSCREEN_GEMINI_SEND_FRAME':
+      if (liveWs && liveWs.readyState === WebSocket.OPEN) {
+        liveWs.send(
+          JSON.stringify({
+            realtimeInput: {
+              mediaChunks: [{ mimeType: 'image/jpeg', data: msg.jpegBase64 }],
+            },
+          })
+        );
+      }
+      break;
+    case 'OFFSCREEN_GEMINI_SEND_TEXT':
+      if (liveWs && liveWs.readyState === WebSocket.OPEN) {
+        liveWs.send(
+          JSON.stringify({
+            clientContent: {
+              turns: [{ role: 'user', parts: [{ text: msg.text }] }],
+              turnComplete: true,
+            },
+          })
+        );
+      }
+      break;
+  }
+});

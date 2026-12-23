@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>VECTRA</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="header">
+        <div class="brand">
+          <div class="orb" id="headerOrb" data-status="idle"></div>
+          <div>
+            <div class="brand-name">VECTRA</div>
+            <div class="status-text" id="statusText">Ready</div>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button class="icon-btn" id="ttsToggleBtn" title="Toggle voice replies (chat only when muted)">
+            <svg id="ttsIconOn" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+            </svg>
+            <svg id="ttsIconOff" class="hidden" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>
+            </svg>
+          </button>
+          <button class="icon-btn" id="toggleOverlayBtn" title="Show/hide floating page capsule">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <rect x="3" y="4" width="18" height="7" rx="3.5"/><path d="M5 17h14"/>
+            </svg>
+          </button>
+          <button class="icon-btn" id="previewBtn" title="Preview masked screen capture">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="12" cy="12" r="3"/>
+            </svg>
+          </button>
+          <button class="icon-btn" id="clearBtn" title="Clear transcript">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/>
+            </svg>
+          </button>
+          <button class="icon-btn" id="settingsBtn" title="Settings (API keys, voice, safety)">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="toolbar">
+        <div class="mode-switch" role="group" aria-label="Execution mode">
+          <button class="mode-btn active" id="driveModeBtn">Drive</button>
+          <button class="mode-btn guide" id="guideModeBtn">Guide</button>
+        </div>
+        <select class="provider-select" id="providerSelect" title="Active AI provider"></select>
+        <span class="step-badge hidden" id="stepBadge"></span>
+      </div>
+
+      <div class="key-banner hidden" id="keyBanner">
+        <span id="keyBannerText">Add an API key (or pick local Ollama) to start.</span>
+        <button class="mini-cta" id="openSettingsCta">Configure</button>
+      </div>
+
+      <div class="preview-card hidden" id="previewCard">
+        <div class="preview-head">
+          <span id="previewMeta">Masked capture preview</span>
+          <button class="text-btn" id="closePreviewBtn">Close</button>
+        </div>
+        <img id="previewImg" alt="Masked tab screenshot" />
+      </div>
+
+      <div class="confirm-slot hidden" id="confirmSlot"></div>
+
+      <main class="timeline" id="timeline">
+        <div class="empty-state" id="emptyState">
+          <div class="empty-orb"></div>
+          <h2>Talk or type to control this tab</h2>
+          <p>
+            <strong>Drive</strong> clicks, types, scrolls, and navigates for you.<br />
+            <strong>Guide</strong> points with arrows, highlights, and notes without clicking.
+          </p>
+          <div class="chips" id="quickChips">
+            <button class="chip" data-mode="guide" data-prompt="Guide me through the main controls on this page using highlights and step numbers.">Guide me around this page</button>
+            <button class="chip" data-mode="drive" data-prompt="Summarize what is visible on this page and point out the most important button.">Summarize this page</button>
+            <button class="chip" data-mode="drive" data-prompt="Find the search bar and wait for what I want to search.">Find the search bar</button>
+            <button class="chip" data-mode="drive" data-prompt="Scroll down slowly and tell me what sections are on this page.">Scan page sections</button>
+          </div>
+          <div class="shortcut-hint">Double-tap <kbd>Esc</kbd> anytime to hard-stop</div>
+        </div>
+      </main>
+
+      <footer class="composer">
+        <div class="interim-bar hidden" id="interimBar"></div>
+        <form class="composer-row" id="promptForm">
+          <button class="mic-btn" type="button" id="micBtn" title="Start/stop voice (Alt+Shift+Space)">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
+              <rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 17v4"/>
+            </svg>
+          </button>
+          <textarea
+            id="promptInput"
+            rows="1"
+            placeholder="Tell VECTRA what to do or show..."
+          ></textarea>
+          <button class="stop-btn hidden" type="button" id="stopBtn" title="Stop agent (Esc×2)">Stop</button>
+          <button class="send-btn" type="submit" id="sendBtn" title="Send command">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M5 12h14M13 5l7 7-7 7"/>
+            </svg>
+          </button>
+        </form>
+        <div class="footer-meta">
+          <span id="modelMeta">openai · gpt-4o-mini</span>
+          <button class="text-btn hidden" id="clearAnnBtn">Clear guides</button>
+          <span class="privacy-pill" id="privacyPill" title="Password & payment fields are masked before capture">Protected</span>
+        </div>
+      </footer>
+    </div>
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>

@@ -1,0 +1,368 @@
+export type AgentMode = 'drive' | 'guide';
+
+export type AgentStatus =
+  | 'idle'
+  | 'listening'
+  | 'thinking'
+  | 'acting'
+  | 'guiding'
+  | 'awaiting_confirm'
+  | 'paused'
+  | 'stopped'
+  | 'error';
+
+export type ProviderId =
+  | 'openai'
+  | 'anthropic'
+  | 'gemini'
+  | 'openrouter'
+  | 'deepseek'
+  | 'ollama'
+  | 'lmstudio'
+  | 'custom';
+
+export type ApiStyle = 'openai' | 'anthropic' | 'gemini';
+
+export type SttEngine = 'webspeech' | 'whisper' | 'gemini-live';
+export type TtsEngine = 'browser' | 'openai' | 'off';
+
+export type ActionRiskCategory =
+  | 'payment'
+  | 'delete'
+  | 'submit_message'
+  | 'auth_sensitive'
+  | 'file_transfer'
+  | 'external_nav';
+
+export interface ProviderPreset {
+  id: ProviderId;
+  name: string;
+  apiStyle: ApiStyle;
+  baseUrl: string;
+  requiresKey: boolean;
+  defaultModel: string;
+  models: Array<{ id: string; label: string; vision: boolean }>;
+  keyPlaceholder: string;
+  keyHelpUrl?: string;
+  note?: string;
+}
+
+export interface ProviderConfig {
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+  supportsVision: boolean;
+}
+
+export interface VoiceSettings {
+  sttEngine: SttEngine;
+  ttsEngine: TtsEngine;
+  ttsVoice: string;
+  ttsRate: number;
+  openaiTtsVoice: 'alloy' | 'ash' | 'ballad' | 'coral' | 'echo' | 'fable' | 'nova' | 'onyx' | 'sage' | 'shimmer';
+  openaiTtsModel: string;
+  whisperModel: string;
+  geminiLiveModel: string;
+  geminiLiveVoice: string;
+  autoListenAfterReply: boolean;
+  bargeInEnabled: boolean;
+  speechLang: string;
+}
+
+export interface SafetySettings {
+  confirmCategories: Record<ActionRiskCategory, boolean>;
+  maskPasswords: boolean;
+  maskCustomSelectors: string[];
+  domainBlocklist: string[];
+  pauseOnUserOverride: boolean;
+  domOnlyMode: boolean;
+  doubleEscKillSwitch: boolean;
+}
+
+export interface AgentTuning {
+  maxSteps: number;
+  stepDelayMs: number;
+  screenshotMode: 'auto' | 'always' | 'never';
+  screenshotMaxWidth: number;
+  screenshotQuality: number;
+  showSetOfMarks: boolean;
+  streamActions: boolean;
+  autoOpenOverlay: boolean;
+  temperature: number;
+}
+
+export interface VectraSettings {
+  activeProvider: ProviderId;
+  providers: Record<ProviderId, ProviderConfig>;
+  mode: AgentMode;
+  voice: VoiceSettings;
+  safety: SafetySettings;
+  tuning: AgentTuning;
+  customSystemPrompt: string;
+}
+
+export interface ElementRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface DomElementInfo {
+  id: number;
+  tag: string;
+  role?: string;
+  type?: string;
+  text: string;
+  ariaLabel?: string;
+  placeholder?: string;
+  name?: string;
+  href?: string;
+  value?: string;
+  checked?: boolean;
+  disabled?: boolean;
+  editable?: boolean;
+  sensitive?: boolean;
+  inIframe?: boolean;
+  inNav?: boolean;
+  rect: ElementRect;
+}
+
+export interface TabInfoSummary {
+  id: number;
+  title: string;
+  url: string;
+  active: boolean;
+}
+
+export interface DomSnapshot {
+  url: string;
+  title: string;
+  origin: string;
+  viewport: {
+    width: number;
+    height: number;
+    scrollX: number;
+    scrollY: number;
+    scrollHeight: number;
+    scrollWidth: number;
+  };
+  elements: DomElementInfo[];
+  pageTextExcerpt: string;
+  maskedCount: number;
+  timestamp: number;
+}
+
+export type AgentAction =
+  | { type: 'say'; text: string }
+  | { type: 'click'; id?: number; x?: number; y?: number; button?: 'left' | 'right'; reason?: string }
+  | { type: 'double_click'; id?: number; x?: number; y?: number; reason?: string }
+  | {
+      type: 'type';
+      id?: number;
+      x?: number;
+      y?: number;
+      text: string;
+      clear?: boolean;
+      pressEnter?: boolean;
+      reason?: string;
+    }
+  | { type: 'select'; id: number; value: string; reason?: string }
+  | { type: 'hover'; id?: number; x?: number; y?: number; reason?: string }
+  | {
+      type: 'scroll';
+      direction: 'up' | 'down' | 'left' | 'right' | 'top' | 'bottom';
+      amount?: number;
+      id?: number;
+      reason?: string;
+    }
+  | {
+      type: 'press';
+      key: string;
+      modifiers?: Array<'ctrl' | 'shift' | 'alt' | 'meta'>;
+      reason?: string;
+    }
+  | { type: 'navigate'; url: string; reason?: string }
+  | { type: 'go_back'; reason?: string }
+  | { type: 'go_forward'; reason?: string }
+  | { type: 'reload'; reason?: string }
+  | { type: 'new_tab'; url?: string; reason?: string }
+  | { type: 'switch_tab'; tabId: number; reason?: string }
+  | { type: 'close_tab'; tabId?: number; reason?: string }
+  | { type: 'wait'; ms?: number; reason?: string }
+  | {
+      type: 'highlight';
+      id?: number;
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+      label?: string;
+      step?: number;
+      color?: string;
+    }
+  | {
+      type: 'arrow';
+      id?: number;
+      x?: number;
+      y?: number;
+      fromSide?: 'top' | 'bottom' | 'left' | 'right';
+      label?: string;
+      step?: number;
+    }
+  | { type: 'annotate'; id?: number; x?: number; y?: number; text: string; step?: number }
+  | { type: 'clear_annotations' }
+  | { type: 'ask_user'; question: string }
+  | { type: 'done'; summary: string };
+
+export interface RiskAssessment {
+  requiresConfirm: boolean;
+  category?: ActionRiskCategory;
+  reason?: string;
+  targetSummary?: string;
+}
+
+export interface ConfirmRequest {
+  id: string;
+  action: AgentAction;
+  category: ActionRiskCategory;
+  reason: string;
+  targetSummary: string;
+  url: string;
+  createdAt: number;
+}
+
+export interface TranscriptEntry {
+  id: string;
+  role: 'user' | 'assistant' | 'action' | 'system' | 'confirm';
+  text: string;
+  timestamp: number;
+  status?: 'ok' | 'error' | 'pending' | 'denied' | 'info';
+  actionType?: AgentAction['type'];
+  riskCategory?: ActionRiskCategory;
+  tabUrl?: string;
+}
+
+export interface SessionState {
+  status: AgentStatus;
+  mode: AgentMode;
+  activeTabId: number | null;
+  activeUrl: string;
+  caption: string;
+  interimTranscript: string;
+  pendingConfirm: ConfirmRequest | null;
+  step: number;
+  maxSteps: number;
+  overlayVisible: boolean;
+  lastError: string | null;
+  isVoiceActive: boolean;
+  isSpeaking: boolean;
+  ttsEnabled: boolean;
+  annotationsCount: number;
+  transcript: TranscriptEntry[];
+  activeProvider: ProviderId;
+  activeModel: string;
+  lastScreenshotDataUrl?: string | null;
+}
+
+export interface LlmMessage {
+  role: 'system' | 'user' | 'assistant';
+  text: string;
+  imageDataUrl?: string;
+}
+
+export interface ActionExecResult {
+  ok: boolean;
+  message: string;
+  targetText?: string;
+  targetHref?: string;
+  rect?: ElementRect;
+}
+
+// Runtime messages across extension contexts
+export type ExtMessage =
+  // UI / Content -> Background
+  | { type: 'VECTRA_GET_STATE' }
+  | { type: 'VECTRA_RUN_PROMPT'; text: string; mode?: AgentMode; source?: 'text' | 'voice' }
+  | { type: 'VECTRA_STOP'; reason?: string }
+  | { type: 'VECTRA_PAUSE'; reason?: string }
+  | { type: 'VECTRA_RESUME' }
+  | { type: 'VECTRA_SET_MODE'; mode: AgentMode }
+  | { type: 'VECTRA_TOGGLE_OVERLAY'; visible?: boolean }
+  | { type: 'VECTRA_OPEN_SIDEPANEL' }
+  | { type: 'VECTRA_OPEN_OPTIONS' }
+  | { type: 'VECTRA_OPEN_MIC_PERMISSION' }
+  | { type: 'VECTRA_CLEAR_HISTORY' }
+  | { type: 'VECTRA_CLEAR_ANNOTATIONS' }
+  | { type: 'VECTRA_CONFIRM_RESPONSE'; confirmId: string; decision: 'allow' | 'deny' | 'stop' }
+  | { type: 'VECTRA_SET_PROVIDER'; provider: ProviderId; model?: string }
+  | { type: 'VECTRA_TEST_CONNECTION'; provider: ProviderId; config: ProviderConfig }
+  | { type: 'VECTRA_VOICE_START' }
+  | { type: 'VECTRA_VOICE_STOP' }
+  | { type: 'VECTRA_VOICE_INTERIM'; text: string }
+  | { type: 'VECTRA_VOICE_FINAL'; text: string }
+  | { type: 'VECTRA_VOICE_STATE'; isVoiceActive: boolean; isSpeaking?: boolean; error?: string }
+  | { type: 'VECTRA_SPEAK'; text: string; interrupt?: boolean }
+  | { type: 'VECTRA_STOP_SPEAKING' }
+  | { type: 'VECTRA_SET_TTS'; enabled: boolean }
+  | { type: 'VECTRA_SETTINGS_UPDATED' }
+  | { type: 'VECTRA_CAPTURE_PREVIEW' }
+  | { type: 'VECTRA_PING_CONTENT' }
+  | { type: 'VECTRA_USER_OVERRIDE'; reason: string }
+  // Background -> Content
+  | { type: 'CONTENT_STATE_SYNC'; state: SessionState; settings?: Partial<VectraSettings> }
+  | { type: 'CONTENT_SET_OVERLAY'; visible: boolean }
+  | { type: 'CONTENT_FOCUS_INPUT' }
+  | { type: 'CONTENT_SNAPSHOT'; showMarks: boolean; maskPasswords: boolean; customSelectors: string[] }
+  | { type: 'CONTENT_MASK_SENSITIVE'; maskPasswords: boolean; customSelectors: string[]; showMarks: boolean }
+  | { type: 'CONTENT_UNMASK_SENSITIVE' }
+  | { type: 'CONTENT_EXEC_ACTION'; action: AgentAction; mode: AgentMode }
+  | { type: 'CONTENT_CLEAR_ANNOTATIONS' }
+  | { type: 'CONTENT_VOICE_CONTROL'; command: 'start' | 'stop' }
+  | { type: 'SIDEPANEL_VOICE_CONTROL'; command: 'start' | 'stop' }
+  | { type: 'CONTENT_TOAST'; text: string; tone?: 'info' | 'warn' | 'error' | 'ok' }
+  // Offscreen relay
+  | {
+      type: 'OFFSCREEN_START_WHISPER';
+      apiKey: string;
+      baseUrl: string;
+      model: string;
+      lang?: string;
+    }
+  | { type: 'OFFSCREEN_STOP_WHISPER' }
+  | {
+      type: 'OFFSCREEN_START_GEMINI_LIVE';
+      apiKey: string;
+      model: string;
+      voiceName: string;
+      systemInstruction: string;
+    }
+  | { type: 'OFFSCREEN_STOP_GEMINI_LIVE' }
+  | { type: 'OFFSCREEN_GEMINI_SEND_TEXT'; text: string }
+  | { type: 'OFFSCREEN_GEMINI_SEND_FRAME'; jpegBase64: string }
+  | {
+      type: 'OFFSCREEN_SPEAK_OPENAI';
+      text: string;
+      apiKey: string;
+      baseUrl: string;
+      model: string;
+      voice: string;
+    }
+  | { type: 'OFFSCREEN_STOP_AUDIO' }
+  | { type: 'OFFSCREEN_EVENT'; event: OffscreenEvent };
+
+export type OffscreenEvent =
+  | { kind: 'whisper_started' }
+  | { kind: 'whisper_stopped' }
+  | { kind: 'whisper_transcript'; text: string }
+  | { kind: 'whisper_error'; error: string }
+  | { kind: 'tts_started' }
+  | { kind: 'tts_ended' }
+  | { kind: 'tts_error'; error: string }
+  | { kind: 'gemini_connected' }
+  | { kind: 'gemini_disconnected'; reason?: string }
+  | { kind: 'gemini_transcript_in'; text: string }
+  | { kind: 'gemini_transcript_out'; text: string }
+  | { kind: 'gemini_interrupted' }
+  | { kind: 'gemini_action'; raw: string }
+  | { kind: 'gemini_error'; error: string };

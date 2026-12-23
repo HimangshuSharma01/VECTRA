@@ -1,0 +1,393 @@
+import { createDefaultSettings, PROVIDER_ORDER, PROVIDER_PRESETS } from '../shared/providers';
+import { exportSettingsJson, loadSettings, mergeSettings, saveSettings } from '../shared/storage';
+import type { VectraSettings, ProviderId } from '../shared/types';
+
+const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
+
+const saveBadge = $('saveBadge');
+const providerGrid = $('providerGrid');
+const providerNote = $('providerNote');
+const keyHelpLink = $<HTMLAnchorElement>('keyHelpLink');
+const apiKeyInput = $<HTMLInputElement>('apiKeyInput');
+const toggleKeyBtn = $<HTMLButtonElement>('toggleKeyBtn');
+const baseUrlInput = $<HTMLInputElement>('baseUrlInput');
+const modelPresetSelect = $<HTMLSelectElement>('modelPresetSelect');
+const modelIdInput = $<HTMLInputElement>('modelIdInput');
+const supportsVisionInput = $<HTMLInputElement>('supportsVisionInput');
+const testConnBtn = $<HTMLButtonElement>('testConnBtn');
+const testResult = $('testResult');
+
+const sttEngineSelect = $<HTMLSelectElement>('sttEngineSelect');
+const ttsEngineSelect = $<HTMLSelectElement>('ttsEngineSelect');
+const speechLangInput = $<HTMLInputElement>('speechLangInput');
+const ttsRateInput = $<HTMLInputElement>('ttsRateInput');
+const ttsRateVal = $('ttsRateVal');
+const openaiTtsVoiceSelect = $<HTMLSelectElement>('openaiTtsVoiceSelect');
+const geminiLiveModelInput = $<HTMLInputElement>('geminiLiveModelInput');
+const bargeInInput = $<HTMLInputElement>('bargeInInput');
+const grantMicBtn = $<HTMLButtonElement>('grantMicBtn');
+
+const confPayment = $<HTMLInputElement>('confPayment');
+const confDelete = $<HTMLInputElement>('confDelete');
+const confSubmit = $<HTMLInputElement>('confSubmit');
+const confAuth = $<HTMLInputElement>('confAuth');
+const confFile = $<HTMLInputElement>('confFile');
+const confExtNav = $<HTMLInputElement>('confExtNav');
+const maskPasswordsInput = $<HTMLInputElement>('maskPasswordsInput');
+const domOnlyModeInput = $<HTMLInputElement>('domOnlyModeInput');
+const pauseOverrideInput = $<HTMLInputElement>('pauseOverrideInput');
+const doubleEscInput = $<HTMLInputElement>('doubleEscInput');
+const blocklistInput = $<HTMLTextAreaElement>('blocklistInput');
+const customSelectorsInput = $<HTMLTextAreaElement>('customSelectorsInput');
+
+const maxStepsInput = $<HTMLInputElement>('maxStepsInput');
+const stepDelayInput = $<HTMLInputElement>('stepDelayInput');
+const screenshotModeSelect = $<HTMLSelectElement>('screenshotModeSelect');
+const maxWidthInput = $<HTMLInputElement>('maxWidthInput');
+const showSomInput = $<HTMLInputElement>('showSomInput');
+const streamActionsInput = $<HTMLInputElement>('streamActionsInput');
+const autoOpenOverlayInput = $<HTMLInputElement>('autoOpenOverlayInput');
+const customPromptInput = $<HTMLTextAreaElement>('customPromptInput');
+
+const exportNoKeysBtn = $<HTMLButtonElement>('exportNoKeysBtn');
+const exportWithKeysBtn = $<HTMLButtonElement>('exportWithKeysBtn');
+const importInput = $<HTMLInputElement>('importInput');
+const resetBtn = $<HTMLButtonElement>('resetBtn');
+
+let settings: VectraSettings = createDefaultSettings();
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleSave(): void {
+  saveBadge.className = 'save-badge saving';
+  saveBadge.textContent = 'Saving...';
+  if (saveTimer) clearTimeout(saveTimer);
+  saveTimer = setTimeout(async () => {
+    await saveSettings(settings);
+    void chrome.runtime.sendMessage({ type: 'VECTRA_SETTINGS_UPDATED' });
+    saveBadge.className = 'save-badge';
+    saveBadge.textContent = 'All changes saved';
+  }, 220);
+}
+
+function renderProviderGrid(): void {
+  providerGrid.innerHTML = '';
+  for (const id of PROVIDER_ORDER) {
+    const preset = PROVIDER_PRESETS[id];
+    const cfg = settings.providers[id];
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = `p-card${settings.activeProvider === id ? ' active' : ''}`;
+    const hasKey = !preset.requiresKey || Boolean(cfg.apiKey.trim());
+    card.innerHTML = `
+      <div class="p-name">${preset.name}</div>
+      <div class="p-sub">${preset.requiresKey ? (hasKey ? 'Key saved' : 'No key yet') : 'Local / no key'}</div>
+    `;
+    card.addEventListener('click', () => {
+      settings.activeProvider = id;
+      renderProviderGrid();
+      renderProviderEditor();
+      scheduleSave();
+    });
+    providerGrid.appendChild(card);
+  }
+}
+
+function renderProviderEditor(): void {
+  const id: ProviderId = settings.activeProvider;
+  const preset = PROVIDER_PRESETS[id];
+  const cfg = settings.providers[id];
+
+  providerNote.textContent = preset.note ?? `${preset.name} direct browser integration.`;
+  if (preset.keyHelpUrl) {
+    keyHelpLink.href = preset.keyHelpUrl;
+    keyHelpLink.style.display = 'inline';
+  } else {
+    keyHelpLink.style.display = 'none';
+  }
+  apiKeyInput.placeholder = preset.keyPlaceholder;
+  apiKeyInput.value = cfg.apiKey;
+  baseUrlInput.value = cfg.baseUrl;
+  modelIdInput.value = cfg.model;
+  supportsVisionInput.checked = cfg.supportsVision;
+
+  modelPresetSelect.innerHTML = '';
+  for (const m of preset.models) {
+    const opt = document.createElement('option');
+    opt.value = m.id;
+    opt.textContent = m.label;
+    modelPresetSelect.appendChild(opt);
+  }
+  const customOpt = document.createElement('option');
+  customOpt.value = '__custom__';
+  customOpt.textContent = 'Custom model ID...';
+  modelPresetSelect.appendChild(customOpt);
+
+  modelPresetSelect.value = preset.models.some((m) => m.id === cfg.model) ? cfg.model : '__custom__';
+  testResult.className = 'test-result';
+  testResult.textContent = '';
+}
+
+function renderAll(): void {
+  renderProviderGrid();
+  renderProviderEditor();
+
+  sttEngineSelect.value = settings.voice.sttEngine;
+  ttsEngineSelect.value = settings.voice.ttsEngine;
+  speechLangInput.value = settings.voice.speechLang;
+  ttsRateInput.value = String(settings.voice.ttsRate);
+  ttsRateVal.textContent = settings.voice.ttsRate.toFixed(2);
+  openaiTtsVoiceSelect.value = settings.voice.openaiTtsVoice;
+  geminiLiveModelInput.value = settings.voice.geminiLiveModel;
+  bargeInInput.checked = settings.voice.bargeInEnabled;
+
+  confPayment.checked = settings.safety.confirmCategories.payment;
+  confDelete.checked = settings.safety.confirmCategories.delete;
+  confSubmit.checked = settings.safety.confirmCategories.submit_message;
+  confAuth.checked = settings.safety.confirmCategories.auth_sensitive;
+  confFile.checked = settings.safety.confirmCategories.file_transfer;
+  confExtNav.checked = settings.safety.confirmCategories.external_nav;
+  maskPasswordsInput.checked = settings.safety.maskPasswords;
+  domOnlyModeInput.checked = settings.safety.domOnlyMode;
+  pauseOverrideInput.checked = settings.safety.pauseOnUserOverride;
+  doubleEscInput.checked = settings.safety.doubleEscKillSwitch;
+  blocklistInput.value = settings.safety.domainBlocklist.join('\n');
+  customSelectorsInput.value = settings.safety.maskCustomSelectors.join('\n');
+
+  maxStepsInput.value = String(settings.tuning.maxSteps);
+  stepDelayInput.value = String(settings.tuning.stepDelayMs);
+  screenshotModeSelect.value = settings.tuning.screenshotMode;
+  maxWidthInput.value = String(settings.tuning.screenshotMaxWidth);
+  showSomInput.checked = settings.tuning.showSetOfMarks;
+  streamActionsInput.checked = settings.tuning.streamActions;
+  autoOpenOverlayInput.checked = settings.tuning.autoOpenOverlay;
+  customPromptInput.value = settings.customSystemPrompt;
+}
+
+function bindEvents(): void {
+  toggleKeyBtn.addEventListener('click', () => {
+    const isPw = apiKeyInput.type === 'password';
+    apiKeyInput.type = isPw ? 'text' : 'password';
+    toggleKeyBtn.textContent = isPw ? 'Hide' : 'Show';
+  });
+  apiKeyInput.addEventListener('input', () => {
+    settings.providers[settings.activeProvider].apiKey = apiKeyInput.value.trim();
+    renderProviderGrid();
+    scheduleSave();
+  });
+  baseUrlInput.addEventListener('input', () => {
+    settings.providers[settings.activeProvider].baseUrl = baseUrlInput.value.trim();
+    scheduleSave();
+  });
+  modelPresetSelect.addEventListener('change', () => {
+    if (modelPresetSelect.value === '__custom__') return;
+    const preset = PROVIDER_PRESETS[settings.activeProvider];
+    const entry = preset.models.find((m) => m.id === modelPresetSelect.value);
+    settings.providers[settings.activeProvider].model = modelPresetSelect.value;
+    modelIdInput.value = modelPresetSelect.value;
+    if (entry) {
+      settings.providers[settings.activeProvider].supportsVision = entry.vision;
+      supportsVisionInput.checked = entry.vision;
+    }
+    scheduleSave();
+  });
+  modelIdInput.addEventListener('input', () => {
+    settings.providers[settings.activeProvider].model = modelIdInput.value.trim();
+    scheduleSave();
+  });
+  supportsVisionInput.addEventListener('change', () => {
+    settings.providers[settings.activeProvider].supportsVision = supportsVisionInput.checked;
+    scheduleSave();
+  });
+
+  testConnBtn.addEventListener('click', async () => {
+    testConnBtn.disabled = true;
+    testResult.className = 'test-result';
+    testResult.textContent = 'Testing connection...';
+    const res = (await chrome.runtime.sendMessage({
+      type: 'VECTRA_TEST_CONNECTION',
+      provider: settings.activeProvider,
+      config: settings.providers[settings.activeProvider],
+    })) as { ok: boolean; message: string } | undefined;
+    testConnBtn.disabled = false;
+    testResult.className = `test-result ${res?.ok ? 'ok' : 'err'}`;
+    testResult.textContent = res?.message ?? 'No response from background worker';
+  });
+
+  // Voice
+  sttEngineSelect.addEventListener('change', () => {
+    settings.voice.sttEngine = sttEngineSelect.value as VectraSettings['voice']['sttEngine'];
+    scheduleSave();
+  });
+  ttsEngineSelect.addEventListener('change', () => {
+    settings.voice.ttsEngine = ttsEngineSelect.value as VectraSettings['voice']['ttsEngine'];
+    scheduleSave();
+  });
+  speechLangInput.addEventListener('input', () => {
+    settings.voice.speechLang = speechLangInput.value.trim() || 'en-US';
+    scheduleSave();
+  });
+  ttsRateInput.addEventListener('input', () => {
+    const val = parseFloat(ttsRateInput.value);
+    settings.voice.ttsRate = val;
+    ttsRateVal.textContent = val.toFixed(2);
+    scheduleSave();
+  });
+  openaiTtsVoiceSelect.addEventListener('change', () => {
+    settings.voice.openaiTtsVoice =
+      openaiTtsVoiceSelect.value as VectraSettings['voice']['openaiTtsVoice'];
+    scheduleSave();
+  });
+  geminiLiveModelInput.addEventListener('input', () => {
+    settings.voice.geminiLiveModel = geminiLiveModelInput.value.trim();
+    scheduleSave();
+  });
+  bargeInInput.addEventListener('change', () => {
+    settings.voice.bargeInEnabled = bargeInInput.checked;
+    scheduleSave();
+  });
+  grantMicBtn.addEventListener('click', () => {
+    void chrome.runtime.sendMessage({ type: 'VECTRA_OPEN_MIC_PERMISSION' });
+  });
+
+  // Safety
+  confPayment.addEventListener('change', () => {
+    settings.safety.confirmCategories.payment = confPayment.checked;
+    scheduleSave();
+  });
+  confDelete.addEventListener('change', () => {
+    settings.safety.confirmCategories.delete = confDelete.checked;
+    scheduleSave();
+  });
+  confSubmit.addEventListener('change', () => {
+    settings.safety.confirmCategories.submit_message = confSubmit.checked;
+    scheduleSave();
+  });
+  confAuth.addEventListener('change', () => {
+    settings.safety.confirmCategories.auth_sensitive = confAuth.checked;
+    scheduleSave();
+  });
+  confFile.addEventListener('change', () => {
+    settings.safety.confirmCategories.file_transfer = confFile.checked;
+    scheduleSave();
+  });
+  confExtNav.addEventListener('change', () => {
+    settings.safety.confirmCategories.external_nav = confExtNav.checked;
+    scheduleSave();
+  });
+  maskPasswordsInput.addEventListener('change', () => {
+    settings.safety.maskPasswords = maskPasswordsInput.checked;
+    scheduleSave();
+  });
+  domOnlyModeInput.addEventListener('change', () => {
+    settings.safety.domOnlyMode = domOnlyModeInput.checked;
+    scheduleSave();
+  });
+  pauseOverrideInput.addEventListener('change', () => {
+    settings.safety.pauseOnUserOverride = pauseOverrideInput.checked;
+    scheduleSave();
+  });
+  doubleEscInput.addEventListener('change', () => {
+    settings.safety.doubleEscKillSwitch = doubleEscInput.checked;
+    scheduleSave();
+  });
+  blocklistInput.addEventListener('input', () => {
+    settings.safety.domainBlocklist = blocklistInput.value
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    scheduleSave();
+  });
+  customSelectorsInput.addEventListener('input', () => {
+    settings.safety.maskCustomSelectors = customSelectorsInput.value
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    scheduleSave();
+  });
+
+  // Tuning
+  maxStepsInput.addEventListener('input', () => {
+    settings.tuning.maxSteps = Math.max(1, Math.min(50, parseInt(maxStepsInput.value, 10) || 15));
+    scheduleSave();
+  });
+  stepDelayInput.addEventListener('input', () => {
+    settings.tuning.stepDelayMs = Math.max(100, Math.min(4000, parseInt(stepDelayInput.value, 10) || 420));
+    scheduleSave();
+  });
+  screenshotModeSelect.addEventListener('change', () => {
+    settings.tuning.screenshotMode =
+      screenshotModeSelect.value as VectraSettings['tuning']['screenshotMode'];
+    scheduleSave();
+  });
+  maxWidthInput.addEventListener('input', () => {
+    settings.tuning.screenshotMaxWidth = Math.max(
+      640,
+      Math.min(1920, parseInt(maxWidthInput.value, 10) || 1280)
+    );
+    scheduleSave();
+  });
+  showSomInput.addEventListener('change', () => {
+    settings.tuning.showSetOfMarks = showSomInput.checked;
+    scheduleSave();
+  });
+  streamActionsInput.addEventListener('change', () => {
+    settings.tuning.streamActions = streamActionsInput.checked;
+    scheduleSave();
+  });
+  autoOpenOverlayInput.addEventListener('change', () => {
+    settings.tuning.autoOpenOverlay = autoOpenOverlayInput.checked;
+    scheduleSave();
+  });
+  customPromptInput.addEventListener('input', () => {
+    settings.customSystemPrompt = customPromptInput.value;
+    scheduleSave();
+  });
+
+  // Export/Import/Reset
+  const downloadJson = (content: string, filename: string) => {
+    const blob = new Blob([content], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+  exportNoKeysBtn.addEventListener('click', () => {
+    downloadJson(exportSettingsJson(settings, false), 'vectra-settings.json');
+  });
+  exportWithKeysBtn.addEventListener('click', () => {
+    if (confirm('This file will include your API keys in plaintext. Keep it private. Continue?')) {
+      downloadJson(exportSettingsJson(settings, true), 'vectra-settings-with-keys.json');
+    }
+  });
+  importInput.addEventListener('change', async () => {
+    const file = importInput.files?.[0];
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      settings = mergeSettings(parsed);
+      await saveSettings(settings);
+      void chrome.runtime.sendMessage({ type: 'VECTRA_SETTINGS_UPDATED' });
+      renderAll();
+      saveBadge.textContent = 'Settings imported';
+    } catch {
+      alert('Invalid JSON settings file.');
+    } finally {
+      importInput.value = '';
+    }
+  });
+  resetBtn.addEventListener('click', async () => {
+    if (!confirm('Reset all VECTRA settings (including saved API keys) to defaults?')) return;
+    settings = createDefaultSettings();
+    await saveSettings(settings);
+    void chrome.runtime.sendMessage({ type: 'VECTRA_SETTINGS_UPDATED' });
+    renderAll();
+  });
+}
+
+void (async () => {
+  settings = await loadSettings();
+  renderAll();
+  bindEvents();
+})();

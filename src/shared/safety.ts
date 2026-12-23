@@ -1,0 +1,271 @@
+import type {
+  ActionRiskCategory,
+  AgentAction,
+  DomElementInfo,
+  RiskAssessment,
+  SafetySettings,
+} from './types';
+
+const SECRET_VALUE_PATTERNS: RegExp[] = [
+  /\bsk-[a-zA-Z0-9_-]{16,}\b/g,
+  /\bsk-ant-[a-zA-Z0-9_-]{16,}\b/g,
+  /\bsk-or-v1-[a-zA-Z0-9_-]{16,}\b/g,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/g,
+  /\bghp_[A-Za-z0-9]{20,}\b/g,
+  /\b\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}\b/g, // credit card-like 16 digits
+  /\b\d{3}-\d{2}-\d{4}\b/g, // SSN
+];
+
+const SENSITIVE_FIELD_RE =
+  /(password|passwd|passcode|pin|cvv|cvc|cc-|credit.?card|card.?number|expir|ssn|social.?security|iban|routing|secret|api.?key|access.?token|private.?key|otp|2fa|mfa|verification.?code)/i;
+
+const PAYMENT_RE =
+  /\b(buy now|pay now|pay \$|place order|complete order|complete purchase|checkout|proceed to pay|subscribe|confirm payment|purchase|make payment|donate|authorize payment|charge card|order now)\b/i;
+
+const DELETE_RE =
+  /\b(delete|remove permanently|permanently delete|erase|destroy|deactivate account|close account|cancel subscription|wipe|empty trash|drop table|revoke permanently|uninstall|purge)\b/i;
+
+const SUBMIT_MSG_RE =
+  /\b(send message|send email|send reply|send now|\bsend\b|post comment|post now|publish|submit application|submit form|tweet|repost|share publicly|broadcast|invite|type a message|write a message|reply to|message input)\b/i;
+
+const MESSAGING_HOST_RE =
+  /(^|\.)(web\.whatsapp\.com|web\.telegram\.org|discord\.com|app\.slack\.com|messenger\.com|messages\.google\.com|mail\.google\.com|outlook\.live\.com)$/i;
+
+const AUTH_SENSITIVE_RE =
+  /\b(change password|reset password|update password|sign out|log out|logout|revoke key|regenerate key|delete key|enable 2fa|disable 2fa|two-factor|grant access|authorize app)\b/i;
+
+const FILE_TRANSFER_RE =
+  /\b(upload|attach file|choose file|download invoice|export all|download backup)\b/i;
+
+export function redactSecrets(text: string): string {
+  if (!text) return '';
+  let out = text;
+  for (const re of SECRET_VALUE_PATTERNS) {
+    out = out.replace(re, '[REDACTED]');
+  }
+  return out;
+}
+
+export function isSensitiveFieldHint(hints: {
+  type?: string;
+  name?: string;
+  id?: string;
+  autocomplete?: string;
+  ariaLabel?: string;
+  placeholder?: string;
+}): boolean {
+  const t = (hints.type ?? '').toLowerCase();
+  if (t === 'password') return true;
+  const ac = (hints.autocomplete ?? '').toLowerCase();
+  if (ac.includes('password') || ac.startsWith('cc-') || ac.includes('one-time-code')) {
+    return true;
+  }
+  const combined = `${hints.name ?? ''} ${hints.id ?? ''} ${hints.ariaLabel ?? ''} ${hints.placeholder ?? ''}`;
+  return SENSITIVE_FIELD_RE.test(combined);
+}
+
+export function matchesDomainPattern(hostname: string, pattern: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/\.$/, '');
+  const pat = pattern.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0] ?? '';
+  if (!host || !pat) return false;
+  if (pat === host) return true;
+  if (pat.startsWith('*.')) {
+    const suffix = pat.slice(2);
+    return host === suffix || host.endsWith(`.${suffix}`);
+  }
+  return false;
+}
+
+export function isUrlBlocked(urlStr: string, blocklist: string[]): string | null {
+  try {
+    const u = new URL(urlStr);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+      return `Unsupported browser page (${u.protocol})`;
+    }
+    const host = u.hostname;
+    for (const pat of blocklist) {
+      if (matchesDomainPattern(host, pat)) {
+        return `Blocked by domain safety list (${pat})`;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function isRestrictedBrowserUrl(urlStr?: string): boolean {
+  if (!urlStr) return true;
+  const lower = urlStr.toLowerCase();
+  return (
+    lower.startsWith('chrome://') ||
+    lower.startsWith('chrome-extension://') ||
+    lower.startsWith('edge://') ||
+    lower.startsWith('brave://') ||
+    lower.startsWith('about:') ||
+    lower.startsWith('devtools://') ||
+    lower.startsWith('https://chrome.google.com/webstore') ||
+    lower.startsWith('https://chromewebstore.google.com')
+  );
+}
+
+export function classifyActionRisk(
+  action: AgentAction,
+  safety: SafetySettings,
+  context: {
+    currentUrl: string;
+    targetElement?: DomElementInfo;
+  }
+): RiskAssessment {
+  // Guide / read-only / communication actions never mutate the page
+  if (
+    action.type === 'say' ||
+    action.type === 'highlight' ||
+    action.type === 'arrow' ||
+    action.type === 'annotate' ||
+    action.type === 'clear_annotations' ||
+    action.type === 'scroll' ||
+    action.type === 'hover' ||
+    action.type === 'wait' ||
+    action.type === 'ask_user' ||
+    action.type === 'done'
+  ) {
+    return { requiresConfirm: false };
+  }
+
+  const checkCategory = (
+    category: ActionRiskCategory,
+    reason: string,
+    targetSummary: string
+  ): RiskAssessment => {
+    if (!safety.confirmCategories[category]) return { requiresConfirm: false };
+    return { requiresConfirm: true, category, reason, targetSummary };
+  };
+
+  if (action.type === 'navigate' || action.type === 'new_tab') {
+    if (action.url) {
+      const blocked = isUrlBlocked(action.url, safety.domainBlocklist);
+      if (blocked) {
+        return {
+          requiresConfirm: true,
+          category: 'external_nav',
+          reason: blocked,
+          targetSummary: action.url,
+        };
+      }
+      try {
+        const curOrigin = new URL(context.currentUrl).origin;
+        const targetOrigin = new URL(action.url, context.currentUrl).origin;
+        if (curOrigin !== targetOrigin) {
+          return checkCategory(
+            'external_nav',
+            `Navigate to external site (${targetOrigin})`,
+            action.url
+          );
+        }
+      } catch {
+        // ignore invalid relative urls
+      }
+    }
+    return { requiresConfirm: false };
+  }
+
+  const el = context.targetElement;
+  const label = [el?.text, el?.ariaLabel, el?.placeholder, el?.name, action.reason]
+    .filter(Boolean)
+    .join(' ')
+    .trim();
+  const shortTarget = (
+    el?.ariaLabel ||
+    el?.placeholder ||
+    el?.text ||
+    (action.type === 'type' ? `${action.reason || 'input'} ("${action.text.slice(0, 32)}")` : '') ||
+    action.reason ||
+    action.type
+  ).slice(0, 100);
+
+  // Check typing into password / sensitive inputs
+  if (action.type === 'type') {
+    if (el?.sensitive) {
+      return checkCategory(
+        'auth_sensitive',
+        'Typing into a password or sensitive credential field',
+        shortTarget
+      );
+    }
+    if (action.pressEnter) {
+      let onMessagingHost = false;
+      try {
+        onMessagingHost = MESSAGING_HOST_RE.test(new URL(context.currentUrl).hostname);
+      } catch {
+        // ignore invalid url
+      }
+      const isSearchBox = /\b(search|query|filter|find)\b/i.test(label);
+      if (SUBMIT_MSG_RE.test(label) || (onMessagingHost && !isSearchBox)) {
+        return checkCategory(
+          'submit_message',
+          'Pressing Enter will send a message or submit a form',
+          shortTarget
+        );
+      }
+    }
+    return { requiresConfirm: false };
+  }
+
+  if (action.type === 'press') {
+    if (action.key.toLowerCase() === 'enter' && action.modifiers?.some((m) => m === 'ctrl' || m === 'meta')) {
+      return checkCategory(
+        'submit_message',
+        'Shortcut Ctrl/Cmd+Enter often sends messages or submits forms',
+        `${action.modifiers.join('+')}+${action.key}`
+      );
+    }
+    return { requiresConfirm: false };
+  }
+
+  if (action.type === 'click' || action.type === 'double_click') {
+    if (el?.type === 'file') {
+      return checkCategory('file_transfer', 'Opening a file upload picker', shortTarget);
+    }
+    if (PAYMENT_RE.test(label)) {
+      return checkCategory('payment', 'This action looks like a payment, purchase, or checkout step', shortTarget);
+    }
+    if (DELETE_RE.test(label)) {
+      return checkCategory('delete', 'This action may permanently delete or remove data', shortTarget);
+    }
+    if (AUTH_SENSITIVE_RE.test(label)) {
+      return checkCategory(
+        'auth_sensitive',
+        'This action affects account security, login, or API access',
+        shortTarget
+      );
+    }
+    if (FILE_TRANSFER_RE.test(label)) {
+      return checkCategory('file_transfer', 'This action uploads, downloads, or exports a file', shortTarget);
+    }
+    if (SUBMIT_MSG_RE.test(label)) {
+      return checkCategory(
+        'submit_message',
+        'This action sends, posts, publishes, or submits external content',
+        shortTarget
+      );
+    }
+  }
+
+  return { requiresConfirm: false };
+}
+
+export function isVoiceStopCommand(text: string): boolean {
+  const clean = text.trim().toLowerCase().replace(/[.!?,]/g, '');
+  return (
+    clean === 'stop' ||
+    clean === 'cancel' ||
+    clean === 'halt' ||
+    clean === 'abort' ||
+    clean === 'pause' ||
+    clean === 'stop it' ||
+    clean === 'stop now' ||
+    clean === 'wait stop' ||
+    clean === 'vectra stop'
+  );
+}

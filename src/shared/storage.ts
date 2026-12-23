@@ -1,0 +1,207 @@
+import { createDefaultSettings, PROVIDER_ORDER } from './providers';
+import type { VectraSettings, ProviderId } from './types';
+
+const SETTINGS_KEY = 'vectra_settings_v1';
+const HISTORY_KEY = 'vectra_history_v1';
+const TTS_DEFAULT_OFF_MIGRATION_KEY = 'vectra_tts_default_off_v2';
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+export function mergeSettings(raw: unknown): VectraSettings {
+  const defaults = createDefaultSettings();
+  if (!isRecord(raw)) return defaults;
+
+  const activeProvider = PROVIDER_ORDER.includes(raw.activeProvider as ProviderId)
+    ? (raw.activeProvider as ProviderId)
+    : defaults.activeProvider;
+
+  const providers = { ...defaults.providers };
+  if (isRecord(raw.providers)) {
+    for (const id of PROVIDER_ORDER) {
+      const p = raw.providers[id];
+      if (isRecord(p)) {
+        providers[id] = {
+          apiKey: typeof p.apiKey === 'string' ? p.apiKey : providers[id].apiKey,
+          baseUrl: typeof p.baseUrl === 'string' && p.baseUrl.trim() ? p.baseUrl.trim() : providers[id].baseUrl,
+          model: typeof p.model === 'string' && p.model.trim() ? p.model.trim() : providers[id].model,
+          supportsVision:
+            typeof p.supportsVision === 'boolean' ? p.supportsVision : providers[id].supportsVision,
+        };
+      }
+    }
+  }
+
+  const mode = raw.mode === 'guide' ? 'guide' : 'drive';
+
+  const voice = { ...defaults.voice };
+  if (isRecord(raw.voice)) {
+    if (
+      raw.voice.sttEngine === 'webspeech' ||
+      raw.voice.sttEngine === 'whisper' ||
+      raw.voice.sttEngine === 'gemini-live'
+    ) {
+      voice.sttEngine = raw.voice.sttEngine;
+    }
+    if (
+      raw.voice.ttsEngine === 'browser' ||
+      raw.voice.ttsEngine === 'openai' ||
+      raw.voice.ttsEngine === 'off'
+    ) {
+      voice.ttsEngine = raw.voice.ttsEngine;
+    }
+    if (typeof raw.voice.ttsVoice === 'string') voice.ttsVoice = raw.voice.ttsVoice;
+    if (typeof raw.voice.ttsRate === 'number' && Number.isFinite(raw.voice.ttsRate)) {
+      voice.ttsRate = Math.max(0.5, Math.min(2.0, raw.voice.ttsRate));
+    }
+    if (typeof raw.voice.openaiTtsVoice === 'string') {
+      voice.openaiTtsVoice = raw.voice.openaiTtsVoice as typeof voice.openaiTtsVoice;
+    }
+    if (typeof raw.voice.openaiTtsModel === 'string' && raw.voice.openaiTtsModel.trim()) {
+      voice.openaiTtsModel = raw.voice.openaiTtsModel.trim();
+    }
+    if (typeof raw.voice.whisperModel === 'string' && raw.voice.whisperModel.trim()) {
+      voice.whisperModel = raw.voice.whisperModel.trim();
+    }
+    if (typeof raw.voice.geminiLiveModel === 'string' && raw.voice.geminiLiveModel.trim()) {
+      voice.geminiLiveModel = raw.voice.geminiLiveModel.trim();
+    }
+    if (typeof raw.voice.geminiLiveVoice === 'string' && raw.voice.geminiLiveVoice.trim()) {
+      voice.geminiLiveVoice = raw.voice.geminiLiveVoice.trim();
+    }
+    if (typeof raw.voice.autoListenAfterReply === 'boolean') {
+      voice.autoListenAfterReply = raw.voice.autoListenAfterReply;
+    }
+    if (typeof raw.voice.bargeInEnabled === 'boolean') {
+      voice.bargeInEnabled = raw.voice.bargeInEnabled;
+    }
+    if (typeof raw.voice.speechLang === 'string' && raw.voice.speechLang.trim()) {
+      voice.speechLang = raw.voice.speechLang.trim();
+    }
+  }
+
+  const safety = {
+    ...defaults.safety,
+    confirmCategories: { ...defaults.safety.confirmCategories },
+    maskCustomSelectors: [...defaults.safety.maskCustomSelectors],
+    domainBlocklist: [...defaults.safety.domainBlocklist],
+  };
+  if (isRecord(raw.safety)) {
+    if (isRecord(raw.safety.confirmCategories)) {
+      for (const k of Object.keys(safety.confirmCategories) as Array<keyof typeof safety.confirmCategories>) {
+        if (typeof raw.safety.confirmCategories[k] === 'boolean') {
+          safety.confirmCategories[k] = raw.safety.confirmCategories[k] as boolean;
+        }
+      }
+    }
+    if (typeof raw.safety.maskPasswords === 'boolean') safety.maskPasswords = raw.safety.maskPasswords;
+    if (Array.isArray(raw.safety.maskCustomSelectors)) {
+      safety.maskCustomSelectors = raw.safety.maskCustomSelectors
+        .filter((s): s is string => typeof s === 'string')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    if (Array.isArray(raw.safety.domainBlocklist)) {
+      safety.domainBlocklist = raw.safety.domainBlocklist
+        .filter((s): s is string => typeof s === 'string')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    if (typeof raw.safety.pauseOnUserOverride === 'boolean') {
+      safety.pauseOnUserOverride = raw.safety.pauseOnUserOverride;
+    }
+    if (typeof raw.safety.domOnlyMode === 'boolean') safety.domOnlyMode = raw.safety.domOnlyMode;
+    if (typeof raw.safety.doubleEscKillSwitch === 'boolean') {
+      safety.doubleEscKillSwitch = raw.safety.doubleEscKillSwitch;
+    }
+  }
+
+  const tuning = { ...defaults.tuning };
+  if (isRecord(raw.tuning)) {
+    if (typeof raw.tuning.maxSteps === 'number' && Number.isFinite(raw.tuning.maxSteps)) {
+      tuning.maxSteps = Math.max(1, Math.min(50, Math.round(raw.tuning.maxSteps)));
+    }
+    if (typeof raw.tuning.stepDelayMs === 'number' && Number.isFinite(raw.tuning.stepDelayMs)) {
+      tuning.stepDelayMs = Math.max(100, Math.min(4000, Math.round(raw.tuning.stepDelayMs)));
+    }
+    if (
+      raw.tuning.screenshotMode === 'auto' ||
+      raw.tuning.screenshotMode === 'always' ||
+      raw.tuning.screenshotMode === 'never'
+    ) {
+      tuning.screenshotMode = raw.tuning.screenshotMode;
+    }
+    if (
+      typeof raw.tuning.screenshotMaxWidth === 'number' &&
+      Number.isFinite(raw.tuning.screenshotMaxWidth)
+    ) {
+      tuning.screenshotMaxWidth = Math.max(640, Math.min(1920, Math.round(raw.tuning.screenshotMaxWidth)));
+    }
+    if (typeof raw.tuning.screenshotQuality === 'number' && Number.isFinite(raw.tuning.screenshotQuality)) {
+      tuning.screenshotQuality = Math.max(0.35, Math.min(0.95, raw.tuning.screenshotQuality));
+    }
+    if (typeof raw.tuning.showSetOfMarks === 'boolean') tuning.showSetOfMarks = raw.tuning.showSetOfMarks;
+    if (typeof raw.tuning.streamActions === 'boolean') tuning.streamActions = raw.tuning.streamActions;
+    if (typeof raw.tuning.autoOpenOverlay === 'boolean') tuning.autoOpenOverlay = raw.tuning.autoOpenOverlay;
+    if (typeof raw.tuning.temperature === 'number' && Number.isFinite(raw.tuning.temperature)) {
+      tuning.temperature = Math.max(0, Math.min(1.2, raw.tuning.temperature));
+    }
+  }
+
+  const customSystemPrompt = typeof raw.customSystemPrompt === 'string' ? raw.customSystemPrompt : '';
+
+  return { activeProvider, providers, mode, voice, safety, tuning, customSystemPrompt };
+}
+
+export async function loadSettings(): Promise<VectraSettings> {
+  const LEGACY_SETTINGS_KEY = 'opendive_settings_v1';
+  const result = await chrome.storage.local.get([
+    SETTINGS_KEY,
+    LEGACY_SETTINGS_KEY,
+    TTS_DEFAULT_OFF_MIGRATION_KEY,
+  ]);
+  const raw = result[SETTINGS_KEY] ?? result[LEGACY_SETTINGS_KEY];
+  const merged = mergeSettings(raw);
+  if (!result[SETTINGS_KEY] && result[LEGACY_SETTINGS_KEY]) {
+    // Preserve saved API keys and preferences when upgrading from the previous OpenDive name
+    await chrome.storage.local.set({ [SETTINGS_KEY]: merged });
+  }
+  if (!result[TTS_DEFAULT_OFF_MIGRATION_KEY]) {
+    merged.voice.ttsEngine = 'off';
+    await chrome.storage.local.set({
+      [SETTINGS_KEY]: merged,
+      [TTS_DEFAULT_OFF_MIGRATION_KEY]: true,
+    });
+  }
+  return merged;
+}
+
+export async function saveSettings(settings: VectraSettings): Promise<void> {
+  await chrome.storage.local.set({ [SETTINGS_KEY]: settings });
+}
+
+export async function updateSettings(
+  updater: (current: VectraSettings) => VectraSettings
+): Promise<VectraSettings> {
+  const current = await loadSettings();
+  const next = updater(current);
+  await saveSettings(next);
+  return next;
+}
+
+export function exportSettingsJson(settings: VectraSettings, includeKeys: boolean): string {
+  const clone: VectraSettings = JSON.parse(JSON.stringify(settings));
+  if (!includeKeys) {
+    for (const id of PROVIDER_ORDER) {
+      clone.providers[id].apiKey = '';
+    }
+  }
+  return JSON.stringify(clone, null, 2);
+}
+
+export async function clearStoredHistory(): Promise<void> {
+  await chrome.storage.local.remove(HISTORY_KEY);
+}
+
+export { SETTINGS_KEY, HISTORY_KEY };
