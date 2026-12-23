@@ -1,6 +1,6 @@
 # VECTRA — Virtual Execution, Control & Task Reasoning Agent
 
-An open-source, standalone **Chrome / Chromium (Manifest V3)** voice and screen-control browser agent—zero backend server required. Inspired by [Freefall](https://github.com/walidboulanouar/freefall) and OpenAI Skydive.
+An open-source, standalone **Chrome / Chromium (Manifest V3)** voice and screen-control browser agent—zero backend server required.
 
 Talk or type to your browser. VECTRA observes the active tab through a **hybrid vision + Set-of-Marks DOM engine** (with password/sensitive fields masked before capture), streams actions line-by-line, frames the shared viewport with a moving white border, moves its own cursor in **Drive** mode, or draws highlights, arrows, and step badges in **Guide** mode.
 
