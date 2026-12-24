@@ -649,4 +649,45 @@ document.querySelectorAll<HTMLButtonElement>('#quickChips .chip').forEach((chip)
   });
 });
 
+let panelClosing = false;
+let panelPort: chrome.runtime.Port | null = null;
+
+function connectSidePanelPort(): void {
+  if (panelClosing) return;
+  try {
+    const port = chrome.runtime.connect({ name: 'vectra-sidepanel' });
+    panelPort = port;
+    port.onDisconnect.addListener(() => {
+      if (panelPort === port) panelPort = null;
+      // Reconnect if Chrome merely recycled the service worker while the panel stayed open
+      if (!panelClosing) {
+        setTimeout(connectSidePanelPort, 100);
+      }
+    });
+  } catch {
+    // ignore if extension context invalidated
+  }
+}
+
+window.addEventListener('pagehide', () => {
+  panelClosing = true;
+  if (wakeCaptureTimer) {
+    clearTimeout(wakeCaptureTimer);
+    wakeCaptureTimer = null;
+  }
+  if (micHoldTimer) {
+    clearTimeout(micHoldTimer);
+    micHoldTimer = null;
+  }
+  wakeWord.pause();
+  sidePanelVoice.cancel();
+  try {
+    panelPort?.disconnect();
+  } catch {
+    // ignore
+  }
+  panelPort = null;
+});
+
+connectSidePanelPort();
 void hydrate();

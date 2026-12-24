@@ -180,7 +180,18 @@ export class AgentOrchestrator {
     this.conversationHistory = [];
     this.savedNotes = '';
     this.previousTabId = null;
-    this.state.planSteps = [];
+    this.state.interimTranscript = '';
+    if (!this.abortController) {
+      this.state.planSteps = [];
+      if (
+        this.state.status === 'idle' ||
+        this.state.status === 'stopped' ||
+        this.state.status === 'error' ||
+        this.state.status === 'paused'
+      ) {
+        this.state.caption = 'Ready — press the mic or type a command.';
+      }
+    }
     this.state.lastError = null;
     this.state.lastScreenshotDataUrl = null;
     await this.persist();

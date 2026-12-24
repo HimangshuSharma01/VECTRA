@@ -420,6 +420,28 @@ async function handleOffscreenEvent(event: OffscreenEvent): Promise<void> {
   }
 }
 
+const openSidePanels = new Set<chrome.runtime.Port>();
+
+async function handleSidePanelClosed(): Promise<void> {
+  // Brief settle delay avoids false cleanup on service-worker reconnects or multi-window switches
+  await new Promise((r) => setTimeout(r, 150));
+  if (openSidePanels.size > 0 || (await isSidePanelOpen())) return;
+  await initPromise;
+  await stopVoice();
+  await orchestrator.clearHistory();
+}
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== 'vectra-sidepanel') return;
+  openSidePanels.add(port);
+  port.onDisconnect.addListener(() => {
+    openSidePanels.delete(port);
+    if (openSidePanels.size === 0) {
+      void handleSidePanelClosed();
+    }
+  });
+});
+
 chrome.runtime.onMessage.addListener((rawMsg: ExtMessage, sender, sendResponse) => {
   void (async () => {
     await initPromise;

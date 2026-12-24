@@ -87,7 +87,7 @@ export async function captureTabPerception(
 
   const snapshot = await sendToTab<DomSnapshot>(tabId, {
     type: 'CONTENT_SNAPSHOT',
-    showMarks: includeScreenshot && settings.tuning.showSetOfMarks,
+    showMarks: includeScreenshot && Boolean(tab.active) && settings.tuning.showSetOfMarks,
     maskPasswords: settings.safety.maskPasswords,
     customSelectors: settings.safety.maskCustomSelectors,
   });
@@ -96,7 +96,9 @@ export async function captureTabPerception(
     throw new Error('Timed out reading page structure. Please try again.');
   }
 
-  if (!includeScreenshot) {
+  // Skip captureVisibleTab when running on a background tab so we never mix another tab's screenshot
+  // with this tab's DOM (lets tasks continue smoothly in the background while user switches pages).
+  if (!includeScreenshot || !tab.active) {
     return { snapshot };
   }
 
