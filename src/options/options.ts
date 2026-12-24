@@ -1,3 +1,4 @@
+import { pickNaturalVoice } from '../content/voice';
 import { createDefaultSettings, PROVIDER_ORDER, PROVIDER_PRESETS } from '../shared/providers';
 import { exportSettingsJson, loadSettings, mergeSettings, saveSettings } from '../shared/storage';
 import type { VectraSettings, ProviderId } from '../shared/types';
@@ -14,6 +15,10 @@ const baseUrlInput = $<HTMLInputElement>('baseUrlInput');
 const modelPresetSelect = $<HTMLSelectElement>('modelPresetSelect');
 const modelIdInput = $<HTMLInputElement>('modelIdInput');
 const supportsVisionInput = $<HTMLInputElement>('supportsVisionInput');
+const geminiLivePanel = $('geminiLivePanel');
+const geminiLiveDuplexInput = $<HTMLInputElement>('geminiLiveDuplexInput');
+const geminiLiveDuplexModelInput = $<HTMLInputElement>('geminiLiveDuplexModelInput');
+const geminiLiveIntervalInput = $<HTMLInputElement>('geminiLiveIntervalInput');
 const testConnBtn = $<HTMLButtonElement>('testConnBtn');
 const testResult = $('testResult');
 
@@ -22,6 +27,8 @@ const ttsEngineSelect = $<HTMLSelectElement>('ttsEngineSelect');
 const speechLangInput = $<HTMLInputElement>('speechLangInput');
 const ttsRateInput = $<HTMLInputElement>('ttsRateInput');
 const ttsRateVal = $('ttsRateVal');
+const ttsVoiceSelect = $<HTMLSelectElement>('ttsVoiceSelect');
+const previewVoiceBtn = $<HTMLButtonElement>('previewVoiceBtn');
 const openaiTtsVoiceSelect = $<HTMLSelectElement>('openaiTtsVoiceSelect');
 const geminiLiveModelInput = $<HTMLInputElement>('geminiLiveModelInput');
 const wakeWordInput = $<HTMLInputElement>('wakeWordInput');
@@ -124,8 +131,34 @@ function renderProviderEditor(): void {
   modelPresetSelect.appendChild(customOpt);
 
   modelPresetSelect.value = preset.models.some((m) => m.id === cfg.model) ? cfg.model : '__custom__';
+  geminiLivePanel.classList.toggle('hidden', id !== 'gemini');
+  geminiLiveDuplexInput.checked = settings.voice.geminiLiveDuplexEnabled;
+  geminiLiveDuplexModelInput.value = settings.voice.geminiLiveModel;
+  geminiLiveIntervalInput.value = String(settings.voice.geminiLiveFrameIntervalMs);
   testResult.className = 'test-result';
   testResult.textContent = '';
+}
+
+function populateBrowserVoices(): void {
+  if (!('speechSynthesis' in window)) return;
+  const voices = window.speechSynthesis.getVoices();
+  const prev = settings.voice.ttsVoice;
+  ttsVoiceSelect.innerHTML = '';
+
+  const autoOpt = document.createElement('option');
+  autoOpt.value = '';
+  const autoPick = pickNaturalVoice(voices, settings.voice.speechLang);
+  autoOpt.textContent = autoPick ? `Auto (${autoPick.name} — ${autoPick.lang})` : 'Auto (best natural voice)';
+  ttsVoiceSelect.appendChild(autoOpt);
+
+  const sorted = [...voices].sort((a, b) => a.lang.localeCompare(b.lang) || a.name.localeCompare(b.name));
+  for (const v of sorted) {
+    const opt = document.createElement('option');
+    opt.value = v.name;
+    opt.textContent = `${v.name} (${v.lang})${v.localService ? '' : ' · Neural/Cloud'}`;
+    ttsVoiceSelect.appendChild(opt);
+  }
+  ttsVoiceSelect.value = prev;
 }
 
 function renderAll(): void {
@@ -137,6 +170,7 @@ function renderAll(): void {
   speechLangInput.value = settings.voice.speechLang;
   ttsRateInput.value = String(settings.voice.ttsRate);
   ttsRateVal.textContent = settings.voice.ttsRate.toFixed(2);
+  populateBrowserVoices();
   openaiTtsVoiceSelect.value = settings.voice.openaiTtsVoice;
   geminiLiveModelInput.value = settings.voice.geminiLiveModel;
   wakeWordInput.checked = settings.voice.wakeWordEnabled;
@@ -200,6 +234,30 @@ function bindEvents(): void {
     settings.providers[settings.activeProvider].supportsVision = supportsVisionInput.checked;
     scheduleSave();
   });
+  geminiLiveDuplexInput.addEventListener('change', () => {
+    settings.voice.geminiLiveDuplexEnabled = geminiLiveDuplexInput.checked;
+    if (geminiLiveDuplexInput.checked) {
+      settings.voice.sttEngine = 'gemini-live';
+      sttEngineSelect.value = 'gemini-live';
+    } else if (settings.voice.sttEngine === 'gemini-live') {
+      settings.voice.sttEngine = 'webspeech';
+      sttEngineSelect.value = 'webspeech';
+    }
+    scheduleSave();
+  });
+  geminiLiveDuplexModelInput.addEventListener('input', () => {
+    const val = geminiLiveDuplexModelInput.value.trim() || 'gemini-live-1';
+    settings.voice.geminiLiveModel = val;
+    geminiLiveModelInput.value = val;
+    scheduleSave();
+  });
+  geminiLiveIntervalInput.addEventListener('input', () => {
+    const parsed = parseInt(geminiLiveIntervalInput.value, 10);
+    settings.voice.geminiLiveFrameIntervalMs = Number.isFinite(parsed)
+      ? Math.max(1000, Math.min(8000, parsed))
+      : 2200;
+    scheduleSave();
+  });
 
   testConnBtn.addEventListener('click', async () => {
     testConnBtn.disabled = true;
@@ -234,13 +292,32 @@ function bindEvents(): void {
     ttsRateVal.textContent = val.toFixed(2);
     scheduleSave();
   });
+  ttsVoiceSelect.addEventListener('change', () => {
+    settings.voice.ttsVoice = ttsVoiceSelect.value;
+    scheduleSave();
+  });
+  previewVoiceBtn.addEventListener('click', () => {
+    if (!('speechSynthesis' in window)) return;
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance('Hello, I am VECTRA. Ready whenever you are.');
+    utter.rate = settings.voice.ttsRate;
+    utter.lang = settings.voice.speechLang;
+    const voices = window.speechSynthesis.getVoices();
+    const pick = settings.voice.ttsVoice
+      ? voices.find((v) => v.name === settings.voice.ttsVoice)
+      : pickNaturalVoice(voices, settings.voice.speechLang);
+    if (pick) utter.voice = pick;
+    window.speechSynthesis.speak(utter);
+  });
   openaiTtsVoiceSelect.addEventListener('change', () => {
     settings.voice.openaiTtsVoice =
       openaiTtsVoiceSelect.value as VectraSettings['voice']['openaiTtsVoice'];
     scheduleSave();
   });
   geminiLiveModelInput.addEventListener('input', () => {
-    settings.voice.geminiLiveModel = geminiLiveModelInput.value.trim();
+    const val = geminiLiveModelInput.value.trim();
+    settings.voice.geminiLiveModel = val;
+    geminiLiveDuplexModelInput.value = val;
     scheduleSave();
   });
   wakeWordInput.addEventListener('change', () => {
@@ -313,7 +390,8 @@ function bindEvents(): void {
 
   // Tuning
   maxStepsInput.addEventListener('input', () => {
-    settings.tuning.maxSteps = Math.max(1, Math.min(50, parseInt(maxStepsInput.value, 10) || 15));
+    const parsed = parseInt(maxStepsInput.value, 10);
+    settings.tuning.maxSteps = Number.isFinite(parsed) ? Math.max(0, Math.min(200, parsed)) : 0;
     scheduleSave();
   });
   stepDelayInput.addEventListener('input', () => {
@@ -396,4 +474,7 @@ void (async () => {
   settings = await loadSettings();
   renderAll();
   bindEvents();
+  if ('speechSynthesis' in window) {
+    window.speechSynthesis.onvoiceschanged = () => populateBrowserVoices();
+  }
 })();

@@ -64,6 +64,8 @@ export interface VoiceSettings {
   whisperModel: string;
   geminiLiveModel: string;
   geminiLiveVoice: string;
+  geminiLiveDuplexEnabled: boolean;
+  geminiLiveFrameIntervalMs: number;
   autoListenAfterReply: boolean;
   wakeWordEnabled: boolean;
   bargeInEnabled: boolean;
@@ -156,11 +158,12 @@ export interface DomSnapshot {
 
 export type AgentAction =
   | { type: 'say'; text: string }
-  | { type: 'click'; id?: number; x?: number; y?: number; button?: 'left' | 'right'; reason?: string }
-  | { type: 'double_click'; id?: number; x?: number; y?: number; reason?: string }
+  | { type: 'click'; id?: number; label?: string; x?: number; y?: number; button?: 'left' | 'right'; reason?: string }
+  | { type: 'double_click'; id?: number; label?: string; x?: number; y?: number; reason?: string }
   | {
       type: 'type';
       id?: number;
+      label?: string;
       x?: number;
       y?: number;
       text: string;
@@ -169,7 +172,7 @@ export type AgentAction =
       reason?: string;
     }
   | { type: 'select'; id: number; value: string; reason?: string }
-  | { type: 'hover'; id?: number; x?: number; y?: number; reason?: string }
+  | { type: 'hover'; id?: number; label?: string; x?: number; y?: number; reason?: string }
   | {
       type: 'scroll';
       direction: 'up' | 'down' | 'left' | 'right' | 'top' | 'bottom';
@@ -190,6 +193,9 @@ export type AgentAction =
   | { type: 'new_tab'; url?: string; reason?: string }
   | { type: 'switch_tab'; tabId: number; reason?: string }
   | { type: 'close_tab'; tabId?: number; reason?: string }
+  | { type: 'split_screen'; tabId?: number; reason?: string }
+  | { type: 'save_notes'; title?: string; content: string }
+  | { type: 'write_notes'; text?: string; reason?: string }
   | { type: 'wait'; ms?: number; reason?: string }
   | {
       type: 'highlight';
@@ -213,8 +219,15 @@ export type AgentAction =
     }
   | { type: 'annotate'; id?: number; x?: number; y?: number; text: string; step?: number }
   | { type: 'clear_annotations' }
+  | { type: 'plan'; steps: string[] }
+  | { type: 'complete_step'; step: number; note?: string }
   | { type: 'ask_user'; question: string }
   | { type: 'done'; summary: string };
+
+export interface PlanStep {
+  text: string;
+  done: boolean;
+}
 
 export interface RiskAssessment {
   requiresConfirm: boolean;
@@ -254,6 +267,7 @@ export interface SessionState {
   pendingConfirm: ConfirmRequest | null;
   step: number;
   maxSteps: number;
+  planSteps: PlanStep[];
   overlayVisible: boolean;
   lastError: string | null;
   isVoiceActive: boolean;
@@ -337,10 +351,17 @@ export type ExtMessage =
       model: string;
       voiceName: string;
       systemInstruction: string;
+      enableTools?: boolean;
     }
   | { type: 'OFFSCREEN_STOP_GEMINI_LIVE' }
   | { type: 'OFFSCREEN_GEMINI_SEND_TEXT'; text: string }
   | { type: 'OFFSCREEN_GEMINI_SEND_FRAME'; jpegBase64: string }
+  | {
+      type: 'OFFSCREEN_GEMINI_TOOL_RESPONSE';
+      id: string;
+      name: string;
+      response: Record<string, unknown>;
+    }
   | {
       type: 'OFFSCREEN_SPEAK_OPENAI';
       text: string;
@@ -366,4 +387,5 @@ export type OffscreenEvent =
   | { kind: 'gemini_transcript_out'; text: string }
   | { kind: 'gemini_interrupted' }
   | { kind: 'gemini_action'; raw: string }
+  | { kind: 'gemini_tool_call'; id: string; name: string; args: Record<string, unknown> }
   | { kind: 'gemini_error'; error: string };

@@ -1,4 +1,10 @@
+import { resolveLiveToolRoute } from '../shared/live-router';
 import { runLlmTurn } from '../shared/llm';
+import {
+  decomposeGoalIntoSteps,
+  formatPlanForPrompt,
+  getPlanProgress,
+} from '../shared/planner';
 import {
   buildSystemPrompt,
   formatSnapshotForPrompt,
@@ -45,6 +51,8 @@ export class AgentOrchestrator {
   private confirmResolver: ((decision: 'allow' | 'deny' | 'stop') => void) | null = null;
   private runLoopPromise: Promise<void> | null = null;
   private conversationHistory: Array<{ role: 'user' | 'assistant'; text: string }> = [];
+  private savedNotes = '';
+  private previousTabId: number | null = null;
   private speakCb: SpeakCallback;
   private stopSpeakCb: StopSpeakCallback;
   private pausedFlag = false;
@@ -61,7 +69,8 @@ export class AgentOrchestrator {
       interimTranscript: '',
       pendingConfirm: null,
       step: 0,
-      maxSteps: 15,
+      maxSteps: 0,
+      planSteps: [],
       overlayVisible: false,
       lastError: null,
       isVoiceActive: false,
@@ -169,6 +178,9 @@ export class AgentOrchestrator {
   async clearHistory(): Promise<void> {
     this.state.transcript = [];
     this.conversationHistory = [];
+    this.savedNotes = '';
+    this.previousTabId = null;
+    this.state.planSteps = [];
     this.state.lastError = null;
     this.state.lastScreenshotDataUrl = null;
     await this.persist();
@@ -377,14 +389,22 @@ export class AgentOrchestrator {
     let lastExecutedSig = '';
     const clickLabelCounts = new Map<string, number>();
     let repeatSkipStreak = 0;
+    let consecutiveScrolls = 0;
+    let didSplitScreen = false;
+    let doneRejectCount = 0;
+
+    // Break the user's request into N concrete ordered steps automatically
+    this.state.planSteps = decomposeGoalIntoSteps(userGoal).map((text) => ({ text, done: false }));
+    await this.broadcast(settings);
 
     try {
-      for (let step = 1; step <= settings.tuning.maxSteps; step++) {
+      const limit = settings.tuning.maxSteps > 0 ? settings.tuning.maxSteps : Number.POSITIVE_INFINITY;
+      for (let step = 1; step <= limit; step++) {
         if (controller.signal.aborted) break;
 
         this.state.step = step;
         this.state.status = 'thinking';
-        this.state.caption = step === 1 ? 'Looking at the page...' : `Step ${step}: checking updated page...`;
+        this.state.caption = step === 1 ? 'Looking at the page...' : 'Checking updated page...';
         await this.broadcast(settings);
 
         const tabId = this.state.activeTabId;
@@ -461,6 +481,7 @@ export class AgentOrchestrator {
         let askedUser = false;
         let pageChanged = false;
         let executedAnyAction = false;
+        let turnFailed = false;
         const turnLog: string[] = [];
 
         const shouldStream = settings.tuning.streamActions;
@@ -473,7 +494,13 @@ export class AgentOrchestrator {
           signal: controller.signal,
           onAction: async (action) => {
             if (controller.signal.aborted || taskDone || askedUser) return;
-            if (pageChanged && isMutatingOrNavAction(action)) {
+            // Allow window tiling right after new_tab, while skipping stale DOM clicks on the unloaded page
+            if (
+              pageChanged &&
+              action.type !== 'split_screen' &&
+              action.type !== 'save_notes' &&
+              isMutatingOrNavAction(action)
+            ) {
               return;
             }
             if (mode === 'guide' && !isGuideModeAllowed(action)) {
@@ -500,7 +527,69 @@ export class AgentOrchestrator {
               return;
             }
 
+            if (action.type === 'save_notes') {
+              const header = action.title?.trim() ? `# ${action.title.trim()}\n\n` : '';
+              this.savedNotes = `${header}${action.content.trim()}`;
+              executedAnyAction = true;
+              this.addEntry({
+                role: 'action',
+                text: `Saved notes (${this.savedNotes.length} chars)`,
+                status: 'ok',
+                actionType: 'save_notes',
+              });
+              turnLog.push(`save_notes: OK (${this.savedNotes.length} chars stored in memory for pasting into another tab).`);
+              await this.broadcast(settings);
+              return;
+            }
+
+            if (action.type === 'plan') {
+              this.state.planSteps = action.steps.map((text) => ({ text, done: false }));
+              executedAnyAction = true;
+              const progress = getPlanProgress(this.state.planSteps);
+              turnLog.push(`plan set (${progress.total} steps). Begin executing step 1.`);
+              await this.broadcast(settings);
+              return;
+            }
+
+            if (action.type === 'complete_step') {
+              const idx = action.step - 1;
+              if (idx >= 0 && idx < this.state.planSteps.length) {
+                this.state.planSteps[idx] = { ...this.state.planSteps[idx]!, done: true };
+                const progress = getPlanProgress(this.state.planSteps);
+                turnLog.push(
+                  `step ${action.step}/${progress.total} marked DONE${action.note ? ` (${action.note})` : ''}.`
+                );
+                executedAnyAction = true;
+                await this.broadcast(settings);
+              }
+              return;
+            }
+
             if (action.type === 'done') {
+              // 1. Never accept "done" after a failed action on this same turn
+              if (turnFailed && doneRejectCount < 3) {
+                doneRejectCount++;
+                executedAnyAction = true;
+                turnLog.push(
+                  'BLOCKED premature "done": an action FAILED on this turn. Fix the failure and verify on screen before finishing.'
+                );
+                return;
+              }
+              // 2. Never accept "done" while planned sub-steps are still unfinished
+              const progress = getPlanProgress(this.state.planSteps);
+              if (this.state.planSteps.length > 1 && !progress.allDone && doneRejectCount < 3) {
+                doneRejectCount++;
+                executedAnyAction = true;
+                const remaining = progress.pending
+                  .map((p) => `${p.stepNumber}. ${p.text}`)
+                  .join('; ');
+                turnLog.push(
+                  `BLOCKED premature "done": ${progress.pending.length} step(s) still PENDING (${remaining}). Execute the remaining step(s) now, or emit {"type":"complete_step","step":k} only after verifying each step succeeded on screen.`
+                );
+                return;
+              }
+              // Mark remaining steps done only on final verified completion (or safety fallback)
+              this.state.planSteps = this.state.planSteps.map((s) => ({ ...s, done: true }));
               taskDone = true;
               this.state.status = 'idle';
               this.state.caption = action.summary;
@@ -593,10 +682,32 @@ export class AgentOrchestrator {
               return;
             }
 
+            if (action.type === 'split_screen' && didSplitScreen) {
+              turnLog.push('Skipped duplicate split_screen (already split side-by-side). Proceed to write_notes or done.');
+              return;
+            }
+            if (action.type === 'scroll') {
+              consecutiveScrolls++;
+              if (consecutiveScrolls > 6) {
+                taskDone = true;
+                const msg = 'Stopped scrolling after repeated scrolls without finding the target.';
+                this.state.status = 'idle';
+                this.state.caption = msg;
+                this.addEntry({ role: 'system', text: msg, status: 'info' });
+                await this.broadcast(settings);
+                return;
+              }
+            } else {
+              consecutiveScrolls = 0;
+            }
+
             const execResult = await this.executeAction(action, mode, controller.signal);
             executedAnyAction = true;
-            if (execResult.ok) {
+            if (!execResult.ok) {
+              turnFailed = true;
+            } else {
               repeatSkipStreak = 0;
+              if (action.type === 'split_screen') didSplitScreen = true;
               if (actionSig) lastExecutedSig = actionSig;
               if (action.type === 'click' && targetLabelKey && !coordKey) {
                 clickLabelCounts.set(targetLabelKey, labelHits + 1);
@@ -629,7 +740,9 @@ export class AgentOrchestrator {
             });
             turnLog.push(`${action.type}: ${execResult.ok ? 'OK' : 'FAIL'} — ${execResult.message}`);
             if (!execResult.ok && action.type === 'type') {
-              turnLog.push('Use an [input] TEXT_INPUT element id or use navigate to a search URL.');
+              turnLog.push(
+                'Check the DOM list carefully: for code/IDE tasks pick role="code_editor" (NEVER a Search bar). For regular fields pick the exact TEXT_INPUT/MESSAGE_BOX/SEARCH_BOX id.'
+              );
             }
             await this.broadcast(settings);
           },
@@ -650,16 +763,16 @@ export class AgentOrchestrator {
           break;
         }
 
-        stepObservations.push(`Step ${step}: ${turnLog.join(' | ')}`);
-        if (stepObservations.length > 8) stepObservations.shift();
+        stepObservations.push(`Turn ${step}: ${turnLog.join(' | ')}`);
+        if (stepObservations.length > 20) stepObservations.shift();
 
         // Short pacing pause between steps so DOM settles
         await new Promise((r) => setTimeout(r, settings.tuning.stepDelayMs));
       }
 
       if (!controller.signal.aborted && this.state.status !== 'idle' && !this.pausedFlag) {
-        if (this.state.step >= settings.tuning.maxSteps) {
-          const msg = `Reached max steps (${settings.tuning.maxSteps}). Say "continue" to keep going.`;
+        if (settings.tuning.maxSteps > 0 && this.state.step >= settings.tuning.maxSteps) {
+          const msg = `Reached step limit (${settings.tuning.maxSteps}). Say "continue" to keep going.`;
           this.state.caption = msg;
           this.addEntry({ role: 'system', text: msg, status: 'info' });
         }
@@ -710,13 +823,23 @@ export class AgentOrchestrator {
 
     const obsBlock =
       opts.stepObservations.length > 0
-        ? `\n\nPREVIOUS STEPS:\n${opts.stepObservations.slice(opts.compact ? -3 : -8).join('\n')}`
+        ? `\n\nCOMPLETED SO FAR:\n${opts.stepObservations.slice(opts.compact ? -5 : -18).join('\n')}`
         : '';
 
+    const notesBlock = this.savedNotes
+      ? `\n\nSAVED NOTES IN MEMORY (${this.savedNotes.length} chars):\n${this.savedNotes.slice(0, 1600)}`
+      : '';
+
+    const planBlock =
+      this.state.planSteps.length > 0
+        ? `\n\n${formatPlanForPrompt(this.state.planSteps)}`
+        : '';
+
+    // Internal turn counter helps the model keep sequence; planBlock shows real dynamic k/N progress
     const userText = opts.compact
-      ? `GOAL: ${opts.userGoal}\nSTEP: ${opts.step}/${opts.settings.tuning.maxSteps}${obsBlock}\n\n${opts.snapshotText}\n\nReply with JSON action line(s) only:`
+      ? `GOAL: ${opts.userGoal}\nTURN: ${opts.step}${planBlock}${obsBlock}${notesBlock}\n\n${opts.snapshotText}\n\nReply with JSON action line(s) only:`
       : `USER REQUEST: ${opts.userGoal}
-STEP: ${opts.step}/${opts.settings.tuning.maxSteps}${obsBlock}
+TURN: ${opts.step}${planBlock}${obsBlock}${notesBlock}
 
 CURRENT PAGE STATE:
 ${opts.snapshotText}
@@ -822,6 +945,7 @@ Respond with strict NDJSON action line(s).`;
     }
 
     if (action.type === 'new_tab') {
+      this.previousTabId = tabId;
       const created = await chrome.tabs.create({ url: action.url || 'about:blank', active: true });
       if (created.id !== undefined) {
         this.state.activeTabId = created.id;
@@ -836,6 +960,46 @@ Respond with strict NDJSON action line(s).`;
         }
       }
       return { ok: true, message: `Opened new tab${action.url ? `: ${action.url}` : ''}` };
+    }
+
+    if (action.type === 'split_screen') {
+      const currentTab = tabId !== null ? await chrome.tabs.get(tabId).catch(() => null) : null;
+      const targetTabId = action.tabId ?? (this.previousTabId && this.previousTabId !== tabId ? this.previousTabId : null);
+      if (!currentTab || targetTabId === null || targetTabId === currentTab.id) {
+        return { ok: false, message: 'Open a second tab first before calling split_screen.' };
+      }
+      const leftWin = await chrome.windows.get(currentTab.windowId);
+      // On macOS, exiting fullscreen must finish in its own update call before setting bounds
+      if (leftWin.state === 'fullscreen' || leftWin.state === 'maximized') {
+        await chrome.windows.update(leftWin.id!, { state: 'normal' });
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      const normalWin = await chrome.windows.get(leftWin.id!);
+      const baseLeft = normalWin.left ?? 0;
+      const baseTop = normalWin.top ?? 0;
+      const totalWidth = Math.max(960, normalWin.width ?? 1440);
+      const totalHeight = Math.max(600, normalWin.height ?? 900);
+      const halfW = Math.floor(totalWidth / 2);
+
+      // Move the OTHER tab (e.g. source YouTube tab) to left half, current active tab (e.g. Google Docs) stays on right half
+      const rightTabId = currentTab.id!;
+      await chrome.windows.update(normalWin.id!, {
+        state: 'normal',
+        left: baseLeft + halfW,
+        top: baseTop,
+        width: totalWidth - halfW,
+        height: totalHeight,
+      });
+      await chrome.windows.create({
+        tabId: targetTabId,
+        left: baseLeft,
+        top: baseTop,
+        width: halfW,
+        height: totalHeight,
+        focused: false,
+      });
+      this.state.activeTabId = rightTabId;
+      return { ok: true, message: 'Split screen side-by-side (left & right windows)' };
     }
 
     if (action.type === 'switch_tab') {
@@ -867,11 +1031,15 @@ Respond with strict NDJSON action line(s).`;
       return { ok: true, message: `Waited ${ms}ms` };
     }
 
-    // Content-script actions (click, type, select, hover, scroll, press, highlight, arrow, annotate, clear_annotations)
+    // Content-script actions (click, type, select, hover, scroll, press, write_notes, highlight, arrow, annotate, clear_annotations)
     if (tabId === null) return { ok: false, message: 'No active tab' };
+    const effectiveAction: AgentAction =
+      action.type === 'write_notes' && !action.text?.trim() && this.savedNotes
+        ? { ...action, text: this.savedNotes }
+        : action;
     const result = await sendToTab<ActionExecResult>(tabId, {
       type: 'CONTENT_EXEC_ACTION',
-      action,
+      action: effectiveAction,
       mode,
     });
     if (!result) {
@@ -944,8 +1112,201 @@ Respond with strict NDJSON action line(s).`;
     }
   }
 
+  private async getLivePageElements(
+    query?: string
+  ): Promise<{ ok: boolean; url: string; title: string; elements: string }> {
+    const settings = await loadSettings();
+    const tab = await getActiveTab();
+    if (!tab?.id) {
+      return { ok: false, url: '', title: '', elements: '(No active tab)' };
+    }
+    if (isRestrictedBrowserUrl(tab.url)) {
+      return {
+        ok: true,
+        url: tab.url ?? '',
+        title: tab.title ?? '',
+        elements: '(Restricted browser page — use navigate_url to open a website)',
+      };
+    }
+    try {
+      const { snapshot } = await captureTabPerception(tab, settings, false);
+      const formatted = formatSnapshotForPrompt(
+        snapshot,
+        [],
+        query ? 60 : 40,
+        true,
+        query
+      );
+      return {
+        ok: true,
+        url: snapshot.url,
+        title: snapshot.title,
+        elements: formatted.slice(0, 3200),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        url: tab.url ?? '',
+        title: tab.title ?? '',
+        elements: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  /**
+   * Executes a single tool call sent directly over the Gemini Live Duplex WebSocket.
+   * Easy/unambiguous actions (navigate, scroll, keys, split screen, clear) run immediately on Gemini Live 1.
+   * Accurate or multi-step tasks (clicking, typing, prompting, forms, notes) delegate to AgentOrchestrator
+   * running the user's configured preset model (e.g. gemini-4-hydrogen).
+   */
+  async executeLiveToolCall(
+    name: string,
+    args: Record<string, unknown>
+  ): Promise<Record<string, unknown>> {
+    const settings = await loadSettings();
+    const mode = this.state.mode ?? settings.mode;
+    const tab = await getActiveTab();
+    if (tab?.id !== undefined) {
+      this.state.activeTabId = tab.id;
+      this.state.activeUrl = tab.url ?? '';
+    }
+
+    const route = resolveLiveToolRoute(name, args);
+
+    if (route.kind === 'inspect') {
+      const page = await this.getLivePageElements(route.query);
+      return {
+        ok: page.ok,
+        message: page.ok
+          ? 'Read-only snapshot ready. For clicking or typing, call delegate_task with the exact user goal.'
+          : page.elements,
+        url: page.url,
+        title: page.title,
+        elements: page.elements,
+      };
+    }
+
+    if (route.kind === 'delegate') {
+      if (!route.task) {
+        return { ok: false, message: `Unsupported or empty delegated task from tool: ${name}` };
+      }
+      const presetModel = settings.providers[settings.activeProvider].model;
+      this.addEntry({
+        role: 'system',
+        text: `Live -> ${presetModel}: ${route.redirectedFrom ? `routed ${route.redirectedFrom} for accuracy` : 'handling task'}`,
+        status: 'info',
+      });
+      await this.broadcast(settings);
+
+      await this.startPrompt(route.task, mode, 'voice');
+
+      const finalStatus = this.state.status;
+      const finalCaption = this.state.caption;
+      const ok = finalStatus !== 'error' && finalStatus !== 'stopped';
+      const summary = this.state.lastError || finalCaption || 'Task finished.';
+      if (this.state.isVoiceActive && finalStatus === 'idle') {
+        this.state.status = 'listening';
+        await this.broadcast(settings);
+      }
+      return {
+        ok,
+        status: finalStatus,
+        delegatedTo: presetModel,
+        message: summary,
+      };
+    }
+
+    let action: AgentAction | null = null;
+    switch (route.name) {
+      case 'scroll_page': {
+        const dir = typeof args.direction === 'string' ? args.direction.toLowerCase() : 'down';
+        if (['up', 'down', 'left', 'right', 'top', 'bottom'].includes(dir)) {
+          action = {
+            type: 'scroll',
+            direction: dir as 'up' | 'down' | 'left' | 'right' | 'top' | 'bottom',
+          };
+        }
+        break;
+      }
+      case 'navigate_url':
+        if (typeof args.url === 'string' && args.url.trim()) {
+          const url = /^https?:\/\//i.test(args.url.trim())
+            ? args.url.trim()
+            : `https://${args.url.trim()}`;
+          action = { type: 'navigate', url };
+        }
+        break;
+      case 'press_key':
+        if (typeof args.key === 'string' && args.key.trim()) {
+          action = { type: 'press', key: args.key.trim() };
+        }
+        break;
+      case 'clear_annotations':
+        action = { type: 'clear_annotations' };
+        break;
+      case 'split_screen':
+        action = { type: 'split_screen' };
+        break;
+    }
+
+    if (!action) {
+      return { ok: false, message: `Unsupported or invalid live tool call: ${name}` };
+    }
+    if (mode === 'guide' && !isGuideModeAllowed(action)) {
+      return { ok: false, message: 'Skipped: Guide mode does not click or mutate pages.' };
+    }
+
+    const blocked = this.state.activeUrl
+      ? isUrlBlocked(this.state.activeUrl, settings.safety.domainBlocklist)
+      : null;
+    if (blocked && !isRestrictedBrowserUrl(this.state.activeUrl)) {
+      return { ok: false, message: blocked };
+    }
+
+    const risk = classifyActionRisk(action, settings.safety, { currentUrl: this.state.activeUrl });
+    if (risk.requiresConfirm && risk.category && risk.reason) {
+      const controller = new AbortController();
+      this.abortController = controller;
+      const decision = await this.requestConfirmation(
+        action,
+        risk.category,
+        risk.reason,
+        risk.targetSummary ?? action.type,
+        controller.signal
+      );
+      if (this.abortController === controller) this.abortController = null;
+      if (decision !== 'allow') {
+        return { ok: false, message: `Action ${decision === 'stop' ? 'stopped' : 'denied'} by user.` };
+      }
+    }
+
+    this.state.status = 'acting';
+    this.state.caption = this.describeAction(action);
+    await this.broadcast(settings);
+
+    const execController = new AbortController();
+    const res = await this.executeAction(action, mode, execController.signal);
+    if (action.type === 'clear_annotations') {
+      this.state.annotationsCount = 0;
+    }
+    this.addEntry({
+      role: 'action',
+      text: res.message,
+      status: res.ok ? 'ok' : 'error',
+      actionType: action.type,
+      tabUrl: this.state.activeUrl,
+    });
+    this.state.status = 'listening';
+    this.state.caption = res.message;
+    await this.persist();
+    await this.broadcast(settings);
+
+    return { ok: res.ok, message: res.message };
+  }
+
   private describeAction(action: AgentAction, el?: DomElementInfo): string {
-    const label = el?.text || el?.ariaLabel || el?.placeholder || '';
+    const actionLabel = 'label' in action && typeof action.label === 'string' ? action.label : '';
+    const label = el?.text || el?.ariaLabel || el?.placeholder || actionLabel || '';
     const short = label ? `"${label.slice(0, 42)}"` : 'id' in action && action.id !== undefined ? `#${action.id}` : '';
     switch (action.type) {
       case 'click':
@@ -970,6 +1331,12 @@ Respond with strict NDJSON action line(s).`;
         return `Annotating: ${action.text.slice(0, 48)}`;
       case 'clear_annotations':
         return 'Clearing visual guides...';
+      case 'split_screen':
+        return 'Splitting tabs side-by-side...';
+      case 'write_notes':
+        return 'Inserting notes into document...';
+      case 'save_notes':
+        return 'Saving notes...';
       default:
         return action.type;
     }

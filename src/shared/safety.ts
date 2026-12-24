@@ -127,6 +127,9 @@ export function classifyActionRisk(
     action.type === 'scroll' ||
     action.type === 'hover' ||
     action.type === 'wait' ||
+    action.type === 'save_notes' ||
+    action.type === 'plan' ||
+    action.type === 'complete_step' ||
     action.type === 'ask_user' ||
     action.type === 'done'
   ) {
@@ -171,7 +174,8 @@ export function classifyActionRisk(
   }
 
   const el = context.targetElement;
-  const label = [el?.text, el?.ariaLabel, el?.placeholder, el?.name, action.reason]
+  const actionLabel = 'label' in action && typeof action.label === 'string' ? action.label : undefined;
+  const label = [el?.text, el?.ariaLabel, el?.placeholder, el?.name, actionLabel, action.reason]
     .filter(Boolean)
     .join(' ')
     .trim();
@@ -179,6 +183,7 @@ export function classifyActionRisk(
     el?.ariaLabel ||
     el?.placeholder ||
     el?.text ||
+    actionLabel ||
     (action.type === 'type' ? `${action.reason || 'input'} ("${action.text.slice(0, 32)}")` : '') ||
     action.reason ||
     action.type

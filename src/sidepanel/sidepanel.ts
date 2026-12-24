@@ -17,7 +17,6 @@ const driveModeBtn = document.getElementById('driveModeBtn') as HTMLButtonElemen
 const guideModeBtn = document.getElementById('guideModeBtn') as HTMLButtonElement;
 const wakeToggleBtn = document.getElementById('wakeToggleBtn') as HTMLButtonElement;
 const providerSelect = document.getElementById('providerSelect') as HTMLSelectElement;
-const stepBadge = document.getElementById('stepBadge') as HTMLSpanElement;
 const keyBanner = document.getElementById('keyBanner') as HTMLDivElement;
 const keyBannerText = document.getElementById('keyBannerText') as HTMLSpanElement;
 const openSettingsCta = document.getElementById('openSettingsCta') as HTMLButtonElement;
@@ -26,6 +25,9 @@ const previewMeta = document.getElementById('previewMeta') as HTMLSpanElement;
 const previewImg = document.getElementById('previewImg') as HTMLImageElement;
 const closePreviewBtn = document.getElementById('closePreviewBtn') as HTMLButtonElement;
 const confirmSlot = document.getElementById('confirmSlot') as HTMLDivElement;
+const planCard = document.getElementById('planCard') as HTMLDivElement;
+const planBadge = document.getElementById('planBadge') as HTMLSpanElement;
+const planList = document.getElementById('planList') as HTMLOListElement;
 const timeline = document.getElementById('timeline') as HTMLElement;
 const emptyState = document.getElementById('emptyState') as HTMLDivElement;
 const interimBar = document.getElementById('interimBar') as HTMLDivElement;
@@ -42,12 +44,22 @@ let currentState: SessionState | null = null;
 let currentSettings: VectraSettings | null = null;
 let lastTranscriptSignature = '';
 let wakeListeningActive = false;
+let liveVoicePending = false;
+let lastVoiceActive = false;
+let wakeCaptureTimer: ReturnType<typeof setTimeout> | null = null;
+let micHoldTimer: ReturnType<typeof setTimeout> | null = null;
+let micPointerDown = false;
+let micHolding = false;
+let suppressNextMicClick = false;
+const MIC_HOLD_THRESHOLD_MS = 320;
 
 const wakeWord = new WakeWordEngine({
   onWake: (trailingCommand) => {
     const cmd = trailingCommand.trim();
+    // Always open the floating capsule so the user sees VECTRA respond to Hey/Hi Vectra
+    void chrome.runtime.sendMessage({ type: 'VECTRA_TOGGLE_OVERLAY', visible: true });
     if (cmd) {
-      // One-shot: "Hey Vectra, open YouTube" runs immediately then resumes wake-word listening
+      // One-shot: "Hey Vectra, open YouTube" / "Hi Vectra, ..." runs immediately then resumes wake listening
       if (/^(stop|cancel|halt|pause)$/i.test(cmd.replace(/[.!?,]/g, ''))) {
         void chrome.runtime.sendMessage({ type: 'VECTRA_STOP', reason: 'Stopped by voice.' });
       } else {
@@ -56,16 +68,25 @@ const wakeWord = new WakeWordEngine({
       wakeWord.resume();
       return;
     }
-    // Two-step Siri style: "Hey Vectra" -> chime -> actively listen for the command
-    if (currentSettings?.voice) {
-      sidePanelVoice.configure({
-        lang: currentSettings.voice.speechLang,
-        ttsRate: currentSettings.voice.ttsRate,
-        ttsVoice: currentSettings.voice.ttsVoice,
-        bargeIn: currentSettings.voice.bargeInEnabled,
-      });
+    // Two-step: "Hey Vectra" / "Hi Vectra" -> chime -> open capsule -> record ONE single command
+    if (currentState?.isVoiceActive || liveVoicePending) {
+      liveVoicePending = false;
+      void chrome.runtime.sendMessage({ type: 'VECTRA_VOICE_STOP' });
     }
-    sidePanelVoice.start();
+    if (wakeCaptureTimer) clearTimeout(wakeCaptureTimer);
+    statusText.textContent = 'Listening for command...';
+    wakeCaptureTimer = setTimeout(() => {
+      wakeCaptureTimer = null;
+      if (currentSettings?.voice) {
+        sidePanelVoice.configure({
+          lang: currentSettings.voice.speechLang,
+          ttsRate: currentSettings.voice.ttsRate,
+          ttsVoice: currentSettings.voice.ttsVoice,
+          bargeIn: currentSettings.voice.bargeInEnabled,
+        });
+      }
+      sidePanelVoice.start();
+    }, 140);
   },
   onStatus: (listening, error) => {
     wakeListeningActive = listening;
@@ -88,7 +109,7 @@ const wakeWord = new WakeWordEngine({
       });
     }
     if (currentState && currentState.status === 'idle') {
-      statusText.textContent = listening ? 'Say "Hey Vectra"' : 'Ready';
+      statusText.textContent = listening ? 'Say "Hey Vectra" or "Hi Vectra"' : 'Ready';
     }
   },
 });
@@ -154,7 +175,7 @@ function render(state: SessionState, settings?: VectraSettings | null): void {
   };
   statusText.textContent =
     state.status === 'idle' && wakeListeningActive
-      ? 'Say "Hey Vectra"'
+      ? 'Say "Hey Vectra" or "Hi Vectra"'
       : (statusLabels[state.status] ?? state.status);
   wakeToggleBtn.classList.toggle('active', wakeWord.isEnabled());
   ttsToggleBtn.classList.toggle('active', state.ttsEnabled);
@@ -168,7 +189,25 @@ function render(state: SessionState, settings?: VectraSettings | null): void {
   guideModeBtn.classList.toggle('active', state.mode === 'guide');
   providerSelect.value = state.activeProvider;
   modelMeta.textContent = `${PROVIDER_PRESETS[state.activeProvider].name} · ${state.activeModel}`;
-  micBtn.classList.toggle('active', state.isVoiceActive);
+  micBtn.classList.toggle('active', state.isVoiceActive || liveVoicePending);
+  micBtn.title = micHolding
+    ? 'Recording single command — release to send'
+    : state.isVoiceActive
+      ? 'Live voice ON — tap to stop, or hold for single command'
+      : liveVoicePending
+        ? 'Connecting live voice — tap to cancel'
+        : 'Tap: Live voice · Hold: Single command (Alt+Shift+Space)';
+  micBtn.setAttribute('aria-pressed', String(state.isVoiceActive || liveVoicePending || micHolding));
+  if (state.isVoiceActive && !lastVoiceActive) {
+    liveVoicePending = false;
+    wakeWord.pause();
+  } else if (!state.isVoiceActive && lastVoiceActive) {
+    liveVoicePending = false;
+    wakeWord.resume();
+  } else if (state.status === 'error' || state.status === 'stopped') {
+    liveVoicePending = false;
+  }
+  lastVoiceActive = state.isVoiceActive;
   clearAnnBtn.classList.toggle('hidden', state.annotationsCount <= 0);
 
   const busy =
@@ -178,11 +217,39 @@ function render(state: SessionState, settings?: VectraSettings | null): void {
     state.status === 'awaiting_confirm';
   stopBtn.classList.toggle('hidden', !busy);
   sendBtn.classList.toggle('hidden', busy);
-  stepBadge.classList.toggle('hidden', !busy || state.step <= 0);
-  stepBadge.textContent = `${state.step}/${state.maxSteps}`;
 
   interimBar.classList.toggle('hidden', !state.interimTranscript.trim());
   interimBar.textContent = state.interimTranscript.trim();
+
+  // Dynamic k/N task plan checklist (shown only for multi-step goals)
+  const planSteps = state.planSteps ?? [];
+  if (planSteps.length > 1) {
+    const doneCount = planSteps.filter((s) => s.done).length;
+    const firstPending = planSteps.findIndex((s) => !s.done);
+    const activeNum = firstPending === -1 ? planSteps.length : firstPending + 1;
+    planBadge.textContent =
+      firstPending === -1
+        ? `Done ${planSteps.length}/${planSteps.length}`
+        : `Step ${activeNum}/${planSteps.length}`;
+    planList.innerHTML = '';
+    for (let i = 0; i < planSteps.length; i++) {
+      const step = planSteps[i]!;
+      const li = document.createElement('li');
+      const isCurrent = !step.done && i === firstPending;
+      li.className = `plan-item${step.done ? ' done' : isCurrent ? ' current' : ''}`;
+      const dot = document.createElement('span');
+      dot.className = 'plan-dot';
+      dot.textContent = step.done ? '✓' : '';
+      const txt = document.createElement('span');
+      txt.textContent = `${i + 1}. ${step.text}`;
+      li.append(dot, txt);
+      planList.appendChild(li);
+    }
+    planCard.classList.remove('hidden');
+    planCard.dataset.done = String(doneCount);
+  } else {
+    planCard.classList.add('hidden');
+  }
 
   // Check if active provider needs key
   if (currentSettings) {
@@ -395,31 +462,151 @@ providerSelect.addEventListener('change', () => {
   void chrome.runtime.sendMessage({ type: 'VECTRA_SET_PROVIDER', provider }).then(() => hydrate());
 });
 
-micBtn.addEventListener('click', () => {
+function configureSidePanelVoice(): void {
+  if (!currentSettings?.voice) return;
+  sidePanelVoice.configure({
+    lang: currentSettings.voice.speechLang,
+    ttsRate: currentSettings.voice.ttsRate,
+    ttsVoice: currentSettings.voice.ttsVoice,
+    bargeIn: currentSettings.voice.bargeInEnabled,
+  });
+}
+
+function handleMicTap(): void {
   const sttEngine = currentSettings?.voice.sttEngine ?? 'webspeech';
-  if (sttEngine === 'webspeech') {
-    if (sidePanelVoice.isActive() || currentState?.isVoiceActive) {
+  const useLiveDuplex = Boolean(currentSettings?.voice.geminiLiveDuplexEnabled);
+  if (sttEngine === 'webspeech' && !useLiveDuplex) {
+    if (sidePanelVoice.isActive() || currentState?.isVoiceActive || liveVoicePending) {
+      liveVoicePending = false;
       sidePanelVoice.stop();
+      if (currentState?.isVoiceActive) {
+        void chrome.runtime.sendMessage({ type: 'VECTRA_VOICE_STOP' });
+      }
       wakeWord.resume();
     } else {
       wakeWord.pause();
-      if (currentSettings?.voice) {
-        sidePanelVoice.configure({
-          lang: currentSettings.voice.speechLang,
-          ttsRate: currentSettings.voice.ttsRate,
-          ttsVoice: currentSettings.voice.ttsVoice,
-          bargeIn: currentSettings.voice.bargeInEnabled,
-        });
-      }
+      configureSidePanelVoice();
       sidePanelVoice.start();
     }
     return;
   }
-  if (currentState?.isVoiceActive) {
+  if (currentState?.isVoiceActive || liveVoicePending || sidePanelVoice.isActive()) {
+    liveVoicePending = false;
+    sidePanelVoice.stop();
+    micBtn.classList.remove('active');
+    micBtn.setAttribute('aria-pressed', 'false');
     void chrome.runtime.sendMessage({ type: 'VECTRA_VOICE_STOP' });
+    wakeWord.resume();
   } else {
+    liveVoicePending = true;
+    micBtn.classList.add('active');
+    micBtn.setAttribute('aria-pressed', 'true');
+    wakeWord.pause();
     void chrome.runtime.sendMessage({ type: 'VECTRA_VOICE_START' });
   }
+}
+
+// Tap mic = toggle Live Voice (continuous duplex).
+// Press & hold mic = push-to-talk single command (release to send).
+micBtn.addEventListener('pointerdown', (ev) => {
+  if (ev.button !== 0 || micPointerDown) return;
+  micPointerDown = true;
+  micHolding = false;
+  try {
+    micBtn.setPointerCapture(ev.pointerId);
+  } catch {
+    // ignore
+  }
+  if (micHoldTimer) clearTimeout(micHoldTimer);
+  micHoldTimer = setTimeout(() => {
+    micHoldTimer = null;
+    if (!micPointerDown) return;
+    micHolding = true;
+    micBtn.classList.add('holding');
+    micBtn.title = 'Recording single command — release to send';
+    statusText.textContent = 'Hold & speak — release to send...';
+
+    const wasLive = Boolean(currentState?.isVoiceActive || liveVoicePending);
+    liveVoicePending = false;
+    if (wasLive) {
+      void chrome.runtime.sendMessage({ type: 'VECTRA_VOICE_STOP' });
+    }
+    wakeWord.pause();
+    if (wakeCaptureTimer) {
+      clearTimeout(wakeCaptureTimer);
+      wakeCaptureTimer = null;
+    }
+
+    const startPtt = () => {
+      if (!micHolding) return;
+      configureSidePanelVoice();
+      sidePanelVoice.start({ pushToTalk: true });
+    };
+    if (wasLive) {
+      setTimeout(startPtt, 120);
+    } else {
+      startPtt();
+    }
+  }, MIC_HOLD_THRESHOLD_MS);
+});
+
+micBtn.addEventListener('pointerup', (ev) => {
+  if (!micPointerDown) return;
+  micPointerDown = false;
+  try {
+    if (micBtn.hasPointerCapture(ev.pointerId)) {
+      micBtn.releasePointerCapture(ev.pointerId);
+    }
+  } catch {
+    // ignore
+  }
+  if (micHoldTimer) {
+    clearTimeout(micHoldTimer);
+    micHoldTimer = null;
+  }
+  if (micHolding) {
+    micHolding = false;
+    suppressNextMicClick = true;
+    setTimeout(() => {
+      suppressNextMicClick = false;
+    }, 150);
+    micBtn.classList.remove('holding');
+    sidePanelVoice.releasePushToTalk();
+  }
+});
+
+micBtn.addEventListener('pointercancel', (ev) => {
+  if (!micPointerDown) return;
+  micPointerDown = false;
+  try {
+    if (micBtn.hasPointerCapture(ev.pointerId)) {
+      micBtn.releasePointerCapture(ev.pointerId);
+    }
+  } catch {
+    // ignore
+  }
+  if (micHoldTimer) {
+    clearTimeout(micHoldTimer);
+    micHoldTimer = null;
+  }
+  if (micHolding) {
+    micHolding = false;
+    suppressNextMicClick = true;
+    setTimeout(() => {
+      suppressNextMicClick = false;
+    }, 150);
+    micBtn.classList.remove('holding');
+    sidePanelVoice.cancel();
+    wakeWord.resume();
+  }
+});
+
+micBtn.addEventListener('click', () => {
+  if (suppressNextMicClick) {
+    suppressNextMicClick = false;
+    return;
+  }
+  handleMicTap();
 });
 
 stopBtn.addEventListener('click', () => {

@@ -53,9 +53,8 @@
           <button class="mode-btn active" id="driveModeBtn">Drive</button>
           <button class="mode-btn guide" id="guideModeBtn">Guide</button>
         </div>
-        <button class="wake-pill" id="wakeToggleBtn" title="Toggle hands-free 'Hey VECTRA' / 'Hi VECTRA' wake word">Wake</button>
+        <button class="wake-pill" id="wakeToggleBtn" title='Wake word: say "Hey Vectra" or "Hi Vectra" to open and record one command'>Wake</button>
         <select class="provider-select" id="providerSelect" title="Active AI provider"></select>
-        <span class="step-badge hidden" id="stepBadge"></span>
       </div>
 
       <div class="key-banner hidden" id="keyBanner">
@@ -73,6 +72,14 @@
 
       <div class="confirm-slot hidden" id="confirmSlot"></div>
 
+      <div class="plan-card hidden" id="planCard">
+        <div class="plan-head">
+          <span class="plan-title">Task Plan</span>
+          <span class="plan-badge" id="planBadge">Step 1/1</span>
+        </div>
+        <ol class="plan-list" id="planList"></ol>
+      </div>
+
       <main class="timeline" id="timeline">
         <div class="empty-state" id="emptyState">
           <div class="empty-orb"></div>
@@ -87,14 +94,14 @@
             <button class="chip" data-mode="drive" data-prompt="Find the search bar and wait for what I want to search.">Find the search bar</button>
             <button class="chip" data-mode="drive" data-prompt="Scroll down slowly and tell me what sections are on this page.">Scan page sections</button>
           </div>
-          <div class="shortcut-hint">Double-tap <kbd>Esc</kbd> anytime to hard-stop</div>
+          <div class="shortcut-hint">Tap mic: Live voice · Hold mic: Single command · Double-tap <kbd>Esc</kbd> to stop</div>
         </div>
       </main>
 
       <footer class="composer">
         <div class="interim-bar hidden" id="interimBar"></div>
         <form class="composer-row" id="promptForm">
-          <button class="mic-btn" type="button" id="micBtn" title="Start/stop voice (Alt+Shift+Space)">
+          <button class="mic-btn" type="button" id="micBtn" title="Tap: Live voice · Hold: Single command (Alt+Shift+Space)">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
               <rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 17v4"/>
             </svg>

@@ -4,6 +4,9 @@ import type { VectraSettings, ProviderId } from './types';
 const SETTINGS_KEY = 'vectra_settings_v1';
 const HISTORY_KEY = 'vectra_history_v1';
 const TTS_DEFAULT_OFF_MIGRATION_KEY = 'vectra_tts_default_off_v2';
+const UNLIMITED_STEPS_MIGRATION_KEY = 'vectra_unlimited_steps_v3';
+const HYDROGEN_MODEL_MIGRATION_KEY = 'vectra_hydrogen_test_v4';
+const LIVE1_FIX_MIGRATION_KEY = 'vectra_live1_fix_v5';
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -70,6 +73,18 @@ export function mergeSettings(raw: unknown): VectraSettings {
     if (typeof raw.voice.geminiLiveVoice === 'string' && raw.voice.geminiLiveVoice.trim()) {
       voice.geminiLiveVoice = raw.voice.geminiLiveVoice.trim();
     }
+    if (typeof raw.voice.geminiLiveDuplexEnabled === 'boolean') {
+      voice.geminiLiveDuplexEnabled = raw.voice.geminiLiveDuplexEnabled;
+    }
+    if (
+      typeof raw.voice.geminiLiveFrameIntervalMs === 'number' &&
+      Number.isFinite(raw.voice.geminiLiveFrameIntervalMs)
+    ) {
+      voice.geminiLiveFrameIntervalMs = Math.max(
+        1000,
+        Math.min(8000, Math.round(raw.voice.geminiLiveFrameIntervalMs))
+      );
+    }
     if (typeof raw.voice.autoListenAfterReply === 'boolean') {
       voice.autoListenAfterReply = raw.voice.autoListenAfterReply;
     }
@@ -123,7 +138,7 @@ export function mergeSettings(raw: unknown): VectraSettings {
   const tuning = { ...defaults.tuning };
   if (isRecord(raw.tuning)) {
     if (typeof raw.tuning.maxSteps === 'number' && Number.isFinite(raw.tuning.maxSteps)) {
-      tuning.maxSteps = Math.max(1, Math.min(50, Math.round(raw.tuning.maxSteps)));
+      tuning.maxSteps = Math.max(0, Math.min(200, Math.round(raw.tuning.maxSteps)));
     }
     if (typeof raw.tuning.stepDelayMs === 'number' && Number.isFinite(raw.tuning.stepDelayMs)) {
       tuning.stepDelayMs = Math.max(100, Math.min(4000, Math.round(raw.tuning.stepDelayMs)));
@@ -163,19 +178,46 @@ export async function loadSettings(): Promise<VectraSettings> {
     SETTINGS_KEY,
     LEGACY_SETTINGS_KEY,
     TTS_DEFAULT_OFF_MIGRATION_KEY,
+    UNLIMITED_STEPS_MIGRATION_KEY,
+    HYDROGEN_MODEL_MIGRATION_KEY,
+    LIVE1_FIX_MIGRATION_KEY,
   ]);
   const raw = result[SETTINGS_KEY] ?? result[LEGACY_SETTINGS_KEY];
   const merged = mergeSettings(raw);
+  let dirty = false;
   if (!result[SETTINGS_KEY] && result[LEGACY_SETTINGS_KEY]) {
-    // Preserve saved API keys and preferences when upgrading from the previous OpenDive name
-    await chrome.storage.local.set({ [SETTINGS_KEY]: merged });
+    dirty = true;
   }
+  const extraFlags: Record<string, unknown> = {};
   if (!result[TTS_DEFAULT_OFF_MIGRATION_KEY]) {
     merged.voice.ttsEngine = 'off';
-    await chrome.storage.local.set({
-      [SETTINGS_KEY]: merged,
-      [TTS_DEFAULT_OFF_MIGRATION_KEY]: true,
-    });
+    extraFlags[TTS_DEFAULT_OFF_MIGRATION_KEY] = true;
+    dirty = true;
+  }
+  if (!result[UNLIMITED_STEPS_MIGRATION_KEY]) {
+    merged.tuning.maxSteps = 0;
+    extraFlags[UNLIMITED_STEPS_MIGRATION_KEY] = true;
+    dirty = true;
+  }
+  if (!result[HYDROGEN_MODEL_MIGRATION_KEY]) {
+    merged.providers.gemini.model = 'gemini-4-hydrogen';
+    merged.providers.gemini.supportsVision = true;
+    extraFlags[HYDROGEN_MODEL_MIGRATION_KEY] = true;
+    dirty = true;
+  }
+  if (!result[LIVE1_FIX_MIGRATION_KEY]) {
+    // gemini-live-duplex-1 requires the Interactions API; gemini-live-1 works directly on BidiGenerateContent
+    if (merged.voice.geminiLiveModel === 'gemini-live-duplex-1') {
+      merged.voice.geminiLiveModel = 'gemini-live-1';
+    }
+    if (/^gemini-live-/i.test(merged.providers.gemini.model)) {
+      merged.providers.gemini.model = 'gemini-4-hydrogen';
+    }
+    extraFlags[LIVE1_FIX_MIGRATION_KEY] = true;
+    dirty = true;
+  }
+  if (dirty) {
+    await chrome.storage.local.set({ [SETTINGS_KEY]: merged, ...extraFlags });
   }
   return merged;
 }

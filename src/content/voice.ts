@@ -40,6 +40,8 @@ export class ContentVoiceEngine {
   private latestInterim = '';
   private lastFinalIdx = -1;
   private submitTimer: ReturnType<typeof setTimeout> | null = null;
+  private pttFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private pushToTalk = false;
   private cancelled = false;
   private readonly silenceMs = 2200;
 
@@ -62,6 +64,10 @@ export class ContentVoiceEngine {
     if (this.submitTimer) {
       clearTimeout(this.submitTimer);
       this.submitTimer = null;
+    }
+    if (this.pttFlushTimer) {
+      clearTimeout(this.pttFlushTimer);
+      this.pttFlushTimer = null;
     }
   }
 
@@ -94,7 +100,7 @@ export class ContentVoiceEngine {
     }, this.silenceMs);
   }
 
-  start(): void {
+  start(opts?: { pushToTalk?: boolean }): void {
     if (this.active) return;
     const win = window as unknown as {
       SpeechRecognition?: SpeechRecognitionCtor;
@@ -110,6 +116,7 @@ export class ContentVoiceEngine {
       return;
     }
 
+    this.pushToTalk = Boolean(opts?.pushToTalk);
     this.cancelled = false;
     this.accumulated = '';
     this.latestInterim = '';
@@ -155,7 +162,10 @@ export class ContentVoiceEngine {
           return;
         }
         this.callbacks.onInterim(fullPreview);
-        this.scheduleSubmit();
+        // Push-to-talk waits for button release instead of auto-submitting mid-sentence
+        if (!this.pushToTalk) {
+          this.scheduleSubmit();
+        }
       }
     };
     rec.onerror = (ev) => {
@@ -199,11 +209,40 @@ export class ContentVoiceEngine {
 
   /** Stop listening and send any buffered speech immediately (tap mic again to finish speaking). */
   stop(): void {
+    this.pushToTalk = false;
     this.flushBuffer(true);
+  }
+
+  /**
+   * Release a press-and-hold single command: stop recognition and allow a brief grace window
+   * for Chrome Web Speech to emit its final words before sending once.
+   */
+  releasePushToTalk(): void {
+    if (!this.pushToTalk) {
+      this.stop();
+      return;
+    }
+    this.pushToTalk = false;
+    if (!this.recognition) {
+      this.flushBuffer(true);
+      return;
+    }
+    try {
+      this.recognition.stop();
+    } catch {
+      this.flushBuffer(true);
+      return;
+    }
+    if (this.pttFlushTimer) clearTimeout(this.pttFlushTimer);
+    this.pttFlushTimer = setTimeout(() => {
+      this.pttFlushTimer = null;
+      this.flushBuffer(true);
+    }, 240);
   }
 
   /** Hard-cancel listening and discard buffered speech (used by Esc×2). */
   cancel(): void {
+    this.pushToTalk = false;
     this.cancelled = true;
     this.clearTimer();
     this.accumulated = '';
@@ -226,10 +265,11 @@ export class ContentVoiceEngine {
     const utter = new SpeechSynthesisUtterance(text);
     utter.rate = this.ttsRate;
     utter.lang = this.lang;
-    if (this.ttsVoiceName) {
-      const match = window.speechSynthesis.getVoices().find((v) => v.name === this.ttsVoiceName);
-      if (match) utter.voice = match;
-    }
+    const voices = window.speechSynthesis.getVoices();
+    const match = this.ttsVoiceName
+      ? voices.find((v) => v.name === this.ttsVoiceName)
+      : pickNaturalVoice(voices, this.lang);
+    if (match) utter.voice = match;
     utter.onstart = () => this.callbacks.onState(this.active, true);
     utter.onend = () => this.callbacks.onState(this.active, false);
     utter.onerror = () => this.callbacks.onState(this.active, false);
@@ -241,4 +281,60 @@ export class ContentVoiceEngine {
       window.speechSynthesis.cancel();
     }
   }
+}
+
+const PREFERRED_VOICE_ORDER = [
+  'natural',
+  'enhanced',
+  'premium',
+  'neural',
+  'google uk english female',
+  'google us english',
+  'google uk english male',
+  'samantha',
+  'ava',
+  'allison',
+  'susan',
+  'karen',
+  'moira',
+  'daniel',
+  'tessa',
+  'rishi',
+  'serena',
+  'oliver',
+];
+
+const NOVELTY_VOICE_RE =
+  /(albert|bad news|bahh|bells|boing|bubbles|cellos|fred|good news|jester|organ|ralph|superstar|trinoids|whisper|wobble|zarvox|eddy|flo|grandma|grandpa|junior|kathy|reed|rocko|sandy|shelley)/i;
+
+export function pickNaturalVoice(
+  voices: SpeechSynthesisVoice[],
+  lang = 'en-US'
+): SpeechSynthesisVoice | undefined {
+  if (voices.length === 0) return undefined;
+  const langPrefix = (lang.split('-')[0] ?? 'en').toLowerCase();
+  const candidates = voices.filter(
+    (v) => !NOVELTY_VOICE_RE.test(v.name) && v.lang.toLowerCase().startsWith(langPrefix)
+  );
+  const pool = candidates.length > 0 ? candidates : voices.filter((v) => !NOVELTY_VOICE_RE.test(v.name));
+  if (pool.length === 0) return voices[0];
+
+  const scored = [...pool].sort((a, b) => {
+    const score = (v: SpeechSynthesisVoice) => {
+      const n = v.name.toLowerCase();
+      let s = 0;
+      if (v.lang.toLowerCase() === lang.toLowerCase()) s += 40;
+      for (let i = 0; i < PREFERRED_VOICE_ORDER.length; i++) {
+        const kw = PREFERRED_VOICE_ORDER[i]!;
+        if (n.includes(kw)) {
+          s += 100 - i * 4;
+          break;
+        }
+      }
+      if (!v.localService) s += 15; // cloud neural voices in Chrome tend to sound warmer
+      return s;
+    };
+    return score(b) - score(a);
+  });
+  return scored[0];
 }

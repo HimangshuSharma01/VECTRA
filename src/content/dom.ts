@@ -1,3 +1,4 @@
+import { distanceToRect, scoreLabelMatch } from '../shared/matching';
 import { isSensitiveFieldHint, redactSecrets } from '../shared/safety';
 import type { DomElementInfo, DomSnapshot, ElementRect } from '../shared/types';
 
@@ -31,6 +32,10 @@ const INTERACTIVE_SELECTOR = [
   '[role="gridcell"]',
   '[contenteditable="true"]',
   '[contenteditable=""]',
+  '.ace_editor',
+  '.monaco-editor',
+  '.cm-editor',
+  '.CodeMirror',
   '[tabindex]:not([tabindex="-1"])',
 ].join(',');
 
@@ -44,50 +49,289 @@ export function getIndexedElement(id: number): Element | undefined {
   return undefined;
 }
 
+const CLICKABLE_ANCESTOR_SELECTOR = [
+  'a[href]',
+  'button',
+  'input:not([type="hidden"])',
+  'textarea',
+  'select',
+  'summary',
+  '[role="button"]',
+  '[role="link"]',
+  '[role="tab"]',
+  '[role="menuitem"]',
+  '[role="checkbox"]',
+  '[role="radio"]',
+  '[role="switch"]',
+  '[role="option"]',
+  '[role="combobox"]',
+  '[role="searchbox"]',
+  '[role="textbox"]',
+  '[contenteditable="true"]',
+  '[contenteditable=""]',
+].join(',');
+
+function getElementMatchStrings(el: Element): string[] {
+  const candidates: string[] = [];
+  const aria = el.getAttribute('aria-label');
+  const title = el.getAttribute('title');
+  const placeholder =
+    el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
+      ? el.placeholder
+      : el.getAttribute('aria-placeholder') || el.getAttribute('data-placeholder');
+  const readable = getReadableText(el);
+  if (aria) candidates.push(aria);
+  if (title) candidates.push(title);
+  if (placeholder) candidates.push(placeholder);
+  if (readable) candidates.push(readable);
+  if (el instanceof HTMLInputElement && (el.type === 'button' || el.type === 'submit' || el.type === 'reset') && el.value) {
+    candidates.push(el.value);
+  }
+  return candidates;
+}
+
+function getBestLabelScore(el: Element, targetLabel: string): number {
+  const strings = getElementMatchStrings(el);
+  let best = 0;
+  for (const s of strings) {
+    const score = scoreLabelMatch(targetLabel, s);
+    if (score > best) best = score;
+  }
+  return best;
+}
+
+function isDisabledElement(el: Element): boolean {
+  return Boolean((el as HTMLButtonElement).disabled || el.getAttribute('aria-disabled') === 'true');
+}
+
+function isCompactClickableRect(r: DOMRect): boolean {
+  return r.width >= 4 && r.height >= 4 && r.width <= window.innerWidth * 0.75 && r.height <= window.innerHeight * 0.5;
+}
+
+function getElementRectInViewport(el: Element): ElementRect {
+  const r = el.getBoundingClientRect();
+  return { x: r.left, y: r.top, w: r.width, h: r.height };
+}
+
+function collectVisibleInteractiveElements(): Element[] {
+  if (indexedElements.size > 0) {
+    const connected: Element[] = [];
+    for (const el of indexedElements.values()) {
+      if (el.isConnected) connected.push(el);
+    }
+    if (connected.length > 0) return connected;
+  }
+  const roots: Array<{ root: Document | ShadowRoot; offsetX: number; offsetY: number; inIframe: boolean }> = [];
+  collectRoots(document, roots);
+  const found: Element[] = [];
+  const seen = new Set<Element>();
+  for (const { root } of roots) {
+    try {
+      for (const el of root.querySelectorAll(INTERACTIVE_SELECTOR)) {
+        if (seen.has(el) || isElementInsideVECTRA(el)) continue;
+        seen.add(el);
+        found.push(el);
+      }
+    } catch {
+      // ignore selector error
+    }
+  }
+  return found;
+}
+
+function findBestElementByLabel(
+  label: string,
+  hintPoint?: { x: number; y: number }
+): Element | null {
+  const candidates = collectVisibleInteractiveElements();
+  let bestEl: Element | null = null;
+  let bestScore = 0;
+
+  for (const el of candidates) {
+    if (isDisabledElement(el)) continue;
+    const r = el.getBoundingClientRect();
+    if (!isVisibleInViewport(el, r)) continue;
+    let score = getBestLabelScore(el, label);
+    if (score < 35) continue;
+
+    // Slight preference for dedicated semantic controls over large row wrappers
+    if (el.matches('a[href], button, input, textarea, select, [role="button"], [role="link"], [role="tab"]')) {
+      score += 8;
+    }
+    if (r.width > window.innerWidth * 0.5 && r.height > 160) {
+      score -= 18;
+    }
+    // Use (x, y) as a proximity tiebreaker when duplicate labels exist (e.g. multiple Play / Like buttons)
+    if (hintPoint) {
+      const dist = Math.hypot(r.left + r.width / 2 - hintPoint.x, r.top + r.height / 2 - hintPoint.y);
+      score += Math.max(0, 35 - dist / 12);
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestEl = el;
+    }
+  }
+
+  return bestEl;
+}
+
+function deepElementsFromPoint(x: number, y: number): Element[] {
+  const stack: Element[] = [];
+  const seen = new Set<Element>();
+
+  const collectAt = (root: Document | ShadowRoot, px: number, py: number, depth: number): void => {
+    if (depth > 6) return;
+    let hits: Element[] = [];
+    try {
+      hits = root.elementsFromPoint(px, py);
+    } catch {
+      const single = root.elementFromPoint(px, py);
+      if (single) hits = [single];
+    }
+    for (const el of hits) {
+      if (isElementInsideVECTRA(el) || seen.has(el)) continue;
+      seen.add(el);
+      if (el.shadowRoot) {
+        collectAt(el.shadowRoot, px, py, depth + 1);
+      }
+      if (el.tagName === 'IFRAME') {
+        try {
+          const frame = el as HTMLIFrameElement;
+          const doc = frame.contentDocument;
+          if (doc) {
+            const fr = frame.getBoundingClientRect();
+            collectAt(doc, px - fr.left, py - fr.top, depth + 1);
+          }
+        } catch {
+          // cross-origin iframe
+        }
+      }
+      stack.push(el);
+    }
+  };
+
+  collectAt(document, x, y, 0);
+  return stack;
+}
+
+function findNearestInteractive(px: number, py: number, maxDistancePx = 28): Element | null {
+  const candidates = collectVisibleInteractiveElements();
+  let bestEl: Element | null = null;
+  let bestDist = maxDistancePx;
+  let bestArea = Infinity;
+
+  for (const el of candidates) {
+    if (isDisabledElement(el)) continue;
+    const r = el.getBoundingClientRect();
+    if (!isVisibleInViewport(el, r) || !isCompactClickableRect(r)) continue;
+    const dist = distanceToRect(px, py, r);
+    if (dist > maxDistancePx) continue;
+    const area = r.width * r.height;
+    if (dist < bestDist - 0.5 || (Math.abs(dist - bestDist) <= 0.5 && area < bestArea)) {
+      bestDist = dist;
+      bestArea = area;
+      bestEl = el;
+    }
+  }
+  return bestEl;
+}
+
 export function resolveTargetElement(target: {
   id?: number;
+  label?: string;
   x?: number;
   y?: number;
-}): { element: Element | null; point: { x: number; y: number } | null; rect: ElementRect | null } {
+}): {
+  element: Element | null;
+  point: { x: number; y: number } | null;
+  rect: ElementRect | null;
+  matchedBy: 'id' | 'label' | 'coord' | 'none';
+} {
+  const hintPoint =
+    target.x !== undefined && target.y !== undefined
+      ? {
+          x: Math.max(0, Math.min(window.innerWidth - 1, (target.x / 1000) * window.innerWidth)),
+          y: Math.max(0, Math.min(window.innerHeight - 1, (target.y / 1000) * window.innerHeight)),
+        }
+      : undefined;
+
   if (target.id !== undefined) {
     const el = getIndexedElement(target.id);
     if (el) {
-      const r = el.getBoundingClientRect();
+      // Guard against stale/shifted IDs when the caller also supplies a label
+      const labelMatches = !target.label || getBestLabelScore(el, target.label) >= 35;
+      if (labelMatches) {
+        const rect = getElementRectInViewport(el);
+        return {
+          element: el,
+          rect,
+          point: { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 },
+          matchedBy: 'id',
+        };
+      }
+    }
+  }
+
+  if (target.label && target.label.trim()) {
+    const byLabel = findBestElementByLabel(target.label.trim(), hintPoint);
+    if (byLabel) {
+      const rect = getElementRectInViewport(byLabel);
       return {
-        element: el,
-        rect: { x: r.left, y: r.top, w: r.width, h: r.height },
-        point: { x: r.left + r.width / 2, y: r.top + r.height / 2 },
+        element: byLabel,
+        rect,
+        point: { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 },
+        matchedBy: 'label',
       };
     }
   }
-  if (target.x !== undefined && target.y !== undefined) {
-    // Coords from LLM are normalized 0..1000
-    const px = Math.max(0, Math.min(window.innerWidth - 1, (target.x / 1000) * window.innerWidth));
-    const py = Math.max(0, Math.min(window.innerHeight - 1, (target.y / 1000) * window.innerHeight));
-    const el = deepElementFromPoint(px, py);
-    const r = el?.getBoundingClientRect();
+
+  if (hintPoint) {
+    const { x: px, y: py } = hintPoint;
+    const hits = deepElementsFromPoint(px, py);
+
+    // 1. Prefer a compact clickable element directly under (px, py) or its clickable ancestor
+    for (const hit of hits) {
+      const clickable = hit.matches(CLICKABLE_ANCESTOR_SELECTOR)
+        ? hit
+        : hit.closest(CLICKABLE_ANCESTOR_SELECTOR);
+      if (clickable && !isElementInsideVECTRA(clickable)) {
+        const r = clickable.getBoundingClientRect();
+        if (isCompactClickableRect(r)) {
+          return {
+            element: clickable,
+            point: { x: px, y: py },
+            rect: { x: r.left, y: r.top, w: r.width, h: r.height },
+            matchedBy: 'coord',
+          };
+        }
+      }
+    }
+
+    // 2. If coordinates landed in padding/whitespace right beside a button/link, snap within 28px
+    const nearby = findNearestInteractive(px, py, 28);
+    if (nearby) {
+      const rect = getElementRectInViewport(nearby);
+      return {
+        element: nearby,
+        point: { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 },
+        rect,
+        matchedBy: 'coord',
+      };
+    }
+
+    // 3. Fallback for canvases, video players, and custom widgets
+    const rawEl = hits[0] ?? null;
+    const r = rawEl?.getBoundingClientRect();
     return {
-      element: el,
+      element: rawEl,
       point: { x: px, y: py },
       rect: r ? { x: r.left, y: r.top, w: r.width, h: r.height } : null,
+      matchedBy: 'coord',
     };
   }
-  return { element: null, point: null, rect: null };
-}
 
-function deepElementFromPoint(x: number, y: number): Element | null {
-  let el: Element | null = document.elementFromPoint(x, y);
-  while (el && IGNORED_HOST_IDS.has(el.id)) {
-    return null;
-  }
-  let depth = 0;
-  while (el && el.shadowRoot && depth < 6) {
-    const inner = el.shadowRoot.elementFromPoint(x, y);
-    if (!inner || inner === el) break;
-    el = inner;
-    depth++;
-  }
-  return el;
+  return { element: null, point: null, rect: null, matchedBy: 'none' };
 }
 
 function isElementInsideVECTRA(el: Element): boolean {
@@ -187,6 +431,8 @@ function scoreElementPriority(el: DomElementInfo): number {
   const textLower = el.text.toLowerCase();
   const hrefLower = (el.href ?? '').toLowerCase();
 
+  // Real code editors (Ace, Monaco, CodeMirror) take top priority so models never dump code into Search bars
+  if (el.role === 'code_editor') return 130;
   // Search boxes & message compose inputs always come first so small models never miss them
   if (el.tag === 'input' || el.tag === 'textarea' || el.role === 'searchbox' || el.role === 'combobox' || el.editable) {
     if (/(type a message|write a message|send a message|compose|reply|chat message)/.test(hint)) return 125;
@@ -252,8 +498,10 @@ export function buildDomSnapshot(opts: {
       const inputType = el instanceof HTMLInputElement ? el.type.toLowerCase() : undefined;
       if (inputType === 'hidden') continue;
 
+      const isCodeEditor = el.matches('.ace_editor, .monaco-editor, .cm-editor, .CodeMirror');
       // Skip huge wrapper containers that concatenate whole sidebars/lists into one blob
       if (
+        !isCodeEditor &&
         tag !== 'input' &&
         tag !== 'textarea' &&
         tag !== 'select' &&
@@ -295,8 +543,11 @@ export function buildDomSnapshot(opts: {
         h: Math.round(absRect.height),
       };
 
-      const role = el.getAttribute('role') ?? undefined;
-      const ariaLabel = el.getAttribute('aria-label') ?? el.getAttribute('title') ?? undefined;
+      const role = isCodeEditor ? 'code_editor' : (el.getAttribute('role') ?? undefined);
+      const ariaLabel =
+        el.getAttribute('aria-label') ??
+        el.getAttribute('title') ??
+        (isCodeEditor ? 'Code editor / IDE' : undefined);
       const placeholder =
         (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
           ? el.placeholder
@@ -311,13 +562,23 @@ export function buildDomSnapshot(opts: {
           ? true
           : undefined;
       const readable = redactSecrets(getReadableText(el));
-      if (!readable && !ariaLabel && !placeholder && !name && tag !== 'input' && tag !== 'textarea' && tag !== 'select') {
+      if (
+        !isCodeEditor &&
+        !readable &&
+        !ariaLabel &&
+        !placeholder &&
+        !name &&
+        tag !== 'input' &&
+        tag !== 'textarea' &&
+        tag !== 'select'
+      ) {
         continue;
       }
       const inNav = Boolean(
-        el.closest(
-          'nav, aside, [role="navigation"], ytd-guide-renderer, ytd-mini-guide-renderer, tp-yt-app-drawer, #guide, #secondary'
-        )
+        !isCodeEditor &&
+          el.closest(
+            'nav, aside, [role="navigation"], ytd-guide-renderer, ytd-mini-guide-renderer, tp-yt-app-drawer, #guide, #secondary'
+          )
       );
 
       rawEntries.push({
@@ -335,7 +596,7 @@ export function buildDomSnapshot(opts: {
           value,
           checked,
           disabled,
-          editable: (el as HTMLElement).isContentEditable ? true : undefined,
+          editable: isCodeEditor || (el as HTMLElement).isContentEditable ? true : undefined,
           sensitive: sensitive || undefined,
           inIframe: inIframe || undefined,
           inNav: inNav || undefined,
@@ -386,6 +647,25 @@ export function buildDomSnapshot(opts: {
     totalLen += t.length + 1;
   }
 
+  // Enrich excerpt with YouTube video title, description, and any open transcript segments
+  const extraNotes: string[] = [];
+  if (location.hostname.includes('youtube.com') && location.pathname === '/watch') {
+    const titleEl = document.querySelector('h1.ytd-watch-metadata, ytd-watch-metadata h1');
+    if (titleEl?.textContent?.trim()) extraNotes.push(`VIDEO TITLE: ${titleEl.textContent.trim()}`);
+    const descEl = document.querySelector('#description-inner, ytd-text-inline-expander');
+    if (descEl?.textContent?.trim()) {
+      extraNotes.push(`DESCRIPTION: ${descEl.textContent.replace(/\s+/g, ' ').trim().slice(0, 1200)}`);
+    }
+    const segs = Array.from(document.querySelectorAll('ytd-transcript-segment-renderer .segment-text'))
+      .map((n) => n.textContent?.replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+      .slice(0, 120);
+    if (segs.length > 0) {
+      extraNotes.push(`TRANSCRIPT: ${segs.join(' ').slice(0, 1800)}`);
+    }
+  }
+  const combinedExcerpt = [...extraNotes, textParts.join(' ')].filter(Boolean).join('\n\n');
+
   return {
     url: location.href,
     title: document.title,
@@ -399,7 +679,7 @@ export function buildDomSnapshot(opts: {
       scrollWidth: Math.round(document.documentElement.scrollWidth),
     },
     elements,
-    pageTextExcerpt: redactSecrets(textParts.join(' ').slice(0, 2200)),
+    pageTextExcerpt: redactSecrets(combinedExcerpt.slice(0, 3600)),
     maskedCount,
     timestamp: Date.now(),
   };

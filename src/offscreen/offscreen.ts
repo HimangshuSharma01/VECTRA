@@ -139,6 +139,7 @@ let liveWs: WebSocket | null = null;
 let liveMicStream: MediaStream | null = null;
 let liveAudioCtx: AudioContext | null = null;
 let liveProcessor: ScriptProcessorNode | null = null;
+let liveSessionSeq = 0;
 let playbackCtx: AudioContext | null = null;
 let nextPlayTime = 0;
 let activeSources: AudioBufferSourceNode[] = [];
@@ -195,21 +196,108 @@ function float32ToPcm16Base64(samples: Float32Array): string {
   return btoa(binary);
 }
 
+const VECTRA_LIVE_TOOLS = [
+  {
+    name: 'delegate_task',
+    description:
+      'Delegate ANY action requiring precision, clicking, typing, prompting an AI/chat box, searching, filling forms, selecting items, highlighting, writing notes, or multiple steps to VECTRA\'s accurate preset model (e.g. gemini-4-hydrogen). Include exact user intent and what is already open/visible on screen (for example, if a chat panel like Gemini is already open, explicitly state that so it does not toggle it closed).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        task: {
+          type: 'STRING',
+          description:
+            'Complete, self-contained task description including current screen state (e.g. "Gemini is already open on the right. Type \'hello\' in its chat box and press Enter.").',
+        },
+      },
+      required: ['task'],
+    },
+  },
+  {
+    name: 'inspect_page',
+    description:
+      'Read visible text and interactive DOM elements from the active tab to answer questions accurately without guessing.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        query: {
+          type: 'STRING',
+          description: 'Optional keyword to filter relevant elements',
+        },
+      },
+    },
+  },
+  {
+    name: 'navigate_url',
+    description: 'Easy direct action: navigate the active tab directly to a known URL (e.g. https://www.youtube.com).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        url: { type: 'STRING', description: 'Destination URL' },
+      },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'scroll_page',
+    description: 'Easy direct action: scroll the active webpage.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        direction: { type: 'STRING', description: 'One of: up, down, left, right, top, bottom' },
+      },
+      required: ['direction'],
+    },
+  },
+  {
+    name: 'press_key',
+    description: 'Easy direct action: press a simple keyboard key such as Escape, Enter, Tab, or ArrowDown.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        key: { type: 'STRING', description: 'Key name' },
+      },
+      required: ['key'],
+    },
+  },
+  {
+    name: 'split_screen',
+    description: 'Easy direct action: split the current tab and the previous tab side-by-side.',
+    parameters: { type: 'OBJECT', properties: {} },
+  },
+  {
+    name: 'clear_annotations',
+    description: 'Easy direct action: clear all on-screen visual highlights and arrows.',
+    parameters: { type: 'OBJECT', properties: {} },
+  },
+];
+
 async function startGeminiLive(opts: {
   apiKey: string;
   model: string;
   voiceName: string;
   systemInstruction: string;
+  enableTools?: boolean;
 }): Promise<void> {
   stopGeminiLive();
+  const seq = ++liveSessionSeq;
+  let stream: MediaStream;
   try {
-    liveMicStream = await navigator.mediaDevices.getUserMedia({
+    stream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     });
   } catch (err) {
+    if (seq !== liveSessionSeq) return;
     emit({ kind: 'gemini_error', error: err instanceof Error ? err.message : String(err) });
     return;
   }
+
+  // If stopGeminiLive() was called while waiting for getUserMedia, release immediately.
+  if (seq !== liveSessionSeq) {
+    for (const track of stream.getTracks()) track.stop();
+    return;
+  }
+  liveMicStream = stream;
 
   const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(
     opts.apiKey
@@ -218,6 +306,14 @@ async function startGeminiLive(opts: {
   liveWs = ws;
 
   ws.onopen = () => {
+    if (seq !== liveSessionSeq || liveWs !== ws) {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+      return;
+    }
     const modelPath = opts.model.startsWith('models/') ? opts.model : `models/${opts.model}`;
     ws.send(
       JSON.stringify({
@@ -234,6 +330,7 @@ async function startGeminiLive(opts: {
           systemInstruction: {
             parts: [{ text: opts.systemInstruction }],
           },
+          ...(opts.enableTools ? { tools: [{ functionDeclarations: VECTRA_LIVE_TOOLS }] } : {}),
         },
       })
     );
@@ -267,6 +364,9 @@ async function startGeminiLive(opts: {
     try {
       const text = typeof ev.data === 'string' ? ev.data : await (ev.data as Blob).text();
       const msg = JSON.parse(text) as {
+        toolCall?: {
+          functionCalls?: Array<{ id?: string; name?: string; args?: Record<string, unknown> }>;
+        };
         serverContent?: {
           interrupted?: boolean;
           inputTranscription?: { text?: string };
@@ -274,6 +374,18 @@ async function startGeminiLive(opts: {
           modelTurn?: { parts?: Array<{ inlineData?: { mimeType?: string; data?: string } }> };
         };
       };
+      if (msg.toolCall?.functionCalls?.length) {
+        for (const call of msg.toolCall.functionCalls) {
+          if (call.id && call.name) {
+            emit({
+              kind: 'gemini_tool_call',
+              id: call.id,
+              name: call.name,
+              args: call.args ?? {},
+            });
+          }
+        }
+      }
       const sc = msg.serverContent;
       if (!sc) return;
       if (sc.interrupted) {
@@ -331,9 +443,14 @@ function cleanupGeminiLive(): void {
 }
 
 function stopGeminiLive(): void {
+  liveSessionSeq++;
   if (liveWs) {
     const ws = liveWs;
     liveWs = null;
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onerror = null;
+    ws.onclose = null;
     try {
       ws.close();
     } catch {
@@ -369,6 +486,23 @@ chrome.runtime.onMessage.addListener((msg: ExtMessage) => {
           JSON.stringify({
             realtimeInput: {
               mediaChunks: [{ mimeType: 'image/jpeg', data: msg.jpegBase64 }],
+            },
+          })
+        );
+      }
+      break;
+    case 'OFFSCREEN_GEMINI_TOOL_RESPONSE':
+      if (liveWs && liveWs.readyState === WebSocket.OPEN) {
+        liveWs.send(
+          JSON.stringify({
+            toolResponse: {
+              functionResponses: [
+                {
+                  id: msg.id,
+                  name: msg.name,
+                  response: msg.response,
+                },
+              ],
             },
           })
         );

@@ -9,18 +9,21 @@ Talk or type to your browser. VECTRA observes the active tab through a **hybrid 
 - **Monochrome Black & White UI** — Minimal high-contrast Side Panel, Settings dashboard, and floating Shadow DOM capsule with zero visual clutter and a Gemini Live-style moving white screen border.
 - **Side Panel Hub** — Full transcript & action timeline, quick-start chips, masked screenshot preview, provider switcher, 1-click mute/unmute toggle, and inline safety confirmation cards.
 - **Drive vs Guide Modes**:
-  - **Drive**: Animated pointer with click ripples, React/Vue-safe native input typing (with smart `SEARCH_BOX` vs `MESSAGE_BOX` detection), dropdown selection, smooth scrolling, before/after toggle-state detection, repeat-click loop breaker, keyboard shortcuts, direct cross-site navigation (even from `chrome://newtab`), and multi-tab switching.
+  - **Drive**: Animated pointer with click ripples, React/Vue-safe native input typing (with smart `SEARCH_BOX` vs `MESSAGE_BOX` vs `code_editor` detection for Ace/Monaco/CodeMirror and anti-search-bar guards), dynamic `Step k/N` Task Plan checklists with premature-completion blocking, dropdown selection, smooth scrolling, split-screen tiling, cross-tab Google Docs notes (`save_notes` / `write_notes`), before/after toggle-state detection, repeat-click loop breaker, keyboard shortcuts, direct cross-site navigation (even from `chrome://newtab`), and multi-tab switching.
   - **Guide**: Never clicks or mutates — draws pulsing white highlight spotlights, curved SVG arrows, numbered step badges, and auto-clamped callouts.
 - **Bring Your Own Model (BYOM) — zero backend**:
-  - Google Gemini (`gemini-3.5-flash-lite`, `gemini-3.5-flash`, `gemini-3.5-pro`, `gemini-2.5-flash`)
+  - Google Gemini (`gemini-4-hydrogen`, `gemini-helium`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`, plus **Gemini Live 1** hybrid voice/screen duplex)
   - OpenAI (`gpt-4.1`, `gpt-4.1-mini`, `gpt-4o`, `gpt-4o-mini`, `o4-mini`)
   - Anthropic Claude (`claude-sonnet-4-20250514`, `claude-3-7-sonnet-latest`, etc.)
   - OpenRouter, DeepSeek, **Ollama (Local)**, **LM Studio**, and **Custom OpenAI-compatible** endpoints
   - Built-in **Test Connection** button with latency measurement.
 - **Voice Pipeline**:
-  - Opt-in hands-free **Wake Word** (`"Hey Vectra"` / `"Hi Vectra"`) via the Side Panel `Wake` pill (supports both two-step Siri-style listening with a chime and one-shot commands while the Side Panel is open).
-  - Continuous **Web Speech API** STT running inside the Side Panel origin (one-time mic permission for all websites, 2.2s silence grace timer, tap mic again to send early, voice stop phrases).
-  - Optional **OpenAI Whisper STT + OpenAI TTS** and opt-in **Gemini Live Full-Duplex** WebSocket audio.
+  - **Three voice modes**:
+    - **Wake word** (`Wake` pill): say `"Hey Vectra"` or `"Hi Vectra"` to chime, open the floating capsule, and record one command (or run one-shot like *"Hey Vectra, open YouTube"*).
+    - **Tap Mic**: toggle continuous **Live Voice** (uses **Gemini Live 1** hybrid duplex when enabled — easy actions like navigate/scroll/keys/split-screen run instantly, while accurate or multi-step tasks auto-route to your top Model ID preset such as `gemini-4-hydrogen`).
+    - **Press & Hold Mic**: push-to-talk single command (release to send).
+  - Continuous **Web Speech API** STT running inside the Side Panel origin (one-time mic permission for all websites, 2.2s silence grace timer, voice stop phrases).
+  - Optional **OpenAI Whisper STT + OpenAI TTS**, natural browser voice picker with Preview, and opt-in **Gemini Live 1 Hybrid Duplex** WebSocket streaming (masked 960px frames).
   - Audio replies (TTS) default to **off** (silent chat mode); toggle anytime with the header Speaker icon.
 - **Safety & Privacy Guardrails**:
   - Pre-capture privacy masking over password, credit-card, OTP, and custom CSS selector fields (including open Shadow DOMs & same-origin iframes), plus `[REDACTED]` DOM values and secret pattern scrubbing.
@@ -55,7 +58,7 @@ Then select **Ollama (Local)** in VECTRA Settings and click **Test Connection**.
 ```bash
 npm run check
 cd dist
-zip -r ../vectra-v1.1.0.zip . -x "*.map"
+zip -r ../vectra-v1.2.0.zip . -x "*.map"
 ```
 
 ## Keyboard Shortcuts

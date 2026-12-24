@@ -320,7 +320,6 @@ export class FloatingOverlay {
       <div class="capsule" id="capsule" data-status="idle">
         <button class="orb-btn" id="dragOrb" title="Drag VECTRA (click to minimize)"><div class="orb"></div></button>
         <div class="caption" id="caption" title="Drag to move">Ready — talk or type</div>
-        <span class="step-pill hidden" id="stepPill"></span>
         <div class="mode-toggle" role="group" aria-label="Agent mode">
           <button class="mode-btn drive active" id="driveBtn" title="Drive: clicks & types autonomously">Drive</button>
           <button class="mode-btn guide" id="guideBtn" title="Guide: highlights & arrows only">Guide</button>
@@ -557,7 +556,6 @@ export class FloatingOverlay {
     const capsule = this.shadow.getElementById('capsule')!;
     const miniOrb = this.shadow.getElementById('miniOrb')!;
     const caption = this.shadow.getElementById('caption')!;
-    const stepPill = this.shadow.getElementById('stepPill')!;
     const driveBtn = this.shadow.getElementById('driveBtn')!;
     const guideBtn = this.shadow.getElementById('guideBtn')!;
     const micBtn = this.shadow.getElementById('micBtn')!;
@@ -590,9 +588,6 @@ export class FloatingOverlay {
       st.status === 'guiding' ||
       st.status === 'awaiting_confirm';
     stopBtn.classList.toggle('hidden', !busy);
-
-    stepPill.classList.toggle('hidden', !busy || st.step <= 0);
-    stepPill.textContent = `${st.step}/${st.maxSteps}`;
 
     driveBtn.classList.toggle('active', st.mode === 'drive');
     guideBtn.classList.toggle('active', st.mode === 'guide');

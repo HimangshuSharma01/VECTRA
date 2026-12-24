@@ -63,11 +63,16 @@ Available actions:
 - {"type":"new_tab","url":"https://...","reason":"why"}
 - {"type":"switch_tab","tabId":123,"reason":"why"}
 - {"type":"close_tab","reason":"why"}
+- {"type":"split_screen","tabId":123,"reason":"tile current tab left and tabId right side-by-side"}
+- {"type":"save_notes","title":"optional title","content":"structured notes saved in cross-tab memory"}
+- {"type":"write_notes","text":"optional notes (defaults to saved notes)","reason":"insert notes into Google Docs / Notion / active editor"}
 - {"type":"wait","ms":800,"reason":"why"}
 - {"type":"highlight","id":12,"label":"Short label","step":1}  (or x,y,width,height in 0..1000)
 - {"type":"arrow","id":12,"fromSide":"top|bottom|left|right","label":"Click here","step":1}
 - {"type":"annotate","id":12,"text":"Helpful note","step":1}
 - {"type":"clear_annotations"}
+- {"type":"plan","steps":["step 1","step 2","..."]}  (define or refine your checklist of ALL real sub-steps on Turn 1)
+- {"type":"complete_step","step":1,"note":"brief proof seen on screen"}  (mark step N done ONLY after verifying it actually succeeded!)
 - {"type":"ask_user","question":"Clear concise question if truly ambiguous"}
 - {"type":"done","summary":"Concise summary of what was accomplished"}
 
@@ -76,10 +81,20 @@ RELIABILITY RULES:
 2. Never invent element IDs that aren't in the snapshot.
 3. Sensitive fields are marked [REDACTED]; never ask the user to read passwords aloud or try to exfiltrate secrets.
 4. You will receive the updated page state automatically after executing actions, so keep each turn focused (1 "say" line + 1 to 3 cohesive actions max; STOP the turn before actions that navigate or radically change the page).
-5. If an action result shows a toggle button changed state (e.g. Clicked "Pause (k)" (now "Play (k)")), the action SUCCEEDED — emit "done" instead of clicking it again!
-6. When the task is complete, emit {"type":"say",...} and {"type":"done","summary":"..."}.
-7. If the user asks a pure question about the visible page, answer in "say" and "done" without clicking unnecessarily.
-8. Never emit prose outside JSON lines.`;
+5. If an action result shows a toggle button changed state (e.g. Clicked "Pause (k)" (now "Play (k)")), the action SUCCEEDED — mark that step done instead of clicking it again! Before clicking an icon/toggle to open a panel, sidebar, or assistant (e.g. Gemini, ChatGPT, search drawer, menu), CHECK the screenshot and DOM first — if that panel/chat box is ALREADY open and visible, DO NOT click its icon again (that closes it); interact directly with the input inside it.
+6. CODE EDITORS / IDEs (Ace, Monaco, CodeMirror, GeeksforGeeks, LeetCode, etc.):
+   - NEVER type code into a Search bar, header input, or random text box! ALWAYS double-check the element tag/label in the DOM list and screenshot BEFORE typing or pasting.
+   - Look for role="code_editor" (or click directly inside the visible code editor area) and use {"type":"type","id":<code_editor_id>,"text":"...","clear":true,"reason":"code editor"} — VECTRA handles Ace/Monaco/CodeMirror paste safely and preserves newlines/indentation.
+   - Verify the code actually appeared in the editor screenshot on the next turn BEFORE clicking Compile/Run!
+7. STEP-BY-STEP COMPLETION (NEVER STOP EARLY):
+   - Always check the TASK PLAN (1/N, 2/N, ..., N/N). On Turn 1 of a multi-part request, emit {"type":"plan","steps":[...]} if you can make the breakdown sharper.
+   - Execute EVERY step in order (e.g. copy -> paste into IDE -> verify code -> click Compile & Run -> verify output).
+   - Call {"type":"complete_step","step":k} ONLY after the action succeeded and you verified it on screen.
+   - DO NOT emit "done" while ANY step is pending or after a failed action — keep going until ALL N steps are completed and verified!
+8. For multi-part note tasks (e.g. "get notes from this video/page, split the screen, and write them in a Google Doc"), extract/study the page first, call "save_notes", open "https://docs.new", call "split_screen", then call "write_notes".
+9. When ALL N steps are complete and verified, emit {"type":"say",...} and {"type":"done","summary":"..."}.
+10. If the user asks a pure question about the visible page, answer in "say" and "done" without clicking unnecessarily.
+11. Never emit prose outside JSON lines.`;
 
   const modeRules =
     mode === 'guide'
@@ -240,7 +255,7 @@ export function formatSnapshotForPrompt(
     }
   }
 
-  const excerptLimit = compact ? 360 : 2200;
+  const excerptLimit = compact ? 420 : 3600;
   if (snapshot.pageTextExcerpt.trim() && excerptLimit > 0) {
     lines.push('', compact ? 'TEXT:' : 'VISIBLE PAGE TEXT EXCERPT:', snapshot.pageTextExcerpt.slice(0, excerptLimit));
   }
@@ -264,11 +279,16 @@ const VALID_TYPES = new Set<AgentAction['type']>([
   'new_tab',
   'switch_tab',
   'close_tab',
+  'split_screen',
+  'save_notes',
+  'write_notes',
   'wait',
   'highlight',
   'arrow',
   'annotate',
   'clear_annotations',
+  'plan',
+  'complete_step',
   'ask_user',
   'done',
 ]);
@@ -393,6 +413,14 @@ export function validateAction(raw: unknown): AgentAction | null {
     }
     case 'close_tab':
       return { type: 'close_tab', tabId: toNum(obj.tabId), reason: toStr(obj.reason) };
+    case 'split_screen':
+      return { type: 'split_screen', tabId: toNum(obj.tabId), reason: toStr(obj.reason) };
+    case 'save_notes': {
+      const content = toStr(obj.content)?.trim();
+      return content ? { type: 'save_notes', title: toStr(obj.title), content } : null;
+    }
+    case 'write_notes':
+      return { type: 'write_notes', text: toStr(obj.text), reason: toStr(obj.reason) };
     case 'wait':
       return { type: 'wait', ms: toNum(obj.ms), reason: toStr(obj.reason) };
     case 'highlight':
@@ -433,6 +461,20 @@ export function validateAction(raw: unknown): AgentAction | null {
     }
     case 'clear_annotations':
       return { type: 'clear_annotations' };
+    case 'plan': {
+      const steps = Array.isArray(obj.steps)
+        ? obj.steps
+            .map((s) => (typeof s === 'string' ? s.trim() : ''))
+            .filter(Boolean)
+            .slice(0, 12)
+        : [];
+      return steps.length > 0 ? { type: 'plan', steps } : null;
+    }
+    case 'complete_step': {
+      const step = toNum(obj.step);
+      if (step === undefined || step < 1) return null;
+      return { type: 'complete_step', step: Math.round(step), note: toStr(obj.note) };
+    }
     case 'ask_user': {
       const question = toStr(obj.question)?.trim();
       return question ? { type: 'ask_user', question } : null;
@@ -705,6 +747,8 @@ export function isGuideModeAllowed(action: AgentAction): boolean {
     action.type === 'arrow' ||
     action.type === 'annotate' ||
     action.type === 'clear_annotations' ||
+    action.type === 'plan' ||
+    action.type === 'complete_step' ||
     action.type === 'scroll' ||
     action.type === 'wait' ||
     action.type === 'ask_user' ||
@@ -725,6 +769,8 @@ export function isMutatingOrNavAction(action: AgentAction): boolean {
     action.type === 'reload' ||
     action.type === 'new_tab' ||
     action.type === 'switch_tab' ||
-    action.type === 'close_tab'
+    action.type === 'close_tab' ||
+    action.type === 'split_screen' ||
+    action.type === 'write_notes'
   );
 }

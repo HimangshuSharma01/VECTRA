@@ -115,6 +115,24 @@ test('validateAction accepts common navigate aliases', () => {
   });
 });
 
+test('validateAction accepts split_screen, save_notes, and write_notes', () => {
+  assert.deepEqual(validateAction({ type: 'split_screen', tabId: 42 }), {
+    type: 'split_screen',
+    tabId: 42,
+    reason: undefined,
+  });
+  assert.deepEqual(validateAction({ type: 'save_notes', title: 'Cloud', content: '- IaaS\n- PaaS' }), {
+    type: 'save_notes',
+    title: 'Cloud',
+    content: '- IaaS\n- PaaS',
+  });
+  assert.deepEqual(validateAction({ type: 'write_notes' }), {
+    type: 'write_notes',
+    text: undefined,
+    reason: undefined,
+  });
+});
+
 test('resolveDirectNavigationIntent handles known sites and domains while skipping in-site searches', () => {
   assert.deepEqual(resolveDirectNavigationIntent('open google docs'), {
     url: 'https://docs.google.com',

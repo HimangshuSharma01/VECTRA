@@ -109,6 +109,7 @@ export function buildLlmRequest(opts: {
     }key=${encodeURIComponent(keyParam)}`;
 
     const isFlash25 = /^gemini-2\.5-flash(-|$)/i.test(opts.config.model);
+    const isGemini4 = /^gemini-4-/i.test(opts.config.model);
     return {
       url,
       headers: { 'Content-Type': 'application/json' },
@@ -117,8 +118,12 @@ export function buildLlmRequest(opts: {
         contents,
         generationConfig: {
           temperature: opts.temperature,
-          maxOutputTokens: Math.max(maxTokens, 1024),
-          ...(isFlash25 ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+          maxOutputTokens: isGemini4 ? Math.max(maxTokens, 4096) : Math.max(maxTokens, 2048),
+          ...(isFlash25
+            ? { thinkingConfig: { thinkingBudget: 0 } }
+            : isGemini4
+              ? { thinkingConfig: { thinkingLevel: 'medium' } }
+              : {}),
         },
       },
     };

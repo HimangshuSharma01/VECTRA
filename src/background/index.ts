@@ -3,10 +3,12 @@ import { isRestrictedBrowserUrl, isVoiceStopCommand } from '../shared/safety';
 import { loadSettings, updateSettings } from '../shared/storage';
 import type { ExtMessage, OffscreenEvent } from '../shared/types';
 import { AgentOrchestrator } from './agent';
-import { captureTabPerception, ensureContentScript, getActiveTab, sendToTab } from './capture';
+import { captureMaskedFrame, captureTabPerception, ensureContentScript, getActiveTab, sendToTab } from './capture';
 
 let creatingOffscreen: Promise<void> | null = null;
 let liveFrameTimer: ReturnType<typeof setInterval> | null = null;
+let liveFrameInFlight = false;
+let liveFramePending = false;
 let geminiInputBuffer = '';
 let geminiInputTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -91,25 +93,53 @@ function stopLiveFramePump(): void {
     clearInterval(liveFrameTimer);
     liveFrameTimer = null;
   }
+  liveFramePending = false;
 }
 
-function startLiveFramePump(): void {
-  stopLiveFramePump();
-  liveFrameTimer = setInterval(async () => {
-    try {
-      const settings = await loadSettings();
-      if (settings.safety.domOnlyMode || !orchestrator.getState().isVoiceActive) return;
-      const tab = await getActiveTab();
-      if (!tab?.id || isRestrictedBrowserUrl(tab.url)) return;
-      const { screenshotDataUrl } = await captureTabPerception(tab, settings, true);
-      if (!screenshotDataUrl) return;
-      const base64 = screenshotDataUrl.split(',')[1];
-      if (!base64) return;
-      await chrome.runtime.sendMessage({ type: 'OFFSCREEN_GEMINI_SEND_FRAME', jpegBase64: base64 });
-    } catch {
-      // ignore transient frame error
+async function pushLiveFrameNow(force = false): Promise<void> {
+  if (liveFrameInFlight) {
+    if (force) liveFramePending = true;
+    return;
+  }
+  liveFrameInFlight = true;
+  try {
+    const settings = await loadSettings();
+    const state = orchestrator.getState();
+    if (settings.safety.domOnlyMode || !state.isVoiceActive) return;
+    if (
+      !force &&
+      (state.status === 'acting' ||
+        state.status === 'thinking' ||
+        state.status === 'awaiting_confirm')
+    ) {
+      return;
     }
-  }, 2200);
+    const tab = await getActiveTab();
+    if (!tab?.id || isRestrictedBrowserUrl(tab.url)) return;
+    // Crisp 960px JPEG (0.72 quality) without Set-of-Marks badges or DOM index churn
+    const maxWidth = Math.min(Math.max(settings.tuning.screenshotMaxWidth, 960), 1280);
+    const dataUrl = await captureMaskedFrame(tab, settings, maxWidth, 0.72);
+    if (!dataUrl) return;
+    const base64 = dataUrl.split(',')[1];
+    if (!base64) return;
+    await chrome.runtime.sendMessage({ type: 'OFFSCREEN_GEMINI_SEND_FRAME', jpegBase64: base64 });
+  } catch {
+    // ignore transient frame error
+  } finally {
+    liveFrameInFlight = false;
+    if (liveFramePending) {
+      liveFramePending = false;
+      void pushLiveFrameNow(true);
+    }
+  }
+}
+
+function startLiveFramePump(intervalMs = 2200): void {
+  stopLiveFramePump();
+  const safeInterval = Math.max(1000, Math.min(8000, intervalMs));
+  liveFrameTimer = setInterval(() => {
+    void pushLiveFrameNow(false);
+  }, safeInterval);
 }
 
 const orchestrator = new AgentOrchestrator(speakText, stopSpeaking);
@@ -190,13 +220,14 @@ async function startVoice(
   engine: 'webspeech' | 'whisper' | 'gemini-live'
 ): Promise<void> {
   const settings = await loadSettings();
-  if (engine === 'gemini-live') {
+  const useGeminiLive = engine === 'gemini-live' || settings.voice.geminiLiveDuplexEnabled;
+  if (useGeminiLive) {
     const key = settings.providers.gemini.apiKey.trim();
     if (!key) {
       await orchestrator.updateVoiceState(
         false,
         false,
-        'Gemini Live voice requires a Gemini API key in Settings.'
+        'Gemini Live Duplex requires a Gemini API key in Settings.'
       );
       return;
     }
@@ -206,10 +237,12 @@ async function startVoice(
       apiKey: key,
       model: settings.voice.geminiLiveModel,
       voiceName: settings.voice.geminiLiveVoice,
-      systemInstruction:
-        'You are VECTRA, a live full-duplex voice browser assistant. Answer concise questions conversationally. If the user asks you to click, type, navigate, scroll, or highlight something on the webpage, acknowledge briefly in one sentence — VECTRA executes browser actions automatically in parallel.',
+      enableTools: settings.voice.geminiLiveDuplexEnabled,
+      systemInstruction: settings.voice.geminiLiveDuplexEnabled
+        ? 'You are VECTRA\'s real-time voice and live-screen front-end (paired with the user\'s accurate preset model, such as gemini-4-hydrogen). You continuously see the active browser tab (with sensitive fields masked). Handle ONLY easy, unambiguous tasks directly: navigate_url (opening a known URL), scroll_page, press_key (Escape/Enter/Tab/arrows), split_screen, clear_annotations, and answering questions about the live screen (use inspect_page if you need exact text). For EVERYTHING that needs accurate clicking, typing, prompting an AI or chat box (Gemini, ChatGPT, WhatsApp, etc.), searching, selecting items, filling forms, highlighting, writing notes, or multiple steps, DO NOT try to do it yourself — immediately call delegate_task with a complete, self-contained task description including what is already open/visible on screen (e.g. if a Gemini chat panel is already open, state that explicitly so the preset model does not toggle it closed). Keep spoken replies under 1 sentence and wait for tool responses before claiming completion.'
+        : 'You are VECTRA, a live full-duplex voice browser assistant. Answer concise questions conversationally. If the user asks you to click, type, navigate, scroll, or highlight something on the webpage, acknowledge briefly in one sentence — VECTRA executes browser actions automatically in parallel.',
     });
-    startLiveFramePump();
+    startLiveFramePump(settings.voice.geminiLiveFrameIntervalMs);
     return;
   }
 
@@ -257,13 +290,12 @@ async function startVoice(
   await sendToTab(activeTab.id, { type: 'CONTENT_VOICE_CONTROL', command: 'start' });
 }
 
-async function stopVoice(engine: 'webspeech' | 'whisper' | 'gemini-live'): Promise<void> {
+async function stopVoice(_engine?: 'webspeech' | 'whisper' | 'gemini-live'): Promise<void> {
   stopLiveFramePump();
-  if (engine === 'gemini-live') {
-    await chrome.runtime.sendMessage({ type: 'OFFSCREEN_STOP_GEMINI_LIVE' }).catch(() => {});
-  } else if (engine === 'whisper') {
-    await chrome.runtime.sendMessage({ type: 'OFFSCREEN_STOP_WHISPER' }).catch(() => {});
-  }
+  // Always stop both offscreen capture engines so toggling mic OFF works even if
+  // geminiLiveDuplexEnabled or sttEngine changed while a session was active.
+  await chrome.runtime.sendMessage({ type: 'OFFSCREEN_STOP_GEMINI_LIVE' }).catch(() => {});
+  await chrome.runtime.sendMessage({ type: 'OFFSCREEN_STOP_WHISPER' }).catch(() => {});
   if (await isSidePanelOpen()) {
     await chrome.runtime.sendMessage({ type: 'SIDEPANEL_VOICE_CONTROL', command: 'stop' }).catch(() => {});
   }
@@ -310,6 +342,7 @@ async function handleOffscreenEvent(event: OffscreenEvent): Promise<void> {
       break;
     case 'gemini_connected':
       await orchestrator.updateVoiceState(true, false);
+      void pushLiveFrameNow(true);
       break;
     case 'gemini_disconnected':
       stopLiveFramePump();
@@ -336,11 +369,14 @@ async function handleOffscreenEvent(event: OffscreenEvent): Promise<void> {
         break;
       }
       if (geminiInputTimer) clearTimeout(geminiInputTimer);
-      geminiInputTimer = setTimeout(() => {
+      geminiInputTimer = setTimeout(async () => {
         const utterance = geminiInputBuffer.trim();
         geminiInputBuffer = '';
         geminiInputTimer = null;
         if (!utterance) return;
+        const currentSettings = await loadSettings();
+        // When native Gemini Live tool calling is active, Gemini invokes browser tools directly
+        if (currentSettings.voice.geminiLiveDuplexEnabled) return;
         if (
           /\b(click|press|scroll|type|open|go to|navigate|search|fill|select|highlight|show me|point to|where is|find)\b/i.test(
             utterance
@@ -351,11 +387,29 @@ async function handleOffscreenEvent(event: OffscreenEvent): Promise<void> {
       }, 1800);
       break;
     }
-    case 'gemini_transcript_out':
-      if (event.text.trim()) {
-        orchestrator.setStatus('acting', event.text.trim());
+    case 'gemini_tool_call': {
+      const res = await orchestrator.executeLiveToolCall(event.name, event.args);
+      await chrome.runtime
+        .sendMessage({
+          type: 'OFFSCREEN_GEMINI_TOOL_RESPONSE',
+          id: event.id,
+          name: event.name,
+          response: res,
+        })
+        .catch(() => {});
+      if (event.name !== 'inspect_page' && event.name !== 'clear_annotations') {
+        void pushLiveFrameNow(true);
       }
       break;
+    }
+    case 'gemini_transcript_out': {
+      const text = event.text.trim();
+      const status = orchestrator.getState().status;
+      if (text && (status === 'listening' || status === 'idle')) {
+        orchestrator.setStatus(status, text);
+      }
+      break;
+    }
     case 'gemini_error':
       stopLiveFramePump();
       if (event.error.toLowerCase().includes('permission') || event.error.toLowerCase().includes('notallowed')) {

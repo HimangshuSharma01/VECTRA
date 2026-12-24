@@ -50,6 +50,26 @@
             <input id="supportsVisionInput" type="checkbox" />
             <span>Model supports vision (screenshots). Uncheck for fast text-only DOM Set-of-Marks mode.</span>
           </label>
+          <div class="inset-panel span-2 hidden" id="geminiLivePanel">
+            <div class="inset-title">Gemini Live Duplex Stream (Real-Time)</div>
+            <label class="checkbox-row">
+              <input id="geminiLiveDuplexInput" type="checkbox" />
+              <span>Enable real-time full-duplex voice + live masked screen streaming with direct tool calling</span>
+            </label>
+            <div class="form-grid inset-grid">
+              <label class="field">
+                <span>Live Duplex Model ID</span>
+                <input id="geminiLiveDuplexModelInput" type="text" placeholder="gemini-live-1" />
+              </label>
+              <label class="field">
+                <span>Live Frame Interval (ms)</span>
+                <input id="geminiLiveIntervalInput" type="number" min="1000" max="8000" step="200" />
+              </label>
+            </div>
+            <div class="hint">
+              <strong>Hybrid mode:</strong> <code>gemini-live-1</code> handles live voice, screen context, and easy instant actions (navigate, scroll, keys, split screen). Accurate or complex tasks (clicking, typing, prompting AI/chat boxes, forms, notes) automatically route to the top <strong>Model ID</strong> preset (e.g. <code>gemini-4-hydrogen</code>). (<code>gemini-live-duplex-1</code> requires Google's Interactions API.)
+            </div>
+          </div>
           <div class="action-row span-2">
             <button type="button" class="btn-primary" id="testConnBtn">Test Connection</button>
             <span id="testResult" class="test-result"></span>
@@ -83,6 +103,15 @@
           <label class="field">
             <span>TTS Speed (<span id="ttsRateVal">1.05</span>x)</span>
             <input id="ttsRateInput" type="range" min="0.6" max="1.8" step="0.05" />
+          </label>
+          <label class="field span-2">
+            <span>Browser Voice (for free Speech Synthesis)</span>
+            <div class="inline-row">
+              <select id="ttsVoiceSelect">
+                <option value="">Auto (best natural voice)</option>
+              </select>
+              <button type="button" class="btn-ghost" id="previewVoiceBtn">Preview</button>
+            </div>
           </label>
           <label class="field">
             <span>OpenAI TTS Voice</span>
@@ -165,8 +194,8 @@
         <h2>Agent Tuning & Shortcuts</h2>
         <div class="form-grid">
           <label class="field">
-            <span>Max Steps per Task</span>
-            <input id="maxStepsInput" type="number" min="1" max="50" />
+            <span>Max Steps per Task (0 = unlimited, run until done)</span>
+            <input id="maxStepsInput" type="number" min="0" max="200" />
           </label>
           <label class="field">
             <span>Step Delay (ms)</span>

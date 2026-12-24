@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "VECTRA — Virtual Execution, Control & Task Reasoning Agent",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Virtual Execution, Control & Task Reasoning Agent. Voice and screen-control browser agent with Drive & Guide modes, animated cursor, overlays, and safety gates.",
   "icons": {
     "16": "icons/icon16.png",

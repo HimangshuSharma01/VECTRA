@@ -127,6 +127,41 @@ export async function captureTabPerception(
   }
 }
 
+/**
+ * Lightweight masked frame capture for Gemini Live Duplex streaming.
+ * Does NOT rebuild the DOM snapshot, keeping element IDs stable between inspect_page and clicks
+ * and avoiding Set-of-Marks badge flicker on screen.
+ */
+export async function captureMaskedFrame(
+  tab: chrome.tabs.Tab,
+  settings: VectraSettings,
+  maxWidth = 960,
+  quality = 0.72
+): Promise<string | null> {
+  const tabId = tab.id;
+  if (tabId === undefined || isRestrictedBrowserUrl(tab.url)) return null;
+  const ready = await ensureContentScript(tabId, tab.url);
+  if (!ready) return null;
+
+  try {
+    await sendToTab(tabId, {
+      type: 'CONTENT_MASK_SENSITIVE',
+      maskPasswords: settings.safety.maskPasswords,
+      customSelectors: settings.safety.maskCustomSelectors,
+      showMarks: false,
+    });
+    const rawDataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
+      format: 'jpeg',
+      quality: Math.round(Math.max(45, Math.min(92, quality * 100))),
+    });
+    return await compressScreenshot(rawDataUrl, maxWidth, quality);
+  } catch {
+    return null;
+  } finally {
+    await sendToTab(tabId, { type: 'CONTENT_UNMASK_SENSITIVE' });
+  }
+}
+
 export async function waitForTabComplete(tabId: number, timeoutMs = 12000): Promise<void> {
   const existing = await chrome.tabs.get(tabId).catch(() => null);
   if (existing?.status === 'complete') {
