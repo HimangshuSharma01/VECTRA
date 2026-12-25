@@ -165,6 +165,9 @@ export function mergeSettings(raw: unknown): VectraSettings {
     if (typeof raw.tuning.temperature === 'number' && Number.isFinite(raw.tuning.temperature)) {
       tuning.temperature = Math.max(0, Math.min(1.2, raw.tuning.temperature));
     }
+    if (typeof raw.tuning.imageModel === 'string' && raw.tuning.imageModel.trim()) {
+      tuning.imageModel = raw.tuning.imageModel.trim();
+    }
   }
 
   const customSystemPrompt = typeof raw.customSystemPrompt === 'string' ? raw.customSystemPrompt : '';

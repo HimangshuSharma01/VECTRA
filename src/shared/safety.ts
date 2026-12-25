@@ -123,11 +123,22 @@ export function classifyActionRisk(
     action.type === 'highlight' ||
     action.type === 'arrow' ||
     action.type === 'annotate' ||
+    action.type === 'find_text' ||
+    action.type === 'draw_path' ||
+    action.type === 'solve_maze' ||
     action.type === 'clear_annotations' ||
     action.type === 'scroll' ||
+    action.type === 'zoom' ||
     action.type === 'hover' ||
     action.type === 'wait' ||
     action.type === 'save_notes' ||
+    action.type === 'drag' ||
+    action.type === 'draw_stroke' ||
+    action.type === 'draw_shapes' ||
+    action.type === 'generate_image' ||
+    action.type === 'draw_diagram' ||
+    action.type === 'copy_image' ||
+    action.type === 'paste_image' ||
     action.type === 'plan' ||
     action.type === 'complete_step' ||
     action.type === 'ask_user' ||
@@ -273,4 +284,45 @@ export function isVoiceStopCommand(text: string): boolean {
     clean === 'wait stop' ||
     clean === 'vectra stop'
   );
+}
+
+/**
+ * Recognizes spoken responses while a VECTRA confirmation gate (Allow once / Deny & skip / Stop task)
+ * is open so hands-free users can confirm or decline by voice.
+ */
+export function matchVoiceConfirmDecision(text: string): 'allow' | 'deny' | 'stop' | null {
+  const clean = text
+    .trim()
+    .toLowerCase()
+    .replace(/[.!?,;:'"]/g, '')
+    .replace(/\s+/g, ' ');
+  if (!clean) return null;
+
+  if (/\b(stop task|stop it|stop now|cancel task|cancel|abort|halt)\b/.test(clean) || clean === 'stop') {
+    return 'stop';
+  }
+  if (
+    /\b(deny|deny this|deny it|skip|skip it|do not send|dont send|don't send|do not allow|dont allow|reject|no skip|no deny|never mind|nevermind)\b/.test(
+      clean
+    ) ||
+    clean === 'no' ||
+    clean === 'nope'
+  ) {
+    return 'deny';
+  }
+  if (
+    /\b(allow this|allow once|allow it|yes allow|allow|alow|a low|allowed|approve|confirm|go ahead|proceed|send it|yes send|yes please|yes go ahead|okay allow|ok allow|do it)\b/.test(
+      clean
+    ) ||
+    clean === 'yes' ||
+    clean === 'yeah' ||
+    clean === 'yep' ||
+    clean === 'ok' ||
+    clean === 'okay' ||
+    clean === 'sure' ||
+    clean === 'send'
+  ) {
+    return 'allow';
+  }
+  return null;
 }

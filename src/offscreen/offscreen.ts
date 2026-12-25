@@ -138,7 +138,8 @@ function stopWhisper(): void {
 let liveWs: WebSocket | null = null;
 let liveMicStream: MediaStream | null = null;
 let liveAudioCtx: AudioContext | null = null;
-let liveProcessor: ScriptProcessorNode | null = null;
+let liveMicSource: MediaStreamAudioSourceNode | null = null;
+let liveWorkletNode: AudioWorkletNode | null = null;
 let liveSessionSeq = 0;
 let playbackCtx: AudioContext | null = null;
 let nextPlayTime = 0;
@@ -184,13 +185,8 @@ function playPcm24k(base64Pcm: string): void {
   };
 }
 
-function float32ToPcm16Base64(samples: Float32Array): string {
-  const pcm = new Int16Array(samples.length);
-  for (let i = 0; i < samples.length; i++) {
-    const s = Math.max(-1, Math.min(1, samples[i] ?? 0));
-    pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-  }
-  const bytes = new Uint8Array(pcm.buffer);
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
   let binary = '';
   for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i] ?? 0);
   return btoa(binary);
@@ -245,6 +241,17 @@ const VECTRA_LIVE_TOOLS = [
       type: 'OBJECT',
       properties: {
         direction: { type: 'STRING', description: 'One of: up, down, left, right, top, bottom' },
+      },
+      required: ['direction'],
+    },
+  },
+  {
+    name: 'zoom_page',
+    description: 'Easy direct action: natively zoom the active browser tab in, out, or reset to 100%.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        direction: { type: 'STRING', description: 'One of: in, out, reset' },
       },
       required: ['direction'],
     },
@@ -305,7 +312,7 @@ async function startGeminiLive(opts: {
   const ws = new WebSocket(wsUrl);
   liveWs = ws;
 
-  ws.onopen = () => {
+  ws.onopen = async () => {
     if (seq !== liveSessionSeq || liveWs !== ws) {
       try {
         ws.close();
@@ -335,29 +342,54 @@ async function startGeminiLive(opts: {
       })
     );
 
-    // Stream 16kHz PCM mic input
-    liveAudioCtx = new AudioContext({ sampleRate: 16000 });
-    const src = liveAudioCtx.createMediaStreamSource(liveMicStream!);
-    liveProcessor = liveAudioCtx.createScriptProcessor(2048, 1, 1);
-    liveProcessor.onaudioprocess = (ev) => {
-      if (!liveWs || liveWs.readyState !== WebSocket.OPEN) return;
-      const input = ev.inputBuffer.getChannelData(0);
-      liveWs.send(
-        JSON.stringify({
-          realtimeInput: {
-            mediaChunks: [
-              {
-                mimeType: 'audio/pcm;rate=16000',
-                data: float32ToPcm16Base64(input),
-              },
-            ],
-          },
-        })
-      );
-    };
-    src.connect(liveProcessor);
-    liveProcessor.connect(liveAudioCtx.destination);
-    emit({ kind: 'gemini_connected' });
+    // Stream 16kHz PCM mic input via AudioWorkletNode (avoids deprecated ScriptProcessorNode).
+    try {
+      const ctx = new AudioContext({ sampleRate: 16000 });
+      liveAudioCtx = ctx;
+      await ctx.audioWorklet.addModule(chrome.runtime.getURL('pcm-worklet.js'));
+      if (seq !== liveSessionSeq || liveWs !== ws || liveAudioCtx !== ctx || !liveMicStream) {
+        void ctx.close().catch(() => {});
+        return;
+      }
+      const src = ctx.createMediaStreamSource(liveMicStream);
+      const worklet = new AudioWorkletNode(ctx, 'vectra-pcm-capture', {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        channelCount: 1,
+      });
+      worklet.port.onmessage = (ev: MessageEvent<ArrayBuffer>) => {
+        if (seq !== liveSessionSeq || !liveWs || liveWs.readyState !== WebSocket.OPEN) return;
+        if (!(ev.data instanceof ArrayBuffer)) return;
+        liveWs.send(
+          JSON.stringify({
+            realtimeInput: {
+              mediaChunks: [
+                {
+                  mimeType: 'audio/pcm;rate=16000',
+                  data: arrayBufferToBase64(ev.data),
+                },
+              ],
+            },
+          })
+        );
+      };
+      liveMicSource = src;
+      liveWorkletNode = worklet;
+      src.connect(worklet);
+      // Connect silent output so Chromium keeps pulling audio quanta through the worklet.
+      worklet.connect(ctx.destination);
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+      emit({ kind: 'gemini_connected' });
+    } catch (err) {
+      if (seq !== liveSessionSeq) return;
+      stopGeminiLive();
+      emit({
+        kind: 'gemini_error',
+        error: err instanceof Error ? `Audio worklet error: ${err.message}` : String(err),
+      });
+    }
   };
 
   ws.onmessage = async (ev) => {
@@ -427,12 +459,22 @@ async function startGeminiLive(opts: {
 
 function cleanupGeminiLive(): void {
   stopGeminiPlaybackQueue();
-  if (liveProcessor) {
-    liveProcessor.disconnect();
-    liveProcessor = null;
+  if (liveWorkletNode) {
+    try {
+      liveWorkletNode.port.postMessage({ type: 'stop' });
+    } catch {
+      // ignore
+    }
+    liveWorkletNode.port.onmessage = null;
+    liveWorkletNode.disconnect();
+    liveWorkletNode = null;
+  }
+  if (liveMicSource) {
+    liveMicSource.disconnect();
+    liveMicSource = null;
   }
   if (liveAudioCtx) {
-    void liveAudioCtx.close();
+    void liveAudioCtx.close().catch(() => {});
     liveAudioCtx = null;
   }
   if (liveMicStream) {

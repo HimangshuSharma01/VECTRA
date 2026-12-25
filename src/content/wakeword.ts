@@ -76,6 +76,7 @@ export function playWakeChime(): void {
 export interface WakeWordCallbacks {
   onWake: (trailingCommand: string) => void;
   onStatus: (listening: boolean, error?: string) => void;
+  onTranscript?: (text: string, isFinal: boolean) => void;
 }
 
 /**
@@ -178,6 +179,10 @@ export class WakeWordEngine {
         const res = ev.results[i];
         const txt = (res?.[0]?.transcript ?? '').trim();
         if (!txt) continue;
+
+        if (this.callbacks.onTranscript) {
+          this.callbacks.onTranscript(txt, Boolean(res?.isFinal));
+        }
 
         const match = matchWakePhrase(txt);
         if (!match.matched) continue;

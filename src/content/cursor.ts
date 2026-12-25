@@ -1,3 +1,4 @@
+import { computeArrowAndCalloutLayout, type CalloutSide } from '../shared/callout-layout';
 import type { AgentStatus, ElementRect } from '../shared/types';
 
 const ANNOTATIONS_ROOT_ID = 'vectra-annotations-root';
@@ -198,19 +199,67 @@ class VisualGuideLayer {
       }
       .callout {
         position: fixed;
-        max-width: 280px;
-        padding: 9px 13px;
+        min-width: 170px;
+        max-width: 300px;
+        padding: 10px 12px;
         border-radius: 12px;
-        background: rgba(0, 0, 0, 0.94);
-        border: 1px solid rgba(255, 255, 255, 0.45);
-        color: #ffffff;
-        font: 500 12.5px/1.42 -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
-        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
-        backdrop-filter: blur(14px);
+        background: rgba(8, 8, 8, 0.96);
+        border: 1.5px solid rgba(255, 255, 255, 0.72);
+        color: #f5f5f5;
+        font: 500 12.5px/1.44 -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
+        box-shadow: 0 14px 36px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(0, 0, 0, 0.9);
+        backdrop-filter: blur(18px);
+        pointer-events: auto;
       }
-      .callout strong {
+      .callout-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 3px;
+      }
+      .callout-title {
+        font-size: 12.5px;
+        font-weight: 700;
         color: #ffffff;
-        margin-right: 5px;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .callout-step {
+        display: inline-grid;
+        place-items: center;
+        min-width: 18px;
+        height: 18px;
+        padding: 0 4px;
+        border-radius: 999px;
+        background: #ffffff;
+        color: #000000;
+        font-size: 10.5px;
+        font-weight: 800;
+      }
+      .callout-close {
+        all: unset;
+        width: 20px;
+        height: 20px;
+        flex: 0 0 20px;
+        border-radius: 50%;
+        display: grid;
+        place-items: center;
+        color: #a3a3a3;
+        font-size: 14px;
+        line-height: 1;
+        cursor: pointer;
+        border: 1px solid rgba(255, 255, 255, 0.22);
+      }
+      .callout-close:hover {
+        background: #ffffff;
+        color: #000000;
+        border-color: #ffffff;
+      }
+      .callout-body {
+        font-size: 12px;
+        color: #e5e5e5;
       }
       svg.arrows {
         position: fixed;
@@ -220,17 +269,23 @@ class VisualGuideLayer {
         pointer-events: none;
         overflow: visible;
       }
+      .arrow-halo {
+        fill: none;
+        stroke: #000000;
+        stroke-width: 7;
+        stroke-linecap: round;
+        opacity: 0.85;
+      }
       .arrow-path {
         fill: none;
         stroke: #ffffff;
-        stroke-width: 3.5;
+        stroke-width: 3.2;
         stroke-linecap: round;
-        filter: drop-shadow(0 0 3px rgba(0, 0, 0, 0.9)) drop-shadow(0 0 10px rgba(255, 255, 255, 0.55));
-        animation: od-draw 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+        animation: od-draw 420ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
       }
       @keyframes od-draw {
-        from { stroke-dashoffset: 320; opacity: 0.2; }
-        to { stroke-dashoffset: 0; opacity: 1; }
+        from { opacity: 0.15; }
+        to { opacity: 1; }
       }
       .scroll-indicator {
         position: fixed;
@@ -258,6 +313,9 @@ class VisualGuideLayer {
       <defs>
         <marker id="od-arrowhead" markerWidth="11" markerHeight="11" refX="8" refY="5.5" orient="auto">
           <polygon points="0 1, 10 5.5, 0 10" fill="#ffffff" stroke="#000000" stroke-width="0.8" />
+        </marker>
+        <marker id="od-guide-arrow" markerWidth="10" markerHeight="10" refX="6" refY="5" orient="auto">
+          <polygon points="0 1.2, 8.8 5, 0 8.8" fill="#000000" stroke="#ffffff" stroke-width="1.2" />
         </marker>
       </defs>
     `;
@@ -287,13 +345,17 @@ class VisualGuideLayer {
   }
 
   setScreenBorder(status: AgentStatus, overlayVisible: boolean): void {
+    // Only frame the viewport while actively listening, thinking, acting, guiding, or confirming
+    // AND this tab is visible with the overlay active. Never leave a glowing border on background/closed tabs.
     const isActive =
-      status === 'listening' ||
-      status === 'thinking' ||
-      status === 'acting' ||
-      status === 'guiding' ||
-      status === 'awaiting_confirm';
-    if (!isActive && !overlayVisible) {
+      overlayVisible &&
+      !document.hidden &&
+      (status === 'listening' ||
+        status === 'thinking' ||
+        status === 'acting' ||
+        status === 'guiding' ||
+        status === 'awaiting_confirm');
+    if (!isActive) {
       if (this.borderEl) {
         this.borderEl.className = 'screen-border';
         this.borderEl.removeAttribute('data-state');
@@ -303,7 +365,7 @@ class VisualGuideLayer {
     this.ensure();
     if (!this.borderEl) return;
     this.borderEl.setAttribute('data-state', status);
-    this.borderEl.className = isActive ? 'screen-border active' : 'screen-border subtle';
+    this.borderEl.className = 'screen-border active';
   }
 
   async moveTo(x: number, y: number, label = 'VECTRA'): Promise<void> {
@@ -369,16 +431,25 @@ class VisualGuideLayer {
     setTimeout(() => badge.remove(), 780);
   }
 
-  highlight(rect: ElementRect, opts: { label?: string; step?: number; color?: string } = {}): void {
+  highlight(
+    rect: ElementRect,
+    opts: {
+      label?: string;
+      detail?: string;
+      step?: number;
+      color?: string;
+      calloutPos?: { left: number; top: number };
+    } = {}
+  ): void {
     this.ensure();
     if (!this.annotationBox) return;
 
     const hl = document.createElement('div');
     hl.className = 'highlight';
-    hl.style.left = `${rect.x - 5}px`;
-    hl.style.top = `${rect.y - 5}px`;
-    hl.style.width = `${rect.w + 10}px`;
-    hl.style.height = `${rect.h + 10}px`;
+    hl.style.left = `${rect.x - 4}px`;
+    hl.style.top = `${rect.y - 4}px`;
+    hl.style.width = `${rect.w + 8}px`;
+    hl.style.height = `${rect.h + 8}px`;
     if (opts.color) {
       hl.style.borderColor = opts.color;
     }
@@ -393,106 +464,325 @@ class VisualGuideLayer {
       this.annotationBox.appendChild(badge);
     }
 
-    if (opts.label) {
-      this.placeCallout(rect, opts.label, opts.step);
+    if (opts.label || opts.detail) {
+      this.placeCallout(
+        rect,
+        {
+          title: opts.label,
+          body: opts.detail,
+          step: opts.step,
+          fixedPos: opts.calloutPos,
+        },
+        false
+      );
     }
   }
 
   arrow(
     targetRect: ElementRect,
-    opts: { fromSide?: 'top' | 'bottom' | 'left' | 'right'; label?: string; step?: number } = {}
+    opts: {
+      fromSide?: CalloutSide;
+      label?: string;
+      detail?: string;
+      step?: number;
+    } = {}
   ): void {
     this.ensure();
-    if (!this.svgLayer) return;
+    if (!this.svgLayer || !this.annotationBox) return;
 
-    const cx = targetRect.x + targetRect.w / 2;
-    const cy = targetRect.y + targetRect.h / 2;
-    const side =
-      opts.fromSide ??
-      (targetRect.y > 220
-        ? 'top'
-        : targetRect.x > 260
-          ? 'left'
-          : targetRect.x + targetRect.w < window.innerWidth - 260
-            ? 'right'
-            : 'bottom');
-
-    let sx = cx;
-    let sy = cy;
-    let tx = cx;
-    let ty = cy;
-    let qx = cx;
-    let qy = cy;
-
-    const len = 110;
-    if (side === 'top') {
-      tx = cx;
-      ty = Math.max(12, targetRect.y - 8);
-      sx = cx - 44;
-      sy = Math.max(16, ty - len);
-      qx = cx + 18;
-      qy = (sy + ty) / 2;
-    } else if (side === 'bottom') {
-      tx = cx;
-      ty = Math.min(window.innerHeight - 12, targetRect.y + targetRect.h + 8);
-      sx = cx + 44;
-      sy = Math.min(window.innerHeight - 16, ty + len);
-      qx = cx - 18;
-      qy = (sy + ty) / 2;
-    } else if (side === 'left') {
-      tx = Math.max(12, targetRect.x - 8);
-      ty = cy;
-      sx = Math.max(16, tx - len - 20);
-      sy = cy - 36;
-      qx = (sx + tx) / 2;
-      qy = cy + 16;
-    } else {
-      tx = Math.min(window.innerWidth - 12, targetRect.x + targetRect.w + 8);
-      ty = cy;
-      sx = Math.min(window.innerWidth - 16, tx + len + 20);
-      sy = cy - 36;
-      qx = (sx + tx) / 2;
-      qy = cy + 16;
+    // Render & measure the callout first so arrow + callout share one overlap-proof layout
+    // (never covers Compose in top-left, Upgrade in top-right, or fields below "New Message"!).
+    let calloutEl: HTMLDivElement | null = null;
+    let cw = 230;
+    let ch = 64;
+    if (opts.label || opts.detail) {
+      calloutEl = this.createCalloutElement({
+        title: opts.label,
+        body: opts.detail,
+        step: opts.step,
+      });
+      calloutEl.style.visibility = 'hidden';
+      calloutEl.style.top = '12px';
+      calloutEl.style.left = '12px';
+      this.annotationBox.appendChild(calloutEl);
+      cw = calloutEl.offsetWidth || 230;
+      ch = calloutEl.offsetHeight || 64;
     }
+
+    const layout = computeArrowAndCalloutLayout({
+      target: targetRect,
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      calloutSize: { w: cw, h: ch },
+      preferredSide: opts.fromSide,
+    });
+
+    const { sx, sy, qx, qy, tx, ty } = layout.arrow;
+    const d = `M ${sx} ${sy} Q ${qx} ${qy} ${tx} ${ty}`;
+    const group = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+    group.setAttribute('class', 'guide-path-group');
+
+    const halo = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    halo.setAttribute('class', 'arrow-halo');
+    halo.setAttribute('d', d);
+    group.appendChild(halo);
 
     const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     path.setAttribute('class', 'arrow-path');
-    path.setAttribute('d', `M ${sx} ${sy} Q ${qx} ${qy} ${tx} ${ty}`);
-    path.setAttribute('stroke-dasharray', '320');
+    path.setAttribute('d', d);
     path.setAttribute('marker-end', 'url(#od-arrowhead)');
-    this.svgLayer.appendChild(path);
+    group.appendChild(path);
 
-    this.highlight(targetRect, { label: opts.label, step: opts.step });
+    this.svgLayer.appendChild(group);
+
+    this.highlight(targetRect, { step: opts.step });
+    if (calloutEl) {
+      calloutEl.style.left = `${layout.callout.left}px`;
+      calloutEl.style.top = `${layout.callout.top}px`;
+      calloutEl.style.visibility = 'visible';
+    }
   }
 
-  annotate(rect: ElementRect, text: string, step?: number): void {
+  annotate(rect: ElementRect, text: string, step?: number, title?: string): void {
     this.ensure();
-    this.placeCallout(rect, text, step);
+    this.placeCallout(rect, { title, body: text, step });
   }
 
-  private placeCallout(rect: ElementRect, text: string, step?: number): void {
-    if (!this.annotationBox) return;
+  /**
+   * Draws a high-contrast directional polyline path overlay (black outline + white core + arrowheads)
+   * so traced routes/solutions remain clearly visible on BOTH light (e.g. white maze) and dark surfaces.
+   */
+  drawPath(
+    points: Array<{ x: number; y: number }>,
+    opts: { label?: string; arrows?: boolean } = {}
+  ): void {
+    if (points.length < 2) return;
+    this.ensure();
+    if (!this.svgLayer || !this.annotationBox) return;
+
+    const group = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+    group.setAttribute('class', 'guide-path-group');
+
+    const d = points
+      .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${Math.round(p.x)} ${Math.round(p.y)}`)
+      .join(' ');
+
+    // Outer dark halo for contrast against pure-white video/maze corridors
+    const halo = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    halo.setAttribute('d', d);
+    halo.setAttribute('fill', 'none');
+    halo.setAttribute('stroke', '#000000');
+    halo.setAttribute('stroke-width', '5.5');
+    halo.setAttribute('stroke-linecap', 'round');
+    halo.setAttribute('stroke-linejoin', 'round');
+    halo.setAttribute('opacity', '0.9');
+    group.appendChild(halo);
+
+    // Bright white inner path
+    const core = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    core.setAttribute('d', d);
+    core.setAttribute('fill', 'none');
+    core.setAttribute('stroke', '#ffffff');
+    core.setAttribute('stroke-width', '2.6');
+    core.setAttribute('stroke-linecap', 'round');
+    core.setAttribute('stroke-linejoin', 'round');
+    group.appendChild(core);
+
+    // Spaced directional arrowheads so dense maze turns stay clean and readable
+    if (opts.arrows !== false) {
+      let lastArrowX = -999;
+      let lastArrowY = -999;
+      for (let i = 0; i < points.length - 1; i++) {
+        const a = points[i]!;
+        const b = points[i + 1]!;
+        const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+        const isLast = i === points.length - 2;
+        if (!isLast && segLen < 24) continue;
+        const mx = isLast ? b.x : (a.x + b.x) / 2;
+        const my = isLast ? b.y : (a.y + b.y) / 2;
+        if (!isLast && Math.hypot(mx - lastArrowX, my - lastArrowY) < 34) continue;
+        lastArrowX = mx;
+        lastArrowY = my;
+        const angle = (Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI;
+        const tri = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
+        tri.setAttribute('points', '-4.5,-4 5.5,0 -4.5,4');
+        tri.setAttribute('fill', '#000000');
+        tri.setAttribute('stroke', '#ffffff');
+        tri.setAttribute('stroke-width', '1.3');
+        tri.setAttribute('transform', `translate(${mx.toFixed(1)}, ${my.toFixed(1)}) rotate(${angle.toFixed(1)})`);
+        group.appendChild(tri);
+      }
+    }
+
+    this.svgLayer.appendChild(group);
+
+    // Clear Start dot
+    const start = points[0]!;
+    const startBadge = document.createElement('div');
+    startBadge.className = 'step-badge';
+    startBadge.style.left = `${start.x}px`;
+    startBadge.style.top = `${start.y}px`;
+    startBadge.textContent = 'S';
+    this.annotationBox.appendChild(startBadge);
+
+    if (opts.label) {
+      // Compute full bounding box of the path/maze so the popup sits cleanly OUTSIDE and never blocks the solution!
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const p of points) {
+        if (p.x < minX) minX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y > maxY) maxY = p.y;
+      }
+      const pad = 16;
+      this.placeCallout(
+        {
+          x: minX - pad,
+          y: minY - pad,
+          w: maxX - minX + pad * 2,
+          h: maxY - minY + pad * 2,
+        },
+        { title: opts.label },
+        true
+      );
+    }
+  }
+
+  private createCalloutElement(opts: {
+    title?: string;
+    body?: string;
+    step?: number;
+  }): HTMLDivElement {
     const callout = document.createElement('div');
     callout.className = 'callout';
-    if (step !== undefined) {
-      const strong = document.createElement('strong');
-      strong.textContent = `${step}.`;
-      callout.appendChild(strong);
-    }
-    callout.appendChild(document.createTextNode(text));
 
-    const preferBelow = rect.y + rect.h + 78 < window.innerHeight;
-    const top = preferBelow ? rect.y + rect.h + 12 : Math.max(12, rect.y - 68);
-    const left = Math.max(12, Math.min(window.innerWidth - 292, rect.x));
+    const head = document.createElement('div');
+    head.className = 'callout-head';
+
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'callout-title';
+    if (opts.step !== undefined) {
+      const stepEl = document.createElement('span');
+      stepEl.className = 'callout-step';
+      stepEl.textContent = String(opts.step);
+      titleWrap.appendChild(stepEl);
+    }
+    if (opts.title) {
+      titleWrap.appendChild(document.createTextNode(opts.title));
+    }
+    head.appendChild(titleWrap);
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'callout-close';
+    closeBtn.setAttribute('aria-label', 'Close guide note');
+    closeBtn.textContent = '×';
+    closeBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.clearAnnotations();
+    });
+    head.appendChild(closeBtn);
+    callout.appendChild(head);
+
+    if (opts.body) {
+      const bodyEl = document.createElement('div');
+      bodyEl.className = 'callout-body';
+      bodyEl.textContent = opts.body;
+      callout.appendChild(bodyEl);
+    }
+    return callout;
+  }
+
+  private placeCallout(
+    rect: ElementRect,
+    opts: {
+      title?: string;
+      body?: string;
+      step?: number;
+      fixedPos?: { left: number; top: number };
+    },
+    avoidCoveringRect = false
+  ): void {
+    if (!this.annotationBox) return;
+    const callout = this.createCalloutElement(opts);
+
+    // Measure first so positioning never clips past any viewport edge
+    callout.style.visibility = 'hidden';
+    callout.style.top = '12px';
+    callout.style.left = '12px';
+    this.annotationBox.appendChild(callout);
+
+    const cw = callout.offsetWidth || 220;
+    const ch = callout.offsetHeight || 64;
+    const margin = 12;
+    const gap = avoidCoveringRect ? 24 : 14;
+    let top = margin;
+    let left = margin;
+
+    if (opts.fixedPos) {
+      top = opts.fixedPos.top;
+      left = opts.fixedPos.left;
+    } else if (avoidCoveringRect) {
+      // Pick the first side that keeps the popup completely outside the maze/path bounding box
+      const candidates = [
+        // Right side (great when a maze sits on the left/center of Docs!)
+        { ok: rect.x + rect.w + gap + cw + margin <= window.innerWidth, top: Math.max(margin, Math.min(window.innerHeight - ch - margin, rect.y)), left: rect.x + rect.w + gap },
+        // Below (keeps top entrance clearly visible!)
+        { ok: rect.y + rect.h + gap + ch + margin <= window.innerHeight, top: rect.y + rect.h + gap, left: Math.max(margin, Math.min(window.innerWidth - cw - margin, rect.x + Math.max(0, (rect.w - cw) / 2))) },
+        // Above (only with ample clearance above the top maze wall)
+        { ok: rect.y - gap - ch >= margin, top: rect.y - gap - ch, left: Math.max(margin, Math.min(window.innerWidth - cw - margin, rect.x + Math.max(0, (rect.w - cw) / 2))) },
+        // Left side
+        { ok: rect.x - gap - cw >= margin, top: Math.max(margin, Math.min(window.innerHeight - ch - margin, rect.y)), left: rect.x - gap - cw },
+      ];
+      const best = candidates.find((c) => c.ok);
+      if (best) {
+        top = best.top;
+        left = best.left;
+      } else {
+        // Fallback: top-right corner away from the start badge
+        top = Math.max(margin, Math.min(window.innerHeight - ch - margin, 68));
+        left = Math.max(margin, window.innerWidth - cw - margin);
+      }
+    } else {
+      const spaceLeft = rect.x - margin;
+      const spaceRight = window.innerWidth - (rect.x + rect.w) - margin;
+      const spaceAbove = rect.y - margin;
+      if (spaceLeft < cw * 0.6 && spaceRight >= cw + gap) {
+        left = rect.x + rect.w + gap;
+        top = Math.max(margin, Math.min(window.innerHeight - ch - margin, rect.y + (rect.h - ch) / 2));
+      } else if (spaceRight < cw * 0.6 && spaceLeft >= cw + gap) {
+        left = rect.x - cw - gap;
+        top = Math.max(margin, Math.min(window.innerHeight - ch - margin, rect.y + (rect.h - ch) / 2));
+      } else if (spaceAbove >= ch + gap) {
+        top = rect.y - ch - gap;
+        left = Math.max(margin, Math.min(window.innerWidth - cw - margin, rect.x));
+      } else {
+        top = Math.min(window.innerHeight - ch - margin, rect.y + rect.h + gap);
+        left = Math.max(margin, Math.min(window.innerWidth - cw - margin, rect.x));
+      }
+    }
+
     callout.style.top = `${top}px`;
     callout.style.left = `${left}px`;
-    this.annotationBox.appendChild(callout);
+    callout.style.visibility = 'visible';
   }
 
   clearAnnotations(): void {
     if (this.annotationBox) this.annotationBox.innerHTML = '';
     if (this.svgLayer) {
-      this.svgLayer.querySelectorAll('path.arrow-path').forEach((n) => n.remove());
+      this.svgLayer.querySelectorAll('path.arrow-path, g.guide-path-group').forEach((n) => n.remove());
+    }
+    if (this.hideCursorTimer) {
+      clearTimeout(this.hideCursorTimer);
+      this.hideCursorTimer = null;
+    }
+    this.cursorEl?.classList.remove('visible');
+    if (this.shadow) {
+      this.shadow
+        .querySelectorAll('.ripple, .typing-halo, .scroll-indicator')
+        .forEach((n) => n.remove());
     }
   }
 }

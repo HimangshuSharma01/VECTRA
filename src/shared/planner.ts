@@ -1,7 +1,7 @@
 import type { PlanStep } from './types';
 
 const ACTION_VERB_SPLIT_RE =
-  /\s+\band\s+(?=(?:then\s+)?(?:click|press|type|write|paste|copy|clear|select|open|go\s+to|navigate|search|scroll|run|compile|submit|send|split|save|verify|check|close|switch|reload|highlight|point|annotate|find|fill|delete|remove|download|upload|take|prepare|create|ask)\b)/i;
+  /(?:\s+\band\s+|,\s+)(?=(?:then\s+)?(?:give\s+me\s+a\s+guide|guide\s+me|walk\s+me\s+through|teach\s+me|show\s+me\s+how|show\s+me\s+the\s+guide|help\s+me\s+through|click|press|type|write|paste|copy|clear|select|open|go\s+to|navigate|search|scroll|zoom|solve|trace|highlight|point|locate|explain|show|mark|circle|underline|annotate|find|fill|delete|remove|download|upload|take|prepare|create|place|ask|draw|generate|paint|sketch|run|compile|submit|send|split|save|verify|check|close|switch|reload)\b)/i;
 
 const SEQUENTIAL_SPLIT_RE =
   /(?:;\s*|\s*,\s*then\s+|\s+\band\s+then\s+|\s+\bafter\s+that\s*,?\s+|\s+\bthen\s+|\s+\bfinally\s*,?\s+|\s+\bnext\s*,?\s+|(?:^|\s)step\s+\d+\s*[:.)-]?\s*)/i;
@@ -103,12 +103,18 @@ export function getPlanProgress(planSteps: PlanStep[]): {
   };
 }
 
-export function formatPlanForPrompt(planSteps: PlanStep[]): string {
+export function formatPlanForPrompt(
+  planSteps: PlanStep[],
+  resolveMode?: (stepText: string) => 'drive' | 'guide' | null
+): string {
   if (planSteps.length === 0) return '';
   const progress = getPlanProgress(planSteps);
   const lines = [
     `TASK PLAN (${progress.completed}/${progress.total} completed — DO NOT emit "done" until EVERY step is finished and verified on screen!):`,
   ];
+  const resolvedModes = resolveMode ? planSteps.map((s) => resolveMode(s.text)) : [];
+  const hasMixedModes =
+    resolvedModes.includes('drive') && resolvedModes.includes('guide');
   for (let i = 0; i < planSteps.length; i++) {
     const item = planSteps[i]!;
     const tag = item.done
@@ -116,7 +122,9 @@ export function formatPlanForPrompt(planSteps: PlanStep[]): string {
       : i + 1 === progress.currentStepNumber
         ? '[CURRENT]'
         : '[PENDING]';
-    lines.push(`${tag} ${i + 1}. ${item.text}`);
+    const m = hasMixedModes ? resolvedModes[i] : null;
+    const modeTag = m ? ` [${m.toUpperCase()}]` : '';
+    lines.push(`${tag}${modeTag} ${i + 1}. ${item.text}`);
   }
   return lines.join('\n');
 }

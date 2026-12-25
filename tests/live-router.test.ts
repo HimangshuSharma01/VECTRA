@@ -11,6 +11,10 @@ test('resolveLiveToolRoute keeps easy, unambiguous tools directly on Gemini Live
     kind: 'direct',
     name: 'scroll_page',
   });
+  assert.deepEqual(resolveLiveToolRoute('zoom_page', { direction: 'in' }), {
+    kind: 'direct',
+    name: 'zoom_page',
+  });
   assert.deepEqual(resolveLiveToolRoute('press_key', { key: 'Escape' }), {
     kind: 'direct',
     name: 'press_key',

@@ -67,7 +67,17 @@
               </label>
             </div>
             <div class="hint">
-              <strong>Hybrid mode:</strong> <code>gemini-live-1</code> handles live voice, screen context, and easy instant actions (navigate, scroll, keys, split screen). Accurate or complex tasks (clicking, typing, prompting AI/chat boxes, forms, notes) automatically route to the top <strong>Model ID</strong> preset (e.g. <code>gemini-4-hydrogen</code>). (<code>gemini-live-duplex-1</code> requires Google's Interactions API.)
+              <strong>Hybrid mode:</strong> <code>gemini-live-1</code> handles live voice, screen context, and easy instant actions (navigate, scroll, keys, split screen). Accurate or complex tasks (clicking, typing, prompting AI/chat boxes, forms, notes, diagrams, image generation) automatically route to the top <strong>Model ID</strong> preset (e.g. <code>gemini-4-hydrogen</code>). (<code>gemini-live-duplex-1</code> requires Google's Interactions API.)
+            </div>
+            <div class="inset-title" style="margin-top: 12px;">Image Generation (Gemini Nano Banana)</div>
+            <div class="form-grid inset-grid">
+              <label class="field span-2">
+                <span>Nano Banana Model ID</span>
+                <input id="geminiImageModelInput" type="text" placeholder="gemini-nano-banana-3" />
+              </label>
+            </div>
+            <div class="hint">
+              Uses your Google Gemini API key above to generate photos/artworks (e.g. <code>gemini-nano-banana-3</code> or <code>gemini-nano-banana-2.1</code>), copy as PNG, and paste into Excalidraw, Docs, or chats. Note: Nano Banana requires Tier 1 billing (free tier quota is <code>0/0</code>); diagrams/flowcharts render via free SVG automatically.
             </div>
           </div>
           <div class="action-row span-2">

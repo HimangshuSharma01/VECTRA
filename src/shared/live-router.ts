@@ -2,6 +2,7 @@ export const LIVE_DIRECT_TOOLS = new Set([
   'inspect_page',
   'navigate_url',
   'scroll_page',
+  'zoom_page',
   'press_key',
   'split_screen',
   'clear_annotations',

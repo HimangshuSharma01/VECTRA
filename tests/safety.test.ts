@@ -7,6 +7,7 @@ import {
   isSensitiveFieldHint,
   isUrlBlocked,
   isVoiceStopCommand,
+  matchVoiceConfirmDecision,
   matchesDomainPattern,
   redactSecrets,
 } from '../src/shared/safety';
@@ -118,4 +119,21 @@ test('isVoiceStopCommand recognizes spoken hard-stop phrases', () => {
   assert.equal(isVoiceStopCommand('cancel'), true);
   assert.equal(isVoiceStopCommand('vectra stop'), true);
   assert.equal(isVoiceStopCommand('stop scrolling down the page'), false);
+});
+
+test('matchVoiceConfirmDecision handles Allow / Allow this / Deny / Stop confirmations by voice', () => {
+  assert.equal(matchVoiceConfirmDecision('allow'), 'allow');
+  assert.equal(matchVoiceConfirmDecision('alow'), 'allow');
+  assert.equal(matchVoiceConfirmDecision('Allow this'), 'allow');
+  assert.equal(matchVoiceConfirmDecision('Allow once!'), 'allow');
+  assert.equal(matchVoiceConfirmDecision('Yes, go ahead'), 'allow');
+  assert.equal(matchVoiceConfirmDecision('ok'), 'allow');
+  assert.equal(matchVoiceConfirmDecision('okay'), 'allow');
+  assert.equal(matchVoiceConfirmDecision('Deny it'), 'deny');
+  assert.equal(matchVoiceConfirmDecision("Don't allow"), 'deny');
+  assert.equal(matchVoiceConfirmDecision("Don't send"), 'deny');
+  assert.equal(matchVoiceConfirmDecision('Skip'), 'deny');
+  assert.equal(matchVoiceConfirmDecision('Stop task'), 'stop');
+  assert.equal(matchVoiceConfirmDecision('Open YouTube'), null);
+  assert.equal(matchVoiceConfirmDecision('okay what time is it'), null);
 });

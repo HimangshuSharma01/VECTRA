@@ -19,6 +19,7 @@ function copyStaticAssets() {
   copyFile('src/options/options.html', path.join(outDir, 'options.html'));
   copyFile('src/options/options.css', path.join(outDir, 'options.css'));
   copyFile('src/offscreen/offscreen.html', path.join(outDir, 'offscreen.html'));
+  copyFile('src/offscreen/pcm-worklet.js', path.join(outDir, 'pcm-worklet.js'));
   copyFile('src/permissions/mic.html', path.join(outDir, 'mic.html'));
 
   const iconsDir = path.resolve('icons');
@@ -116,7 +117,7 @@ async function buildExtension() {
     await Promise.all(contexts.map((ctx) => ctx.watch()));
     console.log('Watching VECTRA extension sources...');
     fs.watch('src', { recursive: true }, (_event, filename) => {
-      if (filename && (filename.endsWith('.html') || filename.endsWith('.css'))) {
+      if (filename && (filename.endsWith('.html') || filename.endsWith('.css') || filename.endsWith('pcm-worklet.js'))) {
         copyStaticAssets();
       }
     });

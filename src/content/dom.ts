@@ -1,5 +1,6 @@
 import { distanceToRect, scoreLabelMatch } from '../shared/matching';
 import { isSensitiveFieldHint, redactSecrets } from '../shared/safety';
+import { isMetricOrStatusText } from '../shared/visual-target';
 import type { DomElementInfo, DomSnapshot, ElementRect } from '../shared/types';
 
 const MASK_ROOT_ID = 'vectra-mask-root';
@@ -30,6 +31,20 @@ const INTERACTIVE_SELECTOR = [
   '[role="listitem"]',
   '[role="row"]',
   '[role="gridcell"]',
+  '[role="progressbar"]',
+  '[role="meter"]',
+  'progress',
+  'meter',
+  '.vM',
+  '.afW',
+  '.afV [role="button"]',
+  '.afV button',
+  '[data-hovercard-id] [role="button"]',
+  '[data-hovercard-id] button',
+  '[data-tooltip*="remove" i]',
+  '[data-tooltip*="delete" i]',
+  '[role="button"][aria-label*="remove" i]',
+  '[role="button"][aria-label*="delete" i]',
   '[contenteditable="true"]',
   '[contenteditable=""]',
   '.ace_editor',
@@ -139,11 +154,96 @@ function collectVisibleInteractiveElements(): Element[] {
   return found;
 }
 
+const RECIPIENT_CHIP_SELECTOR = '.vR, .afV, [data-hovercard-id], [email]';
+
+function getChipRemoveLabel(el: Element): string | undefined {
+  const chip = el.closest(RECIPIENT_CHIP_SELECTOR);
+  if (!chip) return undefined;
+  const rawAria = (el.getAttribute('aria-label') || el.getAttribute('data-tooltip') || el.getAttribute('title') || '').trim();
+  const isRemoveControl =
+    el.matches('.vM, .afW') ||
+    /\b(remove|delete|clear)\b/i.test(rawAria) ||
+    (Boolean(el.closest('.vR, .afV')) &&
+      (el.getAttribute('role') === 'button' || el.tagName === 'BUTTON') &&
+      !rawAria &&
+      el.getBoundingClientRect().width <= 38);
+  if (!isRemoveControl) return undefined;
+  const who = (
+    chip.getAttribute('data-name') ||
+    chip.getAttribute('data-hovercard-id') ||
+    chip.getAttribute('email') ||
+    (chip as HTMLElement).innerText ||
+    ''
+  )
+    .replace(/\s+/g, ' ')
+    .replace(/[×✕x]$/i, '')
+    .trim()
+    .slice(0, 48);
+  return who ? `Remove recipient ${who}` : rawAria || 'Remove recipient chip';
+}
+
+function isCrossOriginIframe(el: Element): el is HTMLIFrameElement {
+  if (el.tagName !== 'IFRAME') return false;
+  try {
+    return !(el as HTMLIFrameElement).contentDocument;
+  } catch {
+    return true;
+  }
+}
+
+function getOpenCenteredModal(): Element | null {
+  const candidates = Array.from(document.querySelectorAll('[aria-modal="true"], [role="dialog"]'));
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const el = candidates[i]!;
+    if (isElementInsideVECTRA(el)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 260 || r.height < 180) continue;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) continue;
+    if (el.getAttribute('aria-modal') === 'true') return el;
+    // Exclude bottom-right corner popups like Gmail's "New Message" compose window
+    const anchoredBottomRight =
+      r.right >= window.innerWidth - 96 &&
+      r.bottom >= window.innerHeight - 96 &&
+      r.width < window.innerWidth * 0.72;
+    if (anchoredBottomRight) continue;
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    if (Math.abs(cx - window.innerWidth / 2) < window.innerWidth * 0.25 && Math.abs(cy - window.innerHeight / 2) < window.innerHeight * 0.25) {
+      return el;
+    }
+  }
+  return null;
+}
+
+function getCenteredCrossOriginModalIframe(): HTMLIFrameElement | null {
+  const frames = Array.from(document.querySelectorAll('iframe'));
+  for (let i = frames.length - 1; i >= 0; i--) {
+    const frame = frames[i]!;
+    if (isElementInsideVECTRA(frame) || !isCrossOriginIframe(frame)) continue;
+    const r = frame.getBoundingClientRect();
+    if (r.width < 260 || r.height < 180) continue;
+    const style = window.getComputedStyle(frame);
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) continue;
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const hint = `${frame.title} ${frame.getAttribute('aria-label') ?? ''} ${frame.src}`;
+    const looksModal =
+      Boolean(frame.closest('[aria-modal="true"], [role="dialog"]')) ||
+      /(contact|picker|dialog|modal|select)/i.test(hint);
+    if (looksModal && Math.abs(cx - window.innerWidth / 2) < window.innerWidth * 0.28 && Math.abs(cy - window.innerHeight / 2) < window.innerHeight * 0.28) {
+      return frame;
+    }
+  }
+  return null;
+}
+
 function findBestElementByLabel(
   label: string,
   hintPoint?: { x: number; y: number }
 ): Element | null {
   const candidates = collectVisibleInteractiveElements();
+  const activeModal = getOpenCenteredModal();
   let bestEl: Element | null = null;
   let bestScore = 0;
 
@@ -152,7 +252,17 @@ function findBestElementByLabel(
     const r = el.getBoundingClientRect();
     if (!isVisibleInViewport(el, r)) continue;
     let score = getBestLabelScore(el, label);
+    const chipRemove = getChipRemoveLabel(el);
+    if (chipRemove) {
+      const chipScore = scoreLabelMatch(label, chipRemove);
+      if (chipScore > score) score = chipScore;
+    }
     if (score < 35) continue;
+
+    // Strongly prefer elements inside an active centered modal over covered background rows
+    if (activeModal) {
+      score += activeModal.contains(el) ? 120 : -120;
+    }
 
     // Slight preference for dedicated semantic controls over large row wrappers
     if (el.matches('a[href], button, input, textarea, select, [role="button"], [role="link"], [role="tab"]')) {
@@ -290,8 +400,30 @@ export function resolveTargetElement(target: {
     const { x: px, y: py } = hintPoint;
     const hits = deepElementsFromPoint(px, py);
 
-    // 1. Prefer a compact clickable element directly under (px, py) or its clickable ancestor
+    // 1. Stop at a topmost cross-origin iframe so clicks NEVER drill through modals (e.g. Gmail "Select contacts")
+    //    into covered inbox/draft rows behind it!
+    const topHit = hits[0];
+    if (topHit && isCrossOriginIframe(topHit)) {
+      const r = topHit.getBoundingClientRect();
+      return {
+        element: topHit,
+        point: { x: px, y: py },
+        rect: { x: r.left, y: r.top, w: r.width, h: r.height },
+        matchedBy: 'coord',
+      };
+    }
+
+    // 2. Prefer a compact clickable element directly under (px, py) or its clickable ancestor
     for (const hit of hits) {
+      if (isCrossOriginIframe(hit)) {
+        const r = hit.getBoundingClientRect();
+        return {
+          element: hit,
+          point: { x: px, y: py },
+          rect: { x: r.left, y: r.top, w: r.width, h: r.height },
+          matchedBy: 'coord',
+        };
+      }
       const clickable = hit.matches(CLICKABLE_ANCESTOR_SELECTOR)
         ? hit
         : hit.closest(CLICKABLE_ANCESTOR_SELECTOR);
@@ -359,7 +491,11 @@ function isVisibleInViewport(el: Element, rect: DOMRect): boolean {
     return false;
   }
   const style = window.getComputedStyle(el);
-  if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
+  if (style.display === 'none' || style.visibility === 'hidden') {
+    return false;
+  }
+  // Gmail recipient chip "x" controls can have opacity:0 until hovered; still expose them so clicking works
+  if (parseFloat(style.opacity) === 0 && !getChipRemoveLabel(el)) {
     return false;
   }
   return true;
@@ -399,7 +535,12 @@ function getReadableText(el: Element): string {
     return '';
   }
   const raw = (el as HTMLElement).innerText ?? el.textContent ?? '';
-  return raw.replace(/\s+/g, ' ').trim().slice(0, 120);
+  const cleaned = raw.replace(/\s+/g, ' ').trim().slice(0, 120);
+  if (cleaned) return cleaned;
+  // Expose image thumbnails (e.g. Google Images cards) via their nested <img alt="...">
+  const imgAlt = el.querySelector('img[alt]')?.getAttribute('alt')?.replace(/\s+/g, ' ').trim();
+  if (imgAlt) return imgAlt.slice(0, 120);
+  return '';
 }
 
 function collectRoots(root: Document | ShadowRoot, out: Array<{ root: Document | ShadowRoot; offsetX: number; offsetY: number; inIframe: boolean }>, offsetX = 0, offsetY = 0, inIframe = false, depth = 0): void {
@@ -453,9 +594,23 @@ function scoreElementPriority(el: DomElementInfo): number {
   }
 
   if (el.tag === 'button' || el.role === 'button') {
-    if (/(search|submit|play|watch|open|apply|next|continue)/.test(hint) && !/voice/.test(hint)) return 68;
+    if (/remove recipient/i.test(hint)) return 118;
+    if (/(search|submit|play|watch|open|apply|next|continue|remove)/.test(hint) && !/voice/.test(hint)) return 68;
     if (el.text || el.ariaLabel) return 45;
     return 20;
+  }
+  // Progress bars, meters, and metric/status links (storage %, prices, quotas, activity) stay visible
+  // instead of getting pushed past the snapshot cap by repetitive table rows!
+  if (
+    el.role === 'progressbar' ||
+    el.role === 'meter' ||
+    el.tag === 'progress' ||
+    el.tag === 'meter'
+  ) {
+    return 88;
+  }
+  if (isMetricOrStatusText(`${el.text} ${el.ariaLabel ?? ''}`)) {
+    return 78;
   }
   if (el.tag === 'a' || el.role === 'link') {
     if (el.text.length >= 12 && el.text.length <= 120) return 65;
@@ -543,10 +698,13 @@ export function buildDomSnapshot(opts: {
         h: Math.round(absRect.height),
       };
 
-      const role = isCodeEditor ? 'code_editor' : (el.getAttribute('role') ?? undefined);
-      const ariaLabel =
+      const role = isCodeEditor ? 'code_editor' : (el.getAttribute('role') ?? (getChipRemoveLabel(el) ? 'button' : undefined));
+      const chipRemoveLabel = getChipRemoveLabel(el);
+      let ariaLabel =
+        chipRemoveLabel ??
         el.getAttribute('aria-label') ??
         el.getAttribute('title') ??
+        el.getAttribute('data-tooltip') ??
         (isCodeEditor ? 'Code editor / IDE' : undefined);
       const placeholder =
         (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
@@ -555,6 +713,41 @@ export function buildDomSnapshot(opts: {
         el.getAttribute('aria-placeholder') ||
         el.getAttribute('data-placeholder') ||
         undefined;
+      if (!ariaLabel && !placeholder && (tag === 'input' || tag === 'textarea')) {
+        const labelledBy = el.getAttribute('aria-labelledby');
+        if (labelledBy) {
+          const t = labelledBy
+            .split(/\s+/)
+            .map((id) => document.getElementById(id)?.textContent ?? '')
+            .join(' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (t) ariaLabel = t.slice(0, 60);
+        }
+        if (!ariaLabel && el instanceof HTMLElement && el.id) {
+          try {
+            const fl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`)?.textContent;
+            const cleaned = fl?.replace(/\s+/g, ' ').trim();
+            if (cleaned) ariaLabel = cleaned.slice(0, 60);
+          } catch {
+            // ignore
+          }
+        }
+        if (!ariaLabel) {
+          let cur: HTMLElement | null = el.parentElement;
+          for (let depth = 0; cur && depth < 2; depth++) {
+            const cr = cur.getBoundingClientRect();
+            if (cr.height > 0 && cr.height <= 72) {
+              const cleaned = (cur.innerText ?? cur.textContent ?? '').replace(/\s+/g, ' ').trim();
+              if (cleaned && cleaned.length <= 60) {
+                ariaLabel = cleaned;
+                break;
+              }
+            }
+            cur = cur.parentElement;
+          }
+        }
+      }
       const name = el.getAttribute('name') ?? undefined;
       const href = el instanceof HTMLAnchorElement ? el.href.slice(0, 120) : undefined;
       const disabled =
@@ -606,13 +799,31 @@ export function buildDomSnapshot(opts: {
     }
   }
 
-  // Sort high-value elements (search inputs, forms, buttons, main video/content links) first
-  rawEntries.sort((a, b) => scoreElementPriority(b.info) - scoreElementPriority(a.info));
+  // Sort high-value elements first, and prioritize active centered modal elements over covered background rows
+  const openModal = getOpenCenteredModal();
+  const modalIframe = getCenteredCrossOriginModalIframe();
+  rawEntries.sort((a, b) => {
+    const modA = openModal ? (openModal.contains(a.el) ? 200 : -200) : 0;
+    const modB = openModal ? (openModal.contains(b.el) ? 200 : -200) : 0;
+    return scoreElementPriority(b.info) + modB - (scoreElementPriority(a.info) + modA);
+  });
 
+  // Cap repetitive list/table rows so unique buttons, footers, metrics, and progress bars
+  // across dashboards/inboxes/tables are never truncated out of the snapshot!
   const elements: DomElementInfo[] = [];
-  for (let i = 0; i < Math.min(rawEntries.length, 180); i++) {
+  let rowCount = 0;
+  for (let i = 0; i < rawEntries.length && elements.length < 180; i++) {
     const entry = rawEntries[i]!;
-    const id = i + 1;
+    const isRow =
+      entry.info.role === 'row' ||
+      entry.info.role === 'listitem' ||
+      entry.info.role === 'gridcell';
+    const isInsideModal = Boolean(openModal && openModal.contains(entry.el));
+    if (isRow && !isInsideModal && rowCount >= 55 && !isMetricOrStatusText(entry.info.text)) {
+      continue;
+    }
+    if (isRow) rowCount++;
+    const id = elements.length + 1;
     entry.info.id = id;
     indexedElements.set(id, entry.el);
     lastMarks.push({ id, rect: entry.info.rect });
@@ -664,7 +875,12 @@ export function buildDomSnapshot(opts: {
       extraNotes.push(`TRANSCRIPT: ${segs.join(' ').slice(0, 1800)}`);
     }
   }
-  const combinedExcerpt = [...extraNotes, textParts.join(' ')].filter(Boolean).join('\n\n');
+  const modalNote = modalIframe
+    ? 'CROSS-ORIGIN MODAL OPEN (e.g. Select contacts dialog inside an iframe) — its internal buttons cannot be clicked via DOM. Press {"type":"press","key":"Escape"} to close it; NEVER click inbox/draft rows behind it.'
+    : openModal
+      ? 'MODAL DIALOG OPEN — interact ONLY with controls inside the open dialog (or press Escape to close it); do NOT click background rows.'
+      : '';
+  const combinedExcerpt = [modalNote, ...extraNotes, textParts.join(' ')].filter(Boolean).join('\n\n');
 
   return {
     url: location.href,

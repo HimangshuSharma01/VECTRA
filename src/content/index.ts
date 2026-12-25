@@ -1,5 +1,5 @@
 import type { ExtMessage, SessionState } from '../shared/types';
-import { executeContentAction, wasRecentAgentAction } from './actions';
+import { executeContentAction, findTargetImageInfo, pasteImageIntoPage, wasRecentAgentAction } from './actions';
 import { visualGuide } from './cursor';
 import { applyCaptureMasks, buildDomSnapshot, clearCaptureMasks } from './dom';
 import { FloatingOverlay } from './overlay';
@@ -83,12 +83,23 @@ if (!window.__VECTRA_LOADED__) {
       safeSend({ type: 'VECTRA_CLEAR_ANNOTATIONS' });
     },
     onHide: () => {
+      voice.cancel();
+      voice.stopSpeaking();
+      visualGuide.clearAnnotations();
+      visualGuide.setScreenBorder('idle', false);
       overlay.setVisible(false);
-      safeSend({ type: 'VECTRA_TOGGLE_OVERLAY', visible: false });
+      safeSend({ type: 'VECTRA_DISMISS_ALL' });
     },
   });
 
   // Double-Escape hard kill-switch (Freefall/Skydive signature safety control)
+  // Immediately hide the white screen border whenever this tab goes into the background
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      visualGuide.setScreenBorder('idle', false);
+    }
+  });
+
   window.addEventListener(
     'keydown',
     (ev) => {
@@ -205,6 +216,27 @@ if (!window.__VECTRA_LOADED__) {
           visualGuide.clearAnnotations();
           sendResponse({ ok: true });
           return;
+        case 'CONTENT_FIND_IMAGE_URL': {
+          sendResponse(
+            findTargetImageInfo({
+              id: msg.id,
+              label: msg.label,
+              x: msg.x,
+              y: msg.y,
+            })
+          );
+          return;
+        }
+        case 'CONTENT_PASTE_IMAGE': {
+          const result = await pasteImageIntoPage({
+            dataUrl: msg.dataUrl,
+            filename: msg.filename,
+            svg: msg.svg,
+            copyOnly: msg.copyOnly,
+          });
+          sendResponse(result);
+          return;
+        }
         case 'CONTENT_VOICE_CONTROL':
           if (msg.command === 'start') voice.start();
           else voice.stop();

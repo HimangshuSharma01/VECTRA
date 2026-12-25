@@ -1,6 +1,13 @@
 import { ContentVoiceEngine } from '../content/voice';
 import { WakeWordEngine } from '../content/wakeword';
 import { PROVIDER_ORDER, PROVIDER_PRESETS } from '../shared/providers';
+import { matchVoiceConfirmDecision } from '../shared/safety';
+import { getProactiveSuggestion } from '../shared/suggestions';
+import {
+  createEmptyMetrics,
+  getAverageLatencyMs,
+  getVerificationRatePct,
+} from '../shared/telemetry';
 import { updateSettings } from '../shared/storage';
 import type { ExtMessage, VectraSettings, ProviderId, SessionState } from '../shared/types';
 
@@ -25,9 +32,18 @@ const previewMeta = document.getElementById('previewMeta') as HTMLSpanElement;
 const previewImg = document.getElementById('previewImg') as HTMLImageElement;
 const closePreviewBtn = document.getElementById('closePreviewBtn') as HTMLButtonElement;
 const confirmSlot = document.getElementById('confirmSlot') as HTMLDivElement;
+const handoffSlot = document.getElementById('handoffSlot') as HTMLDivElement;
+const suggestCard = document.getElementById('suggestCard') as HTMLDivElement;
+const scorecard = document.getElementById('scorecard') as HTMLDivElement;
 const planCard = document.getElementById('planCard') as HTMLDivElement;
 const planBadge = document.getElementById('planBadge') as HTMLSpanElement;
 const planList = document.getElementById('planList') as HTMLOListElement;
+const mediaCard = document.getElementById('mediaCard') as HTMLDivElement;
+const mediaLabel = document.getElementById('mediaLabel') as HTMLSpanElement;
+const mediaImg = document.getElementById('mediaImg') as HTMLImageElement;
+const copyMediaBtn = document.getElementById('copyMediaBtn') as HTMLButtonElement;
+const pasteMediaBtn = document.getElementById('pasteMediaBtn') as HTMLButtonElement;
+const downloadMediaBtn = document.getElementById('downloadMediaBtn') as HTMLButtonElement;
 const timeline = document.getElementById('timeline') as HTMLElement;
 const emptyState = document.getElementById('emptyState') as HTMLDivElement;
 const interimBar = document.getElementById('interimBar') as HTMLDivElement;
@@ -38,11 +54,15 @@ const stopBtn = document.getElementById('stopBtn') as HTMLButtonElement;
 const sendBtn = document.getElementById('sendBtn') as HTMLButtonElement;
 const modelMeta = document.getElementById('modelMeta') as HTMLSpanElement;
 const clearAnnBtn = document.getElementById('clearAnnBtn') as HTMLButtonElement;
-const privacyPill = document.getElementById('privacyPill') as HTMLSpanElement;
+const privacyPill = document.getElementById('privacyPill') as HTMLButtonElement;
+
+let scorecardOpen = false;
 
 let currentState: SessionState | null = null;
 let currentSettings: VectraSettings | null = null;
 let lastTranscriptSignature = '';
+let lastSuggestionSig = '';
+const dismissedSuggestionKeys = new Set<string>();
 let wakeListeningActive = false;
 let liveVoicePending = false;
 let lastVoiceActive = false;
@@ -52,8 +72,109 @@ let micPointerDown = false;
 let micHolding = false;
 let suppressNextMicClick = false;
 const MIC_HOLD_THRESHOLD_MS = 320;
+let activeConfirmVoiceId: string | null = null;
+let confirmVoiceTimer: ReturnType<typeof setTimeout> | null = null;
+let confirmRecognition: {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((ev: { resultIndex: number; results: ArrayLike<{ 0: { transcript: string } }> }) => void) | null;
+  onerror: (() => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+} | null = null;
+
+function stopConfirmVoiceListener(): void {
+  if (confirmVoiceTimer) {
+    clearTimeout(confirmVoiceTimer);
+    confirmVoiceTimer = null;
+  }
+  if (confirmRecognition) {
+    const rec = confirmRecognition;
+    confirmRecognition = null;
+    try {
+      rec.stop();
+    } catch {
+      // ignore
+    }
+  }
+  activeConfirmVoiceId = null;
+}
+
+async function startConfirmVoiceListener(confirmId: string): Promise<void> {
+  if (activeConfirmVoiceId === confirmId) return;
+  stopConfirmVoiceListener();
+  activeConfirmVoiceId = confirmId;
+  // If live voice or wake word is already listening, reuse it without double-opening the mic
+  if (currentState?.isVoiceActive || liveVoicePending || sidePanelVoice.isActive() || wakeListeningActive) {
+    return;
+  }
+  try {
+    const perm = await navigator.permissions?.query({ name: 'microphone' as PermissionName });
+    if (perm && perm.state !== 'granted') return;
+  } catch {
+    return;
+  }
+  if (currentState?.pendingConfirm?.id !== confirmId) return;
+
+  const win = window as unknown as {
+    SpeechRecognition?: new () => NonNullable<typeof confirmRecognition>;
+    webkitSpeechRecognition?: new () => NonNullable<typeof confirmRecognition>;
+  };
+  const Ctor = win.SpeechRecognition ?? win.webkitSpeechRecognition;
+  if (!Ctor) return;
+
+  const rec = new Ctor();
+  rec.lang = currentSettings?.voice.speechLang || 'en-US';
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.onresult = (ev) => {
+    const pending = currentState?.pendingConfirm;
+    if (!pending || pending.id !== confirmId) {
+      stopConfirmVoiceListener();
+      return;
+    }
+    for (let i = ev.resultIndex; i < ev.results.length; i++) {
+      const txt = (ev.results[i]?.[0]?.transcript ?? '').trim();
+      if (!txt) continue;
+      const decision = matchVoiceConfirmDecision(txt);
+      if (decision) {
+        stopConfirmVoiceListener();
+        void chrome.runtime.sendMessage({
+          type: 'VECTRA_CONFIRM_RESPONSE',
+          confirmId: pending.id,
+          decision,
+        });
+        return;
+      }
+    }
+  };
+  rec.onerror = () => stopConfirmVoiceListener();
+  rec.onend = () => {
+    if (confirmRecognition === rec) confirmRecognition = null;
+  };
+  confirmRecognition = rec;
+  try {
+    rec.start();
+    confirmVoiceTimer = setTimeout(() => stopConfirmVoiceListener(), 20000);
+  } catch {
+    stopConfirmVoiceListener();
+  }
+}
 
 const wakeWord = new WakeWordEngine({
+  onTranscript: (text) => {
+    const pending = currentState?.pendingConfirm;
+    if (!pending) return;
+    const decision = matchVoiceConfirmDecision(text);
+    if (!decision) return;
+    void chrome.runtime.sendMessage({
+      type: 'VECTRA_CONFIRM_RESPONSE',
+      confirmId: pending.id,
+      decision,
+    });
+  },
   onWake: (trailingCommand) => {
     const cmd = trailingCommand.trim();
     // Always open the floating capsule so the user sees VECTRA respond to Hey/Hi Vectra
@@ -251,6 +372,19 @@ function render(state: SessionState, settings?: VectraSettings | null): void {
     planCard.classList.add('hidden');
   }
 
+  // Generated image / SVG diagram preview card with Copy, Paste, Download
+  const media = state.lastGeneratedMedia;
+  if (media?.dataUrl) {
+    mediaLabel.textContent =
+      media.kind === 'diagram' ? `Diagram · ${media.prompt.slice(0, 28)}` : 'Nano Banana Image';
+    if (mediaImg.src !== media.dataUrl) {
+      mediaImg.src = media.dataUrl;
+    }
+    mediaCard.classList.remove('hidden');
+  } else {
+    mediaCard.classList.add('hidden');
+  }
+
   // Check if active provider needs key
   if (currentSettings) {
     const preset = PROVIDER_PRESETS[state.activeProvider];
@@ -260,19 +394,25 @@ function render(state: SessionState, settings?: VectraSettings | null): void {
     if (needsKey) {
       keyBannerText.textContent = `No API key for ${preset.name}. Add one or switch to local Ollama.`;
     }
-    privacyPill.textContent = currentSettings.safety.domOnlyMode
+    const privacyLabel = currentSettings.safety.domOnlyMode
       ? 'DOM-only'
       : currentSettings.safety.maskPasswords
         ? 'Masked'
         : 'Unmasked';
+    privacyPill.textContent =
+      state.lastStepMs && state.lastStepMs > 0
+        ? `${state.lastStepMs}ms · ${privacyLabel}`
+        : privacyLabel;
   }
 
   // Confirmation card
   const req = state.pendingConfirm;
   if (!req) {
+    stopConfirmVoiceListener();
     confirmSlot.classList.add('hidden');
     confirmSlot.innerHTML = '';
   } else {
+    void startConfirmVoiceListener(req.id);
     confirmSlot.classList.remove('hidden');
     confirmSlot.innerHTML = '';
     const title = document.createElement('div');
@@ -284,6 +424,9 @@ function render(state: SessionState, settings?: VectraSettings | null): void {
     const target = document.createElement('div');
     target.className = 'confirm-target';
     target.textContent = req.targetSummary;
+    const voiceHint = document.createElement('div');
+    voiceHint.style.cssText = 'font-size:10.5px;color:#a3a3a3;margin:5px 0 8px;';
+    voiceHint.textContent = 'Say "Allow", "Deny", or "Stop"';
     const btns = document.createElement('div');
     btns.className = 'confirm-btns';
 
@@ -318,8 +461,105 @@ function render(state: SessionState, settings?: VectraSettings | null): void {
       });
 
     btns.append(stopB, denyB, allowB);
-    confirmSlot.append(title, reason, target, btns);
+    confirmSlot.append(title, reason, target, voiceHint, btns);
   }
+
+  // Needs-You human handoff card (CAPTCHA / 2FA — pauses cleanly, never bypasses)
+  const handoff = state.pendingHandoff;
+  if (!handoff) {
+    handoffSlot.classList.add('hidden');
+    handoffSlot.innerHTML = '';
+  } else {
+    handoffSlot.classList.remove('hidden');
+    handoffSlot.innerHTML = '';
+    const title = document.createElement('div');
+    title.className = 'confirm-title';
+    title.textContent = handoff.kind === 'captcha' ? 'Human Verification Required' : 'Two-Factor Step Required';
+    const reason = document.createElement('div');
+    reason.className = 'confirm-reason';
+    reason.textContent = handoff.reason;
+    const btns = document.createElement('div');
+    btns.className = 'confirm-btns';
+
+    const cancelB = document.createElement('button');
+    cancelB.className = 'c-btn';
+    cancelB.textContent = 'Cancel';
+    cancelB.onclick = () => void chrome.runtime.sendMessage({ type: 'VECTRA_DISMISS_HANDOFF' });
+
+    const contB = document.createElement('button');
+    contB.className = 'c-btn allow';
+    contB.textContent = 'Done — Continue';
+    contB.onclick = () => void chrome.runtime.sendMessage({ type: 'VECTRA_RESUME_HANDOFF' });
+
+    btns.append(cancelB, contB);
+    handoffSlot.append(title, reason, btns);
+  }
+
+  // Context-aware proactive suggestion card (Google Colab, Excalidraw, Docs, Gmail, IDEs, YouTube, etc.)
+  const suggestion =
+    !req && !handoff && state.status === 'idle' ? getProactiveSuggestion(state.activeUrl) : null;
+  if (!suggestion || dismissedSuggestionKeys.has(suggestion.key)) {
+    suggestCard.classList.add('hidden');
+    suggestCard.innerHTML = '';
+    lastSuggestionSig = '';
+  } else {
+    const sugSig = suggestion.key;
+    suggestCard.classList.remove('hidden');
+    if (sugSig !== lastSuggestionSig) {
+      lastSuggestionSig = sugSig;
+      suggestCard.innerHTML = '';
+      const head = document.createElement('div');
+      head.className = 'suggest-head';
+      const badge = document.createElement('span');
+      badge.className = 'suggest-badge';
+      badge.textContent = suggestion.badge;
+      head.appendChild(badge);
+
+      const q = document.createElement('div');
+      q.className = 'suggest-question';
+      q.textContent = suggestion.question;
+
+      const actions = document.createElement('div');
+      actions.className = 'suggest-actions';
+      for (const opt of suggestion.options) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `suggest-btn${opt.primary ? ' primary' : ''}`;
+        btn.textContent = opt.label;
+        btn.addEventListener('click', () => {
+          dismissedSuggestionKeys.add(suggestion.key);
+          suggestCard.classList.add('hidden');
+          suggestCard.innerHTML = '';
+          lastSuggestionSig = '';
+          if (opt.action === 'preset' && opt.presetAction) {
+            if (opt.presetAction === 'solve_maze') {
+              void chrome.runtime.sendMessage({ type: 'VECTRA_SOLVE_MAZE_NOW' });
+            } else {
+              void chrome.runtime.sendMessage({
+                type: 'VECTRA_RUN_PRESET_DIAGRAM',
+                kind: opt.presetAction,
+              });
+            }
+          } else if (opt.action === 'prompt' && opt.prompt) {
+            void chrome.runtime.sendMessage({
+              type: 'VECTRA_RUN_PROMPT',
+              text: opt.prompt,
+              mode: opt.mode,
+              source: 'text',
+            });
+          } else if (opt.action === 'focus_input') {
+            promptInput.focus();
+          }
+        });
+        actions.appendChild(btn);
+      }
+
+      suggestCard.append(head, q, actions);
+    }
+  }
+
+  // Real-time verification scorecard drawer (toggle via footer pill)
+  renderScorecard(state);
 
   // Transcript timeline
   const entries = state.transcript;
@@ -404,6 +644,103 @@ chrome.runtime.onMessage.addListener((msg: ExtMessage) => {
 });
 
 // Controls
+function renderScorecard(state: SessionState): void {
+  if (!scorecardOpen) {
+    scorecard.classList.add('hidden');
+    return;
+  }
+  const m = state.metrics ?? createEmptyMetrics();
+  const avgMs = getAverageLatencyMs(m);
+  const rate = getVerificationRatePct(m);
+
+  scorecard.classList.remove('hidden');
+  scorecard.innerHTML = '';
+
+  const head = document.createElement('div');
+  head.className = 'score-head';
+  const title = document.createElement('span');
+  title.className = 'score-title';
+  title.textContent = 'Verification Scorecard';
+  const closeB = document.createElement('button');
+  closeB.type = 'button';
+  closeB.className = 'text-btn';
+  closeB.textContent = 'Close';
+  closeB.onclick = () => {
+    scorecardOpen = false;
+    scorecard.classList.add('hidden');
+  };
+  head.append(title, closeB);
+
+  const grid = document.createElement('div');
+  grid.className = 'score-grid';
+  const cells: Array<[string, string]> = [
+    [m.totalActions ? `${m.verifiedActions}/${m.totalActions} (${rate}%)` : '0/0', 'Verified'],
+    [avgMs ? `${avgMs}ms` : '—', 'Avg step'],
+    [String(m.deterministicOps), 'Exact tools'],
+    [String(m.autoModeSwitches), 'Mode flips'],
+    [String(m.maskedFieldsCount), 'Masked'],
+    [String(m.safetyGatesTriggered + m.humanHandoffsTriggered), 'Safety gates'],
+  ];
+  for (const [val, lbl] of cells) {
+    const cell = document.createElement('div');
+    cell.className = 'score-cell';
+    const v = document.createElement('div');
+    v.className = 'score-val';
+    v.textContent = val;
+    const l = document.createElement('div');
+    l.className = 'score-lbl';
+    l.textContent = lbl;
+    cell.append(v, l);
+    grid.appendChild(cell);
+  }
+
+  scorecard.append(head, grid);
+
+  if (/flash-lite/i.test(state.activeModel)) {
+    const tip = document.createElement('div');
+    tip.className = 'score-tip';
+    tip.textContent = 'Tip: switch Model ID to gemini-4-hydrogen in Settings for higher multi-step accuracy.';
+    scorecard.appendChild(tip);
+  }
+
+  const actions = document.createElement('div');
+  actions.className = 'score-actions';
+  const hint = document.createElement('span');
+  hint.style.cssText = 'font-size:10px;color:#737373;';
+  hint.textContent = 'Live session telemetry';
+  const exportBtn = document.createElement('button');
+  exportBtn.type = 'button';
+  exportBtn.className = 'suggest-btn primary';
+  exportBtn.textContent = 'Export Trace (JSON)';
+  exportBtn.onclick = () => {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      provider: state.activeProvider,
+      model: state.activeModel,
+      activeUrl: state.activeUrl,
+      metrics: m,
+      avgLatencyMs: avgMs,
+      verificationRatePct: rate,
+      planSteps: state.planSteps,
+      transcript: state.transcript,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `vectra-trace-${Date.now()}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  actions.append(hint, exportBtn);
+  scorecard.appendChild(actions);
+}
+
+privacyPill.addEventListener('click', () => {
+  scorecardOpen = !scorecardOpen;
+  if (currentState) renderScorecard(currentState);
+});
+
 ttsToggleBtn.addEventListener('click', () => {
   const next = !(currentState?.ttsEnabled ?? false);
   void chrome.runtime.sendMessage({ type: 'VECTRA_SET_TTS', enabled: next });
@@ -439,6 +776,69 @@ previewBtn.addEventListener('click', async () => {
 });
 closePreviewBtn.addEventListener('click', () => previewCard.classList.add('hidden'));
 
+async function mediaToPngBlob(dataUrl: string): Promise<Blob> {
+  if (dataUrl.startsWith('data:image/png')) {
+    const resp = await fetch(dataUrl);
+    return await resp.blob();
+  }
+  return await new Promise<Blob>((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, img.naturalWidth || 1200);
+      c.height = Math.max(1, img.naturalHeight || 720);
+      const ctx = c.getContext('2d');
+      if (!ctx) return reject(new Error('No canvas context'));
+      if (dataUrl.startsWith('data:image/svg+xml')) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, c.width, c.height);
+      }
+      ctx.drawImage(img, 0, 0, c.width, c.height);
+      c.toBlob((b) => (b ? resolve(b) : reject(new Error('Empty PNG blob'))), 'image/png');
+    };
+    img.onerror = () => reject(new Error('Could not decode image'));
+    img.src = dataUrl;
+  });
+}
+
+copyMediaBtn.addEventListener('click', async () => {
+  const media = currentState?.lastGeneratedMedia;
+  if (!media?.dataUrl) return;
+  try {
+    const blob = await mediaToPngBlob(media.dataUrl);
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+    copyMediaBtn.textContent = 'Copied';
+    setTimeout(() => (copyMediaBtn.textContent = 'Copy'), 1500);
+  } catch {
+    copyMediaBtn.textContent = 'Failed';
+    setTimeout(() => (copyMediaBtn.textContent = 'Copy'), 1500);
+  }
+});
+
+pasteMediaBtn.addEventListener('click', async () => {
+  const res = (await chrome.runtime.sendMessage({ type: 'VECTRA_PASTE_LAST_IMAGE' })) as
+    | { ok?: boolean; message?: string }
+    | undefined;
+  pasteMediaBtn.textContent = res?.ok ? 'Pasted' : 'Error';
+  setTimeout(() => (pasteMediaBtn.textContent = 'Paste'), 1500);
+});
+
+downloadMediaBtn.addEventListener('click', async () => {
+  const media = currentState?.lastGeneratedMedia;
+  if (!media?.dataUrl) return;
+  try {
+    const blob = await mediaToPngBlob(media.dataUrl);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = media.kind === 'diagram' ? 'vectra-diagram.png' : 'vectra-nano-banana.png';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch {
+    // ignore
+  }
+});
+
 driveModeBtn.addEventListener('click', () => {
   void chrome.runtime.sendMessage({ type: 'VECTRA_SET_MODE', mode: 'drive' });
 });
@@ -473,6 +873,7 @@ function configureSidePanelVoice(): void {
 }
 
 function handleMicTap(): void {
+  stopConfirmVoiceListener();
   const sttEngine = currentSettings?.voice.sttEngine ?? 'webspeech';
   const useLiveDuplex = Boolean(currentSettings?.voice.geminiLiveDuplexEnabled);
   if (sttEngine === 'webspeech' && !useLiveDuplex) {
@@ -510,6 +911,7 @@ function handleMicTap(): void {
 // Press & hold mic = push-to-talk single command (release to send).
 micBtn.addEventListener('pointerdown', (ev) => {
   if (ev.button !== 0 || micPointerDown) return;
+  stopConfirmVoiceListener();
   micPointerDown = true;
   micHolding = false;
   try {

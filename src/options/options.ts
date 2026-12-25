@@ -19,6 +19,7 @@ const geminiLivePanel = $('geminiLivePanel');
 const geminiLiveDuplexInput = $<HTMLInputElement>('geminiLiveDuplexInput');
 const geminiLiveDuplexModelInput = $<HTMLInputElement>('geminiLiveDuplexModelInput');
 const geminiLiveIntervalInput = $<HTMLInputElement>('geminiLiveIntervalInput');
+const geminiImageModelInput = $<HTMLInputElement>('geminiImageModelInput');
 const testConnBtn = $<HTMLButtonElement>('testConnBtn');
 const testResult = $('testResult');
 
@@ -135,6 +136,7 @@ function renderProviderEditor(): void {
   geminiLiveDuplexInput.checked = settings.voice.geminiLiveDuplexEnabled;
   geminiLiveDuplexModelInput.value = settings.voice.geminiLiveModel;
   geminiLiveIntervalInput.value = String(settings.voice.geminiLiveFrameIntervalMs);
+  geminiImageModelInput.value = settings.tuning.imageModel || 'gemini-nano-banana-3';
   testResult.className = 'test-result';
   testResult.textContent = '';
 }
@@ -256,6 +258,10 @@ function bindEvents(): void {
     settings.voice.geminiLiveFrameIntervalMs = Number.isFinite(parsed)
       ? Math.max(1000, Math.min(8000, parsed))
       : 2200;
+    scheduleSave();
+  });
+  geminiImageModelInput.addEventListener('input', () => {
+    settings.tuning.imageModel = geminiImageModelInput.value.trim() || 'gemini-nano-banana-3';
     scheduleSave();
   });
 

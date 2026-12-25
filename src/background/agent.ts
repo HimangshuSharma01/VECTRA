@@ -1,5 +1,21 @@
+import { buildPresetShapes, type PresetDiagramKind } from '../shared/excalidraw';
+import { detectHumanHandoff } from '../shared/handoff';
+import {
+  detectHostOsFromHint,
+  formatHostOsLabel,
+  resolveBrowserShortcut,
+  type HostOs,
+} from '../shared/keyboard';
 import { resolveLiveToolRoute } from '../shared/live-router';
 import { runLlmTurn } from '../shared/llm';
+import { solveMazeFromImageData } from '../shared/maze-solver';
+import {
+  generateNanoBananaImage,
+  sanitizeSvg,
+  shouldClearCanvasBeforeRedraw,
+  svgToDataUrl,
+} from '../shared/media';
+import { inferAgentModeFromPrompt, inferStepMode } from '../shared/mode-router';
 import {
   decomposeGoalIntoSteps,
   formatPlanForPrompt,
@@ -14,6 +30,7 @@ import {
 } from '../shared/protocol';
 import { classifyActionRisk, isRestrictedBrowserUrl, isUrlBlocked } from '../shared/safety';
 import { loadSettings } from '../shared/storage';
+import { createEmptyMetrics, recordActionMetric } from '../shared/telemetry';
 import type {
   ActionExecResult,
   AgentAction,
@@ -56,6 +73,8 @@ export class AgentOrchestrator {
   private speakCb: SpeakCallback;
   private stopSpeakCb: StopSpeakCallback;
   private pausedFlag = false;
+  private syncedTabIds = new Set<number>();
+  private hostOs: HostOs = 'other';
 
   constructor(speakCb: SpeakCallback, stopSpeakCb: StopSpeakCallback) {
     this.speakCb = speakCb;
@@ -68,6 +87,7 @@ export class AgentOrchestrator {
       caption: 'Ready — press the mic or type a command.',
       interimTranscript: '',
       pendingConfirm: null,
+      pendingHandoff: null,
       step: 0,
       maxSteps: 0,
       planSteps: [],
@@ -80,11 +100,19 @@ export class AgentOrchestrator {
       transcript: [],
       activeProvider: 'openai',
       activeModel: 'gpt-4o-mini',
+      lastStepMs: null,
+      metrics: createEmptyMetrics(),
       lastScreenshotDataUrl: null,
     };
   }
 
   async init(): Promise<void> {
+    try {
+      const info = await chrome.runtime.getPlatformInfo();
+      this.hostOs = detectHostOsFromHint(info.os, navigator.userAgent);
+    } catch {
+      this.hostOs = detectHostOsFromHint(undefined, navigator.userAgent);
+    }
     const settings = await loadSettings();
     this.state.mode = settings.mode;
     this.state.maxSteps = settings.tuning.maxSteps;
@@ -137,12 +165,27 @@ export class AgentOrchestrator {
 
   async setOverlayVisible(visible: boolean, tabId?: number): Promise<void> {
     this.state.overlayVisible = visible;
-    const targetTabId = tabId ?? (await getActiveTab())?.id ?? this.state.activeTabId;
-    if (targetTabId !== null && targetTabId !== undefined) {
-      const tab = await chrome.tabs.get(targetTabId).catch(() => null);
-      if (tab && !isRestrictedBrowserUrl(tab.url)) {
-        await ensureContentScript(targetTabId, tab.url);
-        await sendToTab(targetTabId, { type: 'CONTENT_SET_OVERLAY', visible });
+    if (!visible) {
+      // Clear border/overlay on ALL open tabs so no previously-used tab keeps a stale white border
+      const tabs = await chrome.tabs.query({});
+      for (const t of tabs) {
+        if (t.id === undefined || isRestrictedBrowserUrl(t.url)) continue;
+        void sendToTab(t.id, { type: 'CONTENT_SET_OVERLAY', visible: false });
+        void sendToTab(t.id, {
+          type: 'CONTENT_STATE_SYNC',
+          state: { ...this.getState(), status: 'idle', overlayVisible: false },
+        });
+      }
+      this.syncedTabIds.clear();
+    } else {
+      const targetTabId = tabId ?? (await getActiveTab())?.id ?? this.state.activeTabId;
+      if (targetTabId !== null && targetTabId !== undefined) {
+        const tab = await chrome.tabs.get(targetTabId).catch(() => null);
+        if (tab && !isRestrictedBrowserUrl(tab.url)) {
+          await ensureContentScript(targetTabId, tab.url);
+          this.syncedTabIds.add(targetTabId);
+          await sendToTab(targetTabId, { type: 'CONTENT_SET_OVERLAY', visible: true });
+        }
       }
     }
     await this.persist();
@@ -193,9 +236,35 @@ export class AgentOrchestrator {
       }
     }
     this.state.lastError = null;
+    this.state.pendingHandoff = null;
+    this.state.lastStepMs = null;
+    this.state.metrics = createEmptyMetrics();
     this.state.lastScreenshotDataUrl = null;
+    this.state.lastGeneratedMedia = null;
     await this.persist();
     await this.broadcast();
+  }
+
+  async pasteLastGeneratedImage(): Promise<ActionExecResult> {
+    const media = this.state.lastGeneratedMedia;
+    if (!media?.dataUrl) {
+      return { ok: false, message: 'No generated image or diagram yet.' };
+    }
+    const tab = await getActiveTab();
+    if (!tab?.id || isRestrictedBrowserUrl(tab.url)) {
+      return { ok: false, message: 'Switch to a regular webpage (e.g. Excalidraw, Docs, WhatsApp) to paste.' };
+    }
+    const ready = await ensureContentScript(tab.id, tab.url);
+    if (!ready) {
+      return { ok: false, message: 'Could not attach to the active tab. Refresh the page and try again.' };
+    }
+    const res = await sendToTab<ActionExecResult>(tab.id, {
+      type: 'CONTENT_PASTE_IMAGE',
+      dataUrl: media.dataUrl,
+      filename: media.kind === 'diagram' ? 'vectra-diagram.png' : 'vectra-image.png',
+      svg: media.svg,
+    });
+    return res ?? { ok: false, message: 'Active tab did not respond to paste.' };
   }
 
   async clearAnnotations(): Promise<void> {
@@ -205,6 +274,40 @@ export class AgentOrchestrator {
       await sendToTab(tab.id, { type: 'CONTENT_CLEAR_ANNOTATIONS' });
     }
     await this.broadcast();
+  }
+
+  /**
+   * Fully clears VECTRA from every open tab (annotations, arrows, highlights, floating capsule,
+   * screen border, and privacy masks) and wipes chat/context history.
+   */
+  async dismissAll(opts?: { stopTask?: boolean }): Promise<void> {
+    if (opts?.stopTask) {
+      this.pausedFlag = false;
+      if (this.abortController) {
+        this.abortController.abort();
+        this.abortController = null;
+      }
+      if (this.confirmResolver) {
+        const resolve = this.confirmResolver;
+        this.confirmResolver = null;
+        resolve('stop');
+      }
+      this.state.pendingConfirm = null;
+      this.state.status = 'idle';
+    }
+    this.state.overlayVisible = false;
+    this.state.annotationsCount = 0;
+    await this.stopSpeakCb();
+
+    const tabs = await chrome.tabs.query({});
+    for (const t of tabs) {
+      if (t.id === undefined || isRestrictedBrowserUrl(t.url)) continue;
+      void sendToTab(t.id, { type: 'CONTENT_CLEAR_ANNOTATIONS' });
+      void sendToTab(t.id, { type: 'CONTENT_UNMASK_SENSITIVE' });
+      void sendToTab(t.id, { type: 'CONTENT_SET_OVERLAY', visible: false });
+    }
+
+    await this.clearHistory();
   }
 
   async stop(reason = 'Stopped.'): Promise<void> {
@@ -274,6 +377,24 @@ export class AgentOrchestrator {
     }
   }
 
+  hasPendingConfirmation(): boolean {
+    return Boolean(this.state.pendingConfirm && this.confirmResolver);
+  }
+
+  resolvePendingConfirmationByVoice(decision: 'allow' | 'deny' | 'stop'): boolean {
+    const req = this.state.pendingConfirm;
+    if (!req || !this.confirmResolver) return false;
+    const label =
+      decision === 'allow'
+        ? 'Voice confirmation: Allowed once'
+        : decision === 'deny'
+          ? 'Voice confirmation: Denied & skipped'
+          : 'Voice confirmation: Stopped task';
+    this.addEntry({ role: 'system', text: label, status: 'info' });
+    this.resolveConfirmation(req.id, decision);
+    return true;
+  }
+
   async startPrompt(text: string, modeOverride?: AgentMode, source: 'text' | 'voice' = 'text'): Promise<void> {
     const prompt = text.trim();
     if (!prompt) return;
@@ -290,8 +411,26 @@ export class AgentOrchestrator {
     }
 
     const settings = await loadSettings();
-    const mode = modeOverride ?? this.state.mode ?? settings.mode;
+    const inferredMode = modeOverride === undefined ? inferAgentModeFromPrompt(prompt) : null;
+    const prevMode = this.state.mode;
+    const mode = modeOverride ?? inferredMode ?? this.state.mode ?? settings.mode;
     this.state.mode = mode;
+    if (inferredMode && inferredMode !== prevMode) {
+      this.state.metrics = {
+        ...(this.state.metrics ?? createEmptyMetrics()),
+        autoModeSwitches: (this.state.metrics?.autoModeSwitches ?? 0) + 1,
+      };
+      this.addEntry({
+        role: 'system',
+        text: `Auto-switched to ${mode === 'guide' ? 'Guide' : 'Drive'} mode`,
+        status: 'info',
+      });
+      // When switching Guide -> Drive, clear stale teaching popups so they don't obstruct actions
+      if (prevMode === 'guide' && mode === 'drive' && this.state.activeTabId !== null) {
+        this.state.annotationsCount = 0;
+        void sendToTab(this.state.activeTabId, { type: 'CONTENT_CLEAR_ANNOTATIONS' });
+      }
+    }
     this.state.activeProvider = settings.activeProvider;
     this.state.activeModel = settings.providers[settings.activeProvider].model;
     this.state.maxSteps = settings.tuning.maxSteps;
@@ -403,9 +542,49 @@ export class AgentOrchestrator {
     let consecutiveScrolls = 0;
     let didSplitScreen = false;
     let doneRejectCount = 0;
+    let doneVerifyCount = 0;
+    let succeededAnyAction = false;
+    let lastActionError = '';
+    // Guardrail: never send an email/message if the user asked to paste/attach an image that wasn't pasted yet!
+    const requiresImageBeforeSend =
+      /\b(paste|attach|include|insert)\b.{0,35}\b(image|photo|picture|pic|anime|drawing|screenshot|diagram|file|pdf)\b|\b(image|photo|picture|pic|anime)\b.{0,25}\b(email|mail|gmail|message|body)\b/i.test(
+        userGoal
+      );
+    let imagePastedSuccessfully = false;
 
-    // Break the user's request into N concrete ordered steps automatically
+    // Break the user's request into N concrete ordered steps automatically and switch Drive <-> Guide per step
+    let activeMode: AgentMode = mode;
     this.state.planSteps = decomposeGoalIntoSteps(userGoal).map((text) => ({ text, done: false }));
+
+    const syncModeForCurrentStep = async (announce: boolean): Promise<void> => {
+      if (this.state.planSteps.length <= 1) return;
+      const progress = getPlanProgress(this.state.planSteps);
+      const currentPending = progress.pending[0];
+      if (!currentPending) return;
+      const neededMode = inferStepMode(currentPending.text);
+      if (!neededMode || neededMode === activeMode) return;
+      const prevActive = activeMode;
+      activeMode = neededMode;
+      this.state.mode = activeMode;
+      this.state.metrics = {
+        ...(this.state.metrics ?? createEmptyMetrics()),
+        autoModeSwitches: (this.state.metrics?.autoModeSwitches ?? 0) + 1,
+      };
+      if (prevActive === 'guide' && activeMode === 'drive' && this.state.activeTabId !== null) {
+        this.state.annotationsCount = 0;
+        void sendToTab(this.state.activeTabId, { type: 'CONTENT_CLEAR_ANNOTATIONS' });
+      }
+      if (announce) {
+        this.addEntry({
+          role: 'system',
+          text: `Auto-switched to ${activeMode === 'guide' ? 'Guide' : 'Drive'} mode for Step ${currentPending.stepNumber}/${progress.total}: ${currentPending.text}`,
+          status: 'info',
+        });
+      }
+      await this.broadcast(settings);
+    };
+
+    await syncModeForCurrentStep(false);
     await this.broadcast(settings);
 
     try {
@@ -413,6 +592,7 @@ export class AgentOrchestrator {
       for (let step = 1; step <= limit; step++) {
         if (controller.signal.aborted) break;
 
+        await syncModeForCurrentStep(true);
         this.state.step = step;
         this.state.status = 'thinking';
         this.state.caption = step === 1 ? 'Looking at the page...' : 'Checking updated page...';
@@ -453,6 +633,48 @@ export class AgentOrchestrator {
         if (screenshotDataUrl) {
           this.state.lastScreenshotDataUrl = screenshotDataUrl;
         }
+        if (snapshot.maskedCount > 0) {
+          const prevMetrics = this.state.metrics ?? createEmptyMetrics();
+          this.state.metrics = {
+            ...prevMetrics,
+            maskedFieldsCount: Math.max(prevMetrics.maskedFieldsCount, snapshot.maskedCount),
+          };
+        }
+
+        // Graceful human-in-the-loop pause for CAPTCHAs & 2FA walls (NEVER solves or bypasses!)
+        if (!isRestricted && activeMode === 'drive') {
+          const handoff = detectHumanHandoff(snapshot);
+          if (handoff) {
+            this.state.pendingHandoff = {
+              kind: handoff.kind,
+              reason: handoff.reason,
+              resumeGoal: userGoal,
+              targetId: handoff.targetId,
+            };
+            this.state.metrics = {
+              ...(this.state.metrics ?? createEmptyMetrics()),
+              humanHandoffsTriggered: (this.state.metrics?.humanHandoffsTriggered ?? 0) + 1,
+            };
+            this.state.status = 'paused';
+            this.state.caption = handoff.reason;
+            this.addEntry({ role: 'system', text: handoff.reason, status: 'info' });
+            if (handoff.targetId !== undefined) {
+              await ensureContentScript(tabId, this.state.activeUrl);
+              void sendToTab(tabId, {
+                type: 'CONTENT_EXEC_ACTION',
+                action: {
+                  type: 'highlight',
+                  id: handoff.targetId,
+                  label: handoff.kind === 'captcha' ? 'Complete Verification' : 'Enter 2FA Code',
+                  detail: 'Paused for safety — complete this step manually, then click Continue in VECTRA.',
+                },
+                mode: 'guide',
+              });
+            }
+            await this.broadcast(settings);
+            return;
+          }
+        }
 
         const windowTabs = await listWindowTabs(tab.windowId);
         const tabSummaries: TabInfoSummary[] = windowTabs
@@ -472,7 +694,7 @@ export class AgentOrchestrator {
         const isLocalModel =
           settings.activeProvider === 'ollama' || settings.activeProvider === 'lmstudio';
         const messages = this.buildMessages({
-          mode,
+          mode: activeMode,
           settings,
           userGoal,
           snapshotText: formatSnapshotForPrompt(
@@ -492,6 +714,7 @@ export class AgentOrchestrator {
         let askedUser = false;
         let pageChanged = false;
         let executedAnyAction = false;
+        let mutatedOnTurn = false;
         let turnFailed = false;
         const turnLog: string[] = [];
 
@@ -514,7 +737,7 @@ export class AgentOrchestrator {
             ) {
               return;
             }
-            if (mode === 'guide' && !isGuideModeAllowed(action)) {
+            if (activeMode === 'guide' && !isGuideModeAllowed(action)) {
               turnLog.push(`Skipped ${action.type} (Guide mode does not take control).`);
               return;
             }
@@ -558,6 +781,7 @@ export class AgentOrchestrator {
               executedAnyAction = true;
               const progress = getPlanProgress(this.state.planSteps);
               turnLog.push(`plan set (${progress.total} steps). Begin executing step 1.`);
+              await syncModeForCurrentStep(true);
               await this.broadcast(settings);
               return;
             }
@@ -571,6 +795,7 @@ export class AgentOrchestrator {
                   `step ${action.step}/${progress.total} marked DONE${action.note ? ` (${action.note})` : ''}.`
                 );
                 executedAnyAction = true;
+                await syncModeForCurrentStep(true);
                 await this.broadcast(settings);
               }
               return;
@@ -586,7 +811,31 @@ export class AgentOrchestrator {
                 );
                 return;
               }
-              // 2. Never accept "done" while planned sub-steps are still unfinished
+              // 2. Never claim an email/message with a requested image was sent/emailed when nothing was pasted
+              if (
+                requiresImageBeforeSend &&
+                !imagePastedSuccessfully &&
+                /\b(emailed|sent|pasted|attached)\b/i.test(action.summary) &&
+                doneRejectCount < 3
+              ) {
+                doneRejectCount++;
+                executedAnyAction = true;
+                turnLog.push(
+                  'BLOCKED false "done": the requested image was NOT pasted into the draft/message yet, and nothing was sent. Complete copy/paste and verify before finishing.'
+                );
+                return;
+              }
+              // 3. Require one fresh perception turn after mutating clicks/types/presses so the model
+              //    cannot hallucinate "Successfully closed/removed/sent..." in the same turn it acted!
+              if (mutatedOnTurn && doneVerifyCount < 2) {
+                doneVerifyCount++;
+                executedAnyAction = true;
+                turnLog.push(
+                  'WAIT before "done": inspect the updated screenshot and DOM on the next turn to verify the action actually achieved the goal.'
+                );
+                return;
+              }
+              // 4. Never accept "done" while planned sub-steps are still unfinished
               const progress = getPlanProgress(this.state.planSteps);
               if (this.state.planSteps.length > 1 && !progress.allDone && doneRejectCount < 3) {
                 doneRejectCount++;
@@ -599,9 +848,17 @@ export class AgentOrchestrator {
                 );
                 return;
               }
-              // Mark remaining steps done only on final verified completion (or safety fallback)
-              this.state.planSteps = this.state.planSteps.map((s) => ({ ...s, done: true }));
+              // Mark remaining steps done only on final verified completion — never falsely claim success if EVERY action failed!
               taskDone = true;
+              if (!succeededAnyAction && turnFailed) {
+                const honestErr = lastActionError || 'Could not locate or complete the requested target on this page.';
+                this.state.status = 'error';
+                this.state.caption = honestErr;
+                this.addEntry({ role: 'system', text: honestErr, status: 'error' });
+                await this.broadcast(settings);
+                return;
+              }
+              this.state.planSteps = this.state.planSteps.map((s) => ({ ...s, done: true }));
               this.state.status = 'idle';
               this.state.caption = action.summary;
               this.addEntry({ role: 'system', text: action.summary, status: 'ok' });
@@ -620,6 +877,10 @@ export class AgentOrchestrator {
             });
 
             if (risk.requiresConfirm && risk.category && risk.reason) {
+              this.state.metrics = {
+                ...(this.state.metrics ?? createEmptyMetrics()),
+                safetyGatesTriggered: (this.state.metrics?.safetyGatesTriggered ?? 0) + 1,
+              };
               const decision = await this.requestConfirmation(
                 action,
                 risk.category,
@@ -653,7 +914,12 @@ export class AgentOrchestrator {
 
             // Update live status
             this.state.status =
-              action.type === 'highlight' || action.type === 'arrow' || action.type === 'annotate'
+              action.type === 'highlight' ||
+              action.type === 'arrow' ||
+              action.type === 'annotate' ||
+              action.type === 'find_text' ||
+              action.type === 'draw_path' ||
+              action.type === 'solve_maze'
                 ? 'guiding'
                 : 'acting';
             this.state.caption = this.describeAction(action, targetEl);
@@ -712,11 +978,134 @@ export class AgentOrchestrator {
               consecutiveScrolls = 0;
             }
 
-            const execResult = await this.executeAction(action, mode, controller.signal);
+            // Hard safety stop: refuse to send an email/message when a requested image was NOT copied/pasted!
+            if (requiresImageBeforeSend && !imagePastedSuccessfully) {
+              const clickHint = `${targetEl?.text ?? ''} ${targetEl?.ariaLabel ?? ''} ${'reason' in action ? (action.reason ?? '') : ''}`;
+              const isSendAttempt =
+                (action.type === 'click' && /\bsend\b/i.test(clickHint)) ||
+                (action.type === 'press' && action.key === 'Enter' && (action.modifiers?.includes('meta') || action.modifiers?.includes('ctrl')));
+              if (isSendAttempt) {
+                taskDone = true;
+                const msg =
+                  'Stopped before sending: the image was not copied or pasted into the message yet. Copy or attach the image first, then say "send".';
+                this.state.status = 'idle';
+                this.state.caption = msg;
+                this.addEntry({ role: 'system', text: msg, status: 'error' });
+                await this.broadcast(settings);
+                return;
+              }
+            }
+
+            // Intercept hallucinated manual draw_path points on maze tasks (including "give me a guide through that")
+            // and run exact pixel BFS instead! If "maze" was not explicitly named and no maze is found, fall back.
+            const explicitMazeGoal = /\b(maze|labyrinth)\b/i.test(
+              `${userGoal} ${action.type === 'draw_path' ? (action.label ?? '') : ''} ${this.state.activeUrl} ${this.state.planSteps.map((s) => s.text).join(' ')}`
+            );
+            const genericGuideThrough = /\b(guide (?:me )?through (?:this|that|it)|solve (?:this|that|it))\b/i.test(
+              userGoal
+            );
+            const actionStartMs = performance.now();
+            let execResult: ActionExecResult;
+            // When the user asks to "point out" / "where is" / "arrow" and the model emits highlight,
+            // automatically upgrade it to a directional arrow pointing straight to the exact text/element!
+            const wantsArrow =
+              /\b(point out|point to|where(?:'s| is| are)\b|show me where|with an arrow|using an arrow|draw an arrow|direct me to)\b/i.test(
+                userGoal
+              );
+            const preparedAction: AgentAction =
+              action.type === 'draw_shapes' &&
+              action.clearCanvas === undefined &&
+              shouldClearCanvasBeforeRedraw(userGoal)
+                ? { ...action, clearCanvas: true }
+                : action.type === 'highlight' && wantsArrow
+                  ? {
+                      type: 'arrow',
+                      id: action.id,
+                      label: action.label,
+                      detail: action.detail,
+                      step: action.step,
+                      x: action.x,
+                      y: action.y,
+                      reason: userGoal.slice(0, 140),
+                    }
+                  : (action.type === 'highlight' || action.type === 'arrow') &&
+                      action.id === undefined
+                    ? { ...action, reason: action.reason || userGoal.slice(0, 140) }
+                    : action;
+            const browserShortcutAction =
+              preparedAction.type === 'press'
+                ? resolveBrowserShortcut(preparedAction.key, preparedAction.modifiers, this.hostOs)
+                : null;
+            if (browserShortcutAction) {
+              execResult = await this.executeAction(browserShortcutAction, activeMode, controller.signal);
+              if (
+                browserShortcutAction.type === 'reload' ||
+                browserShortcutAction.type === 'new_tab' ||
+                browserShortcutAction.type === 'close_tab' ||
+                browserShortcutAction.type === 'go_back' ||
+                browserShortcutAction.type === 'go_forward'
+              ) {
+                pageChanged = true;
+              }
+            } else if (preparedAction.type === 'draw_path' && (explicitMazeGoal || genericGuideThrough)) {
+              const bfsRes = await this.executeAction(
+                { type: 'solve_maze', label: preparedAction.label || 'Solved Maze' },
+                activeMode,
+                controller.signal
+              );
+              execResult =
+                !bfsRes.ok && !explicitMazeGoal
+                  ? await this.executeAction(preparedAction, activeMode, controller.signal)
+                  : bfsRes;
+            } else {
+              execResult = await this.executeAction(preparedAction, activeMode, controller.signal);
+              // When the user explicitly asks to go back to the previous page and the model tried Escape
+              // (which does not navigate back in Chrome), execute real browser go_back instead!
+              const wantsHistoryBack =
+                /\b(go back|previous page|last page|navigate back|head back|return to (?:the )?(?:previous|last|earlier) page)\b/i.test(
+                  userGoal
+                );
+              if (
+                !execResult.ok &&
+                preparedAction.type === 'press' &&
+                preparedAction.key === 'Escape' &&
+                wantsHistoryBack &&
+                activeMode === 'drive'
+              ) {
+                execResult = await this.executeAction({ type: 'go_back' }, activeMode, controller.signal);
+                pageChanged = true;
+              }
+            }
+            this.state.lastStepMs = Math.max(1, Math.round(performance.now() - actionStartMs));
+            this.state.metrics = recordActionMetric(
+              this.state.metrics ?? createEmptyMetrics(),
+              preparedAction.type,
+              execResult.ok,
+              this.state.lastStepMs
+            );
             executedAnyAction = true;
+            if (
+              preparedAction.type === 'click' ||
+              preparedAction.type === 'double_click' ||
+              preparedAction.type === 'type' ||
+              preparedAction.type === 'press' ||
+              preparedAction.type === 'select' ||
+              preparedAction.type === 'paste_image'
+            ) {
+              mutatedOnTurn = true;
+            }
             if (!execResult.ok) {
               turnFailed = true;
+              lastActionError = execResult.message;
             } else {
+              succeededAnyAction = true;
+              if (
+                action.type === 'paste_image' ||
+                (action.type === 'generate_image' && action.paste !== false && /pasted/i.test(execResult.message)) ||
+                (action.type === 'draw_diagram' && action.paste !== false && /pasted/i.test(execResult.message))
+              ) {
+                imagePastedSuccessfully = true;
+              }
               repeatSkipStreak = 0;
               if (action.type === 'split_screen') didSplitScreen = true;
               if (actionSig) lastExecutedSig = actionSig;
@@ -736,7 +1125,14 @@ export class AgentOrchestrator {
             ) {
               pageChanged = true;
             }
-            if (action.type === 'highlight' || action.type === 'arrow' || action.type === 'annotate') {
+            if (
+              action.type === 'highlight' ||
+              action.type === 'arrow' ||
+              action.type === 'annotate' ||
+              action.type === 'find_text' ||
+              action.type === 'draw_path' ||
+              action.type === 'solve_maze'
+            ) {
               this.state.annotationsCount++;
             } else if (action.type === 'clear_annotations') {
               this.state.annotationsCount = 0;
@@ -753,6 +1149,10 @@ export class AgentOrchestrator {
             if (!execResult.ok && action.type === 'type') {
               turnLog.push(
                 'Check the DOM list carefully: for code/IDE tasks pick role="code_editor" (NEVER a Search bar). For regular fields pick the exact TEXT_INPUT/MESSAGE_BOX/SEARCH_BOX id.'
+              );
+            } else if (!execResult.ok && action.type === 'solve_maze') {
+              turnLog.push(
+                'Do NOT guess draw_path coordinates over a maze. If the maze is cropped or partially scrolled out of view, scroll or zoom so the entire maze is visible and retry solve_maze once.'
               );
             }
             await this.broadcast(settings);
@@ -817,7 +1217,12 @@ export class AgentOrchestrator {
     const messages: LlmMessage[] = [
       {
         role: 'system',
-        text: buildSystemPrompt(opts.mode, opts.settings.customSystemPrompt, opts.compact),
+        text: buildSystemPrompt(
+          opts.mode,
+          opts.settings.customSystemPrompt,
+          opts.compact,
+          formatHostOsLabel(this.hostOs)
+        ),
       },
     ];
 
@@ -843,7 +1248,7 @@ export class AgentOrchestrator {
 
     const planBlock =
       this.state.planSteps.length > 0
-        ? `\n\n${formatPlanForPrompt(this.state.planSteps)}`
+        ? `\n\n${formatPlanForPrompt(this.state.planSteps, inferStepMode)}`
         : '';
 
     // Internal turn counter helps the model keep sequence; planBlock shows real dynamic k/N progress
@@ -884,9 +1289,9 @@ Respond with strict NDJSON action line(s).`;
     };
     this.state.pendingConfirm = req;
     this.state.status = 'awaiting_confirm';
-    this.state.caption = `Confirm required: ${reason}`;
+    this.state.caption = `Confirm required: ${reason} — say "Allow this", "Deny", or "Stop"`;
     await this.broadcast();
-    void this.speakCb(`Please confirm before I ${targetSummary}.`, false);
+    void this.speakCb(`Please confirm before I ${targetSummary}. Say allow this, deny, or stop.`, false);
 
     return new Promise<'allow' | 'deny' | 'stop'>((resolve) => {
       const onAbort = () => {
@@ -1040,6 +1445,239 @@ Respond with strict NDJSON action line(s).`;
       const ms = Math.max(100, Math.min(5000, action.ms ?? 700));
       await new Promise((r) => setTimeout(r, ms));
       return { ok: true, message: `Waited ${ms}ms` };
+    }
+
+    if (action.type === 'zoom') {
+      if (tabId === null) return { ok: false, message: 'No active tab' };
+      const ladder = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3];
+      const current = await chrome.tabs.getZoom(tabId).catch(() => 1);
+      let targetZoom = 1;
+      if (action.factor !== undefined && Number.isFinite(action.factor)) {
+        targetZoom = Math.max(0.5, Math.min(3, action.factor));
+      } else if (action.direction === 'reset') {
+        targetZoom = 1;
+      } else if (action.direction === 'out') {
+        targetZoom = [...ladder].reverse().find((z) => z < current - 0.02) ?? 0.5;
+      } else {
+        targetZoom = ladder.find((z) => z > current + 0.02) ?? 3;
+      }
+      await chrome.tabs.setZoom(tabId, targetZoom);
+      return { ok: true, message: `Zoomed page to ${Math.round(targetZoom * 100)}%` };
+    }
+
+    if (action.type === 'generate_image') {
+      const settings = await loadSettings();
+      const apiKey = settings.providers.gemini.apiKey.trim();
+      const model = settings.tuning.imageModel || 'gemini-nano-banana-3';
+      try {
+        const gen = await generateNanoBananaImage({
+          apiKey,
+          baseUrl: settings.providers.gemini.baseUrl,
+          model,
+          prompt: action.prompt,
+          signal,
+        });
+        this.state.lastGeneratedMedia = {
+          dataUrl: gen.dataUrl,
+          prompt: action.prompt,
+          kind: 'nano-banana',
+          createdAt: Date.now(),
+        };
+        await this.persist();
+        await this.broadcast(settings);
+
+        if (action.paste !== false && tabId !== null) {
+          const ready = await ensureContentScript(tabId, this.state.activeUrl);
+          if (ready) {
+            const pasted = await sendToTab<ActionExecResult>(tabId, {
+              type: 'CONTENT_PASTE_IMAGE',
+              dataUrl: gen.dataUrl,
+              filename: 'vectra-nano-banana.png',
+            });
+            if (pasted?.ok) {
+              return {
+                ok: true,
+                message: `Generated image via ${model} — ${pasted.message}`,
+              };
+            }
+          }
+        }
+        return {
+          ok: true,
+          message: `Generated image via ${model} — use Copy, Paste, or Download in the Side Panel card`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          message: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+
+    if (action.type === 'draw_diagram') {
+      const cleanSvg = sanitizeSvg(action.svg);
+      if (!cleanSvg) {
+        return { ok: false, message: 'Diagram SVG was empty or invalid.' };
+      }
+      const dataUrl = svgToDataUrl(cleanSvg);
+      this.state.lastGeneratedMedia = {
+        dataUrl,
+        prompt: action.title || 'Diagram',
+        kind: 'diagram',
+        svg: cleanSvg,
+        createdAt: Date.now(),
+      };
+      await this.persist();
+      await this.broadcast();
+
+      if (action.paste !== false && tabId !== null) {
+        const ready = await ensureContentScript(tabId, this.state.activeUrl);
+        if (ready) {
+          const pasted = await sendToTab<ActionExecResult>(tabId, {
+            type: 'CONTENT_PASTE_IMAGE',
+            dataUrl,
+            filename: 'vectra-diagram.png',
+            svg: cleanSvg,
+          });
+          if (pasted?.ok) {
+            return {
+              ok: true,
+              message: `Drew diagram "${action.title || 'Diagram'}" — ${pasted.message}`,
+            };
+          }
+        }
+      }
+      return {
+        ok: true,
+        message: `Drew diagram "${action.title || 'Diagram'}" — use Copy, Paste, or Download in the Side Panel card`,
+      };
+    }
+
+    if (action.type === 'copy_image') {
+      if (tabId === null) return { ok: false, message: 'No active tab' };
+      const ready = await ensureContentScript(tabId, this.state.activeUrl);
+      if (!ready) return { ok: false, message: 'Could not attach to this tab to copy the image.' };
+      const info = await sendToTab<{ ok: boolean; url?: string; alt?: string; message?: string }>(tabId, {
+        type: 'CONTENT_FIND_IMAGE_URL',
+        id: action.id,
+        label: action.label,
+        x: action.x,
+        y: action.y,
+      });
+      if (!info?.ok || !info.url) {
+        return { ok: false, message: info?.message || 'No image found on this page to copy.' };
+      }
+      try {
+        let dataUrl = info.url;
+        if (!dataUrl.startsWith('data:')) {
+          // Fetch image bytes in MV3 service worker (host_permissions bypasses page CORS restrictions)
+          const resp = await fetch(info.url, { signal });
+          if (!resp.ok) throw new Error(`HTTP ${resp.status} while downloading image`);
+          const blob = await resp.blob();
+          const mimeType = blob.type && blob.type.startsWith('image/') ? blob.type : 'image/png';
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          let binary = '';
+          const chunk = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunk) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+          }
+          dataUrl = `data:${mimeType};base64,${btoa(binary)}`;
+        }
+        this.state.lastGeneratedMedia = {
+          dataUrl,
+          prompt: info.alt || 'Copied image',
+          kind: 'nano-banana',
+          createdAt: Date.now(),
+        };
+        await this.persist();
+        await this.broadcast();
+        const copied = await sendToTab<ActionExecResult>(tabId, {
+          type: 'CONTENT_PASTE_IMAGE',
+          dataUrl,
+          filename: 'vectra-copied-image.png',
+          copyOnly: true,
+        });
+        return copied?.ok
+          ? { ok: true, message: copied.message }
+          : { ok: true, message: 'Saved image in VECTRA memory — use Paste/Copy in the Side Panel card.' };
+      } catch (err) {
+        return {
+          ok: false,
+          message: `Could not copy image from page: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+
+    if (action.type === 'solve_maze') {
+      if (tabId === null) return { ok: false, message: 'No active tab' };
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!tab || !tab.active || isRestrictedBrowserUrl(tab.url)) {
+        return {
+          ok: false,
+          message: 'Keep the maze tab visible on screen so VECTRA can solve it accurately.',
+        };
+      }
+      await ensureContentScript(tabId, tab.url);
+      // Clear previous overlay lines so pixel BFS sees only the clean maze image
+      await sendToTab(tabId, { type: 'CONTENT_CLEAR_ANNOTATIONS' });
+      await new Promise((r) => setTimeout(r, 90));
+
+      try {
+        const pngDataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+        const resp = await fetch(pngDataUrl);
+        const blob = await resp.blob();
+        const bitmap = await createImageBitmap(blob);
+        const maxW = 900;
+        const scale = bitmap.width > maxW ? maxW / bitmap.width : 1;
+        const cw = Math.max(1, Math.round(bitmap.width * scale));
+        const ch = Math.max(1, Math.round(bitmap.height * scale));
+        const canvas = new OffscreenCanvas(cw, ch);
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          bitmap.close();
+          return { ok: false, message: 'Could not initialize canvas for maze solving.' };
+        }
+        ctx.drawImage(bitmap, 0, 0, cw, ch);
+        bitmap.close();
+        const imgData = ctx.getImageData(0, 0, cw, ch);
+
+        const hint =
+          action.x !== undefined &&
+          action.y !== undefined &&
+          action.width !== undefined &&
+          action.height !== undefined
+            ? { x: action.x, y: action.y, w: action.width, h: action.height }
+            : undefined;
+        const solved = solveMazeFromImageData(
+          { width: cw, height: ch, data: imgData.data },
+          hint
+        );
+        if (!solved.ok) {
+          return { ok: false, message: solved.message };
+        }
+        const drawn = await sendToTab<ActionExecResult>(tabId, {
+          type: 'CONTENT_EXEC_ACTION',
+          action: {
+            type: 'draw_path',
+            points: solved.points,
+            label: action.label || 'Solved Maze',
+            arrows: true,
+          },
+          mode,
+        });
+        return drawn?.ok
+          ? { ok: true, message: solved.message }
+          : { ok: false, message: drawn?.message || 'Solved maze, but could not draw overlay.' };
+      } catch (err) {
+        return {
+          ok: false,
+          message: `Maze solver error: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+
+    if (action.type === 'paste_image') {
+      return await this.pasteLastGeneratedImage();
     }
 
     // Content-script actions (click, type, select, hover, scroll, press, write_notes, highlight, arrow, annotate, clear_annotations)
@@ -1209,7 +1847,8 @@ Respond with strict NDJSON action line(s).`;
       });
       await this.broadcast(settings);
 
-      await this.startPrompt(route.task, mode, 'voice');
+      // Pass undefined for modeOverride so startPrompt auto-switches between Drive and Guide
+      await this.startPrompt(route.task, undefined, 'voice');
 
       const finalStatus = this.state.status;
       const finalCaption = this.state.caption;
@@ -1236,6 +1875,13 @@ Respond with strict NDJSON action line(s).`;
             type: 'scroll',
             direction: dir as 'up' | 'down' | 'left' | 'right' | 'top' | 'bottom',
           };
+        }
+        break;
+      }
+      case 'zoom_page': {
+        const dir = typeof args.direction === 'string' ? args.direction.toLowerCase() : 'in';
+        if (dir === 'in' || dir === 'out' || dir === 'reset') {
+          action = { type: 'zoom', direction: dir };
         }
         break;
       }
@@ -1332,6 +1978,8 @@ Respond with strict NDJSON action line(s).`;
         return `Hovering over ${short}...`;
       case 'scroll':
         return `Scrolling ${action.direction}...`;
+      case 'zoom':
+        return `Zooming ${action.direction ?? `${Math.round((action.factor ?? 1) * 100)}%`}...`;
       case 'press':
         return `Pressing ${action.key}...`;
       case 'highlight':
@@ -1339,7 +1987,13 @@ Respond with strict NDJSON action line(s).`;
       case 'arrow':
         return `Pointing to ${action.label || short}...`;
       case 'annotate':
-        return `Annotating: ${action.text.slice(0, 48)}`;
+        return `Annotating: ${(action.title || action.text).slice(0, 48)}`;
+      case 'find_text':
+        return `Locating "${action.text.slice(0, 36)}" on page...`;
+      case 'draw_path':
+        return `Drawing directional path${action.label ? `: ${action.label}` : ''}...`;
+      case 'solve_maze':
+        return 'Solving maze accurately...';
       case 'clear_annotations':
         return 'Clearing visual guides...';
       case 'split_screen':
@@ -1348,6 +2002,20 @@ Respond with strict NDJSON action line(s).`;
         return 'Inserting notes into document...';
       case 'save_notes':
         return 'Saving notes...';
+      case 'drag':
+        return `Drawing ${action.tool ?? 'stroke'} on canvas...`;
+      case 'draw_stroke':
+        return `Drawing ${action.tool ?? 'pen'} stroke...`;
+      case 'draw_shapes':
+        return `Drawing ${action.shapes.length} shape(s) on canvas...`;
+      case 'generate_image':
+        return 'Generating image via Gemini Nano Banana...';
+      case 'draw_diagram':
+        return `Drawing diagram${action.title ? `: ${action.title.slice(0, 36)}` : ''}...`;
+      case 'copy_image':
+        return 'Copying image from page...';
+      case 'paste_image':
+        return 'Pasting generated image...';
       default:
         return action.type;
     }
@@ -1397,13 +2065,49 @@ Respond with strict NDJSON action line(s).`;
         }
       : undefined;
 
-    // Broadcast to active tab content script
+    // Broadcast to active tab content script AND clear stale borders on any previously-synced tabs
+    const isInactive =
+      !snapshotState.overlayVisible ||
+      snapshotState.status === 'idle' ||
+      snapshotState.status === 'stopped' ||
+      snapshotState.status === 'paused' ||
+      snapshotState.status === 'error';
+
     if (this.state.activeTabId !== null) {
+      this.syncedTabIds.add(this.state.activeTabId);
       void sendToTab(this.state.activeTabId, {
         type: 'CONTENT_STATE_SYNC',
         state: snapshotState,
         settings: partialSettings,
       });
+    }
+
+    for (const tid of Array.from(this.syncedTabIds)) {
+      if (tid === this.state.activeTabId) continue;
+      if (isInactive) {
+        void sendToTab(tid, {
+          type: 'CONTENT_STATE_SYNC',
+          state: { ...snapshotState, status: 'idle', overlayVisible: false },
+          settings: partialSettings,
+        });
+        this.syncedTabIds.delete(tid);
+      }
+    }
+
+    if (isInactive) {
+      // Sweep all open tabs so even tabs synced before a service-worker restart drop their white border
+      chrome.tabs
+        .query({})
+        .then((tabs) => {
+          for (const t of tabs) {
+            if (t.id === undefined || t.id === this.state.activeTabId || isRestrictedBrowserUrl(t.url)) continue;
+            void sendToTab(t.id, {
+              type: 'CONTENT_STATE_SYNC',
+              state: { ...snapshotState, status: 'idle', overlayVisible: false },
+            });
+          }
+        })
+        .catch(() => {});
     }
 
     // Broadcast to extension pages (Side Panel, Options)
@@ -1421,6 +2125,127 @@ Respond with strict NDJSON action line(s).`;
   setStatus(status: AgentStatus, caption?: string): void {
     this.state.status = status;
     if (caption !== undefined) this.state.caption = caption;
+    void this.broadcast();
+  }
+
+  /** Executes a studio-grade preset diagram locally via native Excalidraw clipboard (~40ms, 0 LLM tokens). */
+  async runPresetDiagram(kind: PresetDiagramKind): Promise<void> {
+    const tab = await getActiveTab();
+    if (!tab?.id || isRestrictedBrowserUrl(tab.url)) {
+      this.fail('Open Excalidraw (excalidraw.com) to drop an editable diagram.');
+      return;
+    }
+    this.state.activeTabId = tab.id;
+    this.state.activeUrl = tab.url ?? '';
+    this.state.mode = 'drive';
+    this.state.status = 'acting';
+    const preset = buildPresetShapes(kind);
+    this.state.caption = `Placing ${preset.title}...`;
+    await this.broadcast();
+
+    const t0 = performance.now();
+    const res = await this.executeAction(
+      { type: 'draw_shapes', shapes: preset.shapes, clearCanvas: true, reason: preset.title },
+      'drive',
+      new AbortController().signal
+    );
+    const ms = Math.max(1, Math.round(performance.now() - t0));
+    this.state.lastStepMs = ms;
+    this.state.metrics = recordActionMetric(
+      this.state.metrics ?? createEmptyMetrics(),
+      'draw_shapes',
+      res.ok,
+      ms
+    );
+    this.state.status = res.ok ? 'idle' : 'error';
+    this.state.caption = res.message;
+    this.addEntry({
+      role: 'action',
+      text: `${preset.title} — ${res.message} (${ms}ms)`,
+      status: res.ok ? 'ok' : 'error',
+      actionType: 'draw_shapes',
+      tabUrl: this.state.activeUrl,
+    });
+    await this.persist();
+    await this.broadcast();
+  }
+
+  /** Runs the exact pixel BFS maze solver directly on the visible tab (~40ms, 0 LLM tokens). */
+  async solveVisibleMazeNow(): Promise<void> {
+    const tab = await getActiveTab();
+    if (!tab?.id || isRestrictedBrowserUrl(tab.url)) {
+      this.fail('Open a tab showing a maze image first.');
+      return;
+    }
+    this.state.activeTabId = tab.id;
+    this.state.activeUrl = tab.url ?? '';
+    this.state.mode = 'guide';
+    this.state.status = 'guiding';
+    this.state.caption = 'Solving maze with exact pixel BFS...';
+    await this.broadcast();
+
+    const t0 = performance.now();
+    const res = await this.executeAction(
+      { type: 'solve_maze', label: 'Solved Maze' },
+      'guide',
+      new AbortController().signal
+    );
+    const ms = Math.max(1, Math.round(performance.now() - t0));
+    this.state.lastStepMs = ms;
+    this.state.metrics = recordActionMetric(
+      this.state.metrics ?? createEmptyMetrics(),
+      'solve_maze',
+      res.ok,
+      ms
+    );
+    if (res.ok) this.state.annotationsCount++;
+    this.state.status = res.ok ? 'idle' : 'error';
+    this.state.caption = res.message;
+    this.addEntry({
+      role: 'action',
+      text: `${res.message} (${ms}ms)`,
+      status: res.ok ? 'ok' : 'error',
+      actionType: 'solve_maze',
+      tabUrl: this.state.activeUrl,
+    });
+    await this.persist();
+    await this.broadcast();
+  }
+
+  async resumeFromHandoff(): Promise<void> {
+    const handoff = this.state.pendingHandoff;
+    if (!handoff) return;
+    this.state.pendingHandoff = null;
+    if (this.state.activeTabId !== null) {
+      void sendToTab(this.state.activeTabId, { type: 'CONTENT_CLEAR_ANNOTATIONS' });
+    }
+    await this.startPrompt(handoff.resumeGoal, 'drive', 'text');
+  }
+
+  async dismissHandoff(): Promise<void> {
+    this.state.pendingHandoff = null;
+    this.state.status = 'idle';
+    this.state.caption = 'Cancelled handoff.';
+    if (this.state.activeTabId !== null) {
+      void sendToTab(this.state.activeTabId, { type: 'CONTENT_CLEAR_ANNOTATIONS' });
+    }
+    await this.broadcast();
+  }
+
+  /** Keeps activeTabId/activeUrl current when switching tabs so Side Panel suggestions match the live page. */
+  syncActiveTabMeta(tabId: number, url?: string): void {
+    const nextUrl = url ?? '';
+    if (this.state.activeTabId === tabId && this.state.activeUrl === nextUrl) return;
+    // Never overwrite the tracked tab mid-execution of a background Drive task
+    if (
+      this.state.status === 'acting' ||
+      this.state.status === 'thinking' ||
+      this.state.status === 'awaiting_confirm'
+    ) {
+      return;
+    }
+    this.state.activeTabId = tabId;
+    this.state.activeUrl = nextUrl;
     void this.broadcast();
   }
 }

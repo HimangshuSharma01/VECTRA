@@ -1,5 +1,5 @@
 import { testProviderConnection } from '../shared/llm';
-import { isRestrictedBrowserUrl, isVoiceStopCommand } from '../shared/safety';
+import { isRestrictedBrowserUrl, isVoiceStopCommand, matchVoiceConfirmDecision } from '../shared/safety';
 import { loadSettings, updateSettings } from '../shared/storage';
 import type { ExtMessage, OffscreenEvent } from '../shared/types';
 import { AgentOrchestrator } from './agent';
@@ -153,21 +153,48 @@ chrome.runtime.onInstalled.addListener(async () => {
   }
 });
 
+let lastActivatedTabId: number | null = null;
+
 chrome.tabs.onActivated.addListener(async (info) => {
   await initPromise;
+  const state = orchestrator.getState();
+  // Immediately clear the white border & floating rail on the tab the user just left
+  if (lastActivatedTabId !== null && lastActivatedTabId !== info.tabId) {
+    const prevId = lastActivatedTabId;
+    const isRunningBgTaskOnPrev =
+      state.activeTabId === prevId &&
+      (state.status === 'acting' || state.status === 'thinking' || state.status === 'awaiting_confirm');
+    if (!isRunningBgTaskOnPrev) {
+      void sendToTab(prevId, { type: 'CONTENT_SET_OVERLAY', visible: false });
+      void sendToTab(prevId, {
+        type: 'CONTENT_STATE_SYNC',
+        state: { ...state, status: 'idle', overlayVisible: false },
+      });
+    }
+  }
+  lastActivatedTabId = info.tabId;
+
   const tab = await chrome.tabs.get(info.tabId).catch(() => null);
   if (!tab) return;
-  const state = orchestrator.getState();
-  if (state.overlayVisible && !isRestrictedBrowserUrl(tab.url)) {
+  orchestrator.syncActiveTabMeta(info.tabId, tab.url);
+  if (isRestrictedBrowserUrl(tab.url)) return;
+  const freshState = orchestrator.getState();
+  if (freshState.overlayVisible) {
     await ensureContentScript(info.tabId, tab.url);
     await sendToTab(info.tabId, { type: 'CONTENT_SET_OVERLAY', visible: true });
-    await sendToTab(info.tabId, { type: 'CONTENT_STATE_SYNC', state });
+    await sendToTab(info.tabId, { type: 'CONTENT_STATE_SYNC', state: freshState });
+  } else {
+    void sendToTab(info.tabId, { type: 'CONTENT_SET_OVERLAY', visible: false });
+    void sendToTab(info.tabId, { type: 'CONTENT_STATE_SYNC', state: freshState });
   }
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (changeInfo.status !== 'complete') return;
   await initPromise;
+  if (tab.active) {
+    orchestrator.syncActiveTabMeta(tabId, tab.url);
+  }
   const state = orchestrator.getState();
   if (state.overlayVisible && state.activeTabId === tabId && !isRestrictedBrowserUrl(tab.url)) {
     await ensureContentScript(tabId, tab.url);
@@ -239,7 +266,7 @@ async function startVoice(
       voiceName: settings.voice.geminiLiveVoice,
       enableTools: settings.voice.geminiLiveDuplexEnabled,
       systemInstruction: settings.voice.geminiLiveDuplexEnabled
-        ? 'You are VECTRA\'s real-time voice and live-screen front-end (paired with the user\'s accurate preset model, such as gemini-4-hydrogen). You continuously see the active browser tab (with sensitive fields masked). Handle ONLY easy, unambiguous tasks directly: navigate_url (opening a known URL), scroll_page, press_key (Escape/Enter/Tab/arrows), split_screen, clear_annotations, and answering questions about the live screen (use inspect_page if you need exact text). For EVERYTHING that needs accurate clicking, typing, prompting an AI or chat box (Gemini, ChatGPT, WhatsApp, etc.), searching, selecting items, filling forms, highlighting, writing notes, or multiple steps, DO NOT try to do it yourself — immediately call delegate_task with a complete, self-contained task description including what is already open/visible on screen (e.g. if a Gemini chat panel is already open, state that explicitly so the preset model does not toggle it closed). Keep spoken replies under 1 sentence and wait for tool responses before claiming completion.'
+        ? 'You are VECTRA\'s real-time voice and live-screen front-end (paired with the user\'s accurate preset model, such as gemini-4-hydrogen). You continuously see the active browser tab (with sensitive fields masked). Handle ONLY easy, unambiguous tasks directly: navigate_url (opening a known URL), scroll_page, zoom_page (zoom in/out/reset natively!), press_key (Escape/Enter/Tab/arrows), split_screen, clear_annotations, and pure verbal questions about the live screen. If a confirmation dialog is open and the user says "allow this", "allow once", "deny", or "stop", VECTRA clicks it automatically — just acknowledge briefly. For EVERYTHING that needs clicking, opening images/links, typing, prompting an AI or chat box, searching, filling forms, writing notes, locating/pointing out words (like "India" or "2026"), explaining what a button/icon/tool does with a visual highlight popup, tracing a maze solution path with arrows, drawing real shapes/arrows on Excalidraw/paint canvases, generating photos (e.g. Mona Lisa via Gemini Nano Banana), copying/pasting images, or multiple steps, immediately call delegate_task with the user\'s EXACT spoken request (do NOT invent extra actions like "send it now" or "click close X" that the user did not ask for!). VECTRA automatically switches between Drive and Guide mode for you. Keep spoken replies under 1 sentence and wait for tool responses before claiming completion.'
         : 'You are VECTRA, a live full-duplex voice browser assistant. Answer concise questions conversationally. If the user asks you to click, type, navigate, scroll, or highlight something on the webpage, acknowledge briefly in one sentence — VECTRA executes browser actions automatically in parallel.',
     });
     startLiveFramePump(settings.voice.geminiLiveFrameIntervalMs);
@@ -354,6 +381,15 @@ async function handleOffscreenEvent(event: OffscreenEvent): Promise<void> {
     case 'gemini_transcript_in': {
       const chunk = event.text;
       if (!chunk.trim()) break;
+      if (orchestrator.hasPendingConfirmation()) {
+        const chunkDecision = matchVoiceConfirmDecision(chunk);
+        if (chunkDecision) {
+          geminiInputBuffer = '';
+          if (geminiInputTimer) clearTimeout(geminiInputTimer);
+          orchestrator.resolvePendingConfirmationByVoice(chunkDecision);
+          break;
+        }
+      }
       if (isVoiceStopCommand(chunk)) {
         geminiInputBuffer = '';
         if (geminiInputTimer) clearTimeout(geminiInputTimer);
@@ -362,6 +398,15 @@ async function handleOffscreenEvent(event: OffscreenEvent): Promise<void> {
       }
       geminiInputBuffer = `${geminiInputBuffer} ${chunk}`.replace(/\s+/g, ' ').trim();
       orchestrator.setInterimTranscript(geminiInputBuffer);
+      if (orchestrator.hasPendingConfirmation()) {
+        const bufferedDecision = matchVoiceConfirmDecision(geminiInputBuffer);
+        if (bufferedDecision) {
+          geminiInputBuffer = '';
+          if (geminiInputTimer) clearTimeout(geminiInputTimer);
+          orchestrator.resolvePendingConfirmationByVoice(bufferedDecision);
+          break;
+        }
+      }
       if (isVoiceStopCommand(geminiInputBuffer)) {
         geminiInputBuffer = '';
         if (geminiInputTimer) clearTimeout(geminiInputTimer);
@@ -428,7 +473,7 @@ async function handleSidePanelClosed(): Promise<void> {
   if (openSidePanels.size > 0 || (await isSidePanelOpen())) return;
   await initPromise;
   await stopVoice();
-  await orchestrator.clearHistory();
+  await orchestrator.dismissAll({ stopTask: false });
 }
 
 chrome.runtime.onConnect.addListener((port) => {
@@ -453,6 +498,14 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtMessage, sender, sendResponse) 
           return;
         }
         case 'VECTRA_RUN_PROMPT': {
+          if (rawMsg.source === 'voice' && orchestrator.hasPendingConfirmation()) {
+            const decision = matchVoiceConfirmDecision(rawMsg.text);
+            if (decision) {
+              orchestrator.resolvePendingConfirmationByVoice(decision);
+              sendResponse({ ok: true });
+              return;
+            }
+          }
           void orchestrator.startPrompt(rawMsg.text, rawMsg.mode, rawMsg.source ?? 'text');
           sendResponse({ ok: true });
           return;
@@ -509,6 +562,37 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtMessage, sender, sendResponse) 
           sendResponse({ ok: true });
           return;
         }
+        case 'VECTRA_DISMISS_ALL': {
+          await stopVoice();
+          await orchestrator.dismissAll({ stopTask: true });
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'VECTRA_PASTE_LAST_IMAGE': {
+          const res = await orchestrator.pasteLastGeneratedImage();
+          sendResponse(res);
+          return;
+        }
+        case 'VECTRA_RUN_PRESET_DIAGRAM': {
+          void orchestrator.runPresetDiagram(rawMsg.kind);
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'VECTRA_SOLVE_MAZE_NOW': {
+          void orchestrator.solveVisibleMazeNow();
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'VECTRA_RESUME_HANDOFF': {
+          void orchestrator.resumeFromHandoff();
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'VECTRA_DISMISS_HANDOFF': {
+          await orchestrator.dismissHandoff();
+          sendResponse({ ok: true });
+          return;
+        }
         case 'VECTRA_CONFIRM_RESPONSE': {
           orchestrator.resolveConfirmation(rawMsg.confirmId, rawMsg.decision);
           sendResponse({ ok: true });
@@ -547,6 +631,14 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtMessage, sender, sendResponse) 
           return;
         }
         case 'VECTRA_VOICE_INTERIM': {
+          if (orchestrator.hasPendingConfirmation()) {
+            const decision = matchVoiceConfirmDecision(rawMsg.text);
+            if (decision) {
+              orchestrator.resolvePendingConfirmationByVoice(decision);
+              sendResponse({ ok: true });
+              return;
+            }
+          }
           orchestrator.setInterimTranscript(rawMsg.text);
           sendResponse({ ok: true });
           return;
@@ -554,6 +646,14 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtMessage, sender, sendResponse) 
         case 'VECTRA_VOICE_FINAL': {
           const t = rawMsg.text.trim();
           if (t) {
+            if (orchestrator.hasPendingConfirmation()) {
+              const decision = matchVoiceConfirmDecision(t);
+              if (decision) {
+                orchestrator.resolvePendingConfirmationByVoice(decision);
+                sendResponse({ ok: true });
+                return;
+              }
+            }
             if (isVoiceStopCommand(t)) {
               await orchestrator.stop('Stopped by voice.');
             } else {

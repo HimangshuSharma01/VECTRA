@@ -20,12 +20,11 @@ export class FloatingOverlay {
   private shadow: ShadowRoot | null = null;
   private visible = false;
   private minimized = false;
-  private inputOpen = false;
   private lastState: SessionState | null = null;
   private callbacks: OverlayCallbacks;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
-  private dragOffset: { x: number; y: number } | null = null;
-  private customPos: { left: number; top: number } | null = null;
+  private dragStart: { right: number; top: number; clientX: number; clientY: number } | null = null;
+  private customPos: { right: number; top: number } | null = null;
 
   constructor(callbacks: OverlayCallbacks) {
     this.callbacks = callbacks;
@@ -45,13 +44,13 @@ export class FloatingOverlay {
       *, *::before, *::after { box-sizing: border-box; }
       .wrap {
         position: fixed;
-        top: 16px;
-        left: 50%;
-        transform: translateX(-50%);
+        top: 50%;
+        right: 12px;
+        transform: translateY(-50%);
         display: flex;
-        flex-direction: column;
+        flex-direction: row-reverse;
         align-items: center;
-        gap: 8px;
+        gap: 10px;
         pointer-events: none;
         user-select: none;
       }
@@ -59,18 +58,18 @@ export class FloatingOverlay {
       .capsule {
         pointer-events: auto;
         display: flex;
+        flex-direction: column;
         align-items: center;
-        gap: 10px;
-        min-width: 340px;
-        max-width: min(620px, 92vw);
-        padding: 7px 10px 7px 9px;
+        gap: 6px;
+        width: 42px;
+        padding: 7px 5px;
         border-radius: 999px;
         background: rgba(0, 0, 0, 0.92);
-        border: 1px solid rgba(255, 255, 255, 0.22);
+        border: 1px solid rgba(255, 255, 255, 0.24);
         box-shadow:
-          0 16px 44px rgba(0, 0, 0, 0.65),
-          0 0 0 1px rgba(255, 255, 255, 0.06) inset;
-        backdrop-filter: blur(22px);
+          0 14px 36px rgba(0, 0, 0, 0.65),
+          0 0 0 1px rgba(255, 255, 255, 0.05) inset;
+        backdrop-filter: blur(20px);
         color: #ffffff;
         transition: border-color 180ms ease, box-shadow 180ms ease;
       }
@@ -128,30 +127,11 @@ export class FloatingOverlay {
         0%, 100% { transform: scale(1); filter: brightness(1); }
         50% { transform: scale(1.16); filter: brightness(1.22); }
       }
-      .caption {
-        flex: 1 1 auto;
-        min-width: 110px;
-        max-width: 290px;
-        font-size: 12.5px;
-        line-height: 1.25;
-        color: #f5f5f5;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        cursor: grab;
-      }
-      .step-pill {
-        font-size: 10px;
-        font-weight: 700;
-        padding: 2px 6px;
-        border-radius: 999px;
-        background: #171717;
-        color: #ffffff;
-        border: 1px solid rgba(255, 255, 255, 0.35);
-      }
       .mode-toggle {
-        display: inline-flex;
+        display: flex;
+        flex-direction: column;
         padding: 2px;
+        gap: 2px;
         border-radius: 999px;
         background: #111111;
         border: 1px solid rgba(255, 255, 255, 0.2);
@@ -160,11 +140,15 @@ export class FloatingOverlay {
         border: 0;
         background: transparent;
         color: #a3a3a3;
-        font-size: 10.5px;
-        font-weight: 600;
-        padding: 3px 8px;
+        font-size: 10px;
+        font-weight: 700;
+        width: 24px;
+        height: 22px;
+        padding: 0;
         border-radius: 999px;
         cursor: pointer;
+        display: grid;
+        place-items: center;
         transition: all 140ms ease;
       }
       .mode-btn.active,
@@ -209,41 +193,6 @@ export class FloatingOverlay {
         place-items: center;
         cursor: pointer;
         box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
-      }
-      .drawer {
-        pointer-events: auto;
-        width: min(500px, 92vw);
-        background: rgba(0, 0, 0, 0.94);
-        border: 1px solid rgba(255, 255, 255, 0.25);
-        border-radius: 16px;
-        padding: 10px;
-        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.72);
-        backdrop-filter: blur(22px);
-        display: flex;
-        gap: 8px;
-        align-items: center;
-      }
-      .drawer input {
-        flex: 1;
-        background: #0d0d0d;
-        border: 1px solid rgba(255, 255, 255, 0.24);
-        border-radius: 10px;
-        padding: 8px 12px;
-        color: #ffffff;
-        font-size: 13px;
-        outline: none;
-        font-family: inherit;
-      }
-      .drawer input:focus { border-color: #ffffff; }
-      .send-btn {
-        border: 0;
-        border-radius: 10px;
-        background: #ffffff;
-        color: #000000;
-        font-weight: 700;
-        font-size: 12.5px;
-        padding: 8px 14px;
-        cursor: pointer;
       }
       .confirm-card {
         pointer-events: auto;
@@ -319,52 +268,29 @@ export class FloatingOverlay {
       </div>
       <div class="capsule" id="capsule" data-status="idle">
         <button class="orb-btn" id="dragOrb" title="Drag VECTRA (click to minimize)"><div class="orb"></div></button>
-        <div class="caption" id="caption" title="Drag to move">Ready — talk or type</div>
         <div class="mode-toggle" role="group" aria-label="Agent mode">
-          <button class="mode-btn drive active" id="driveBtn" title="Drive: clicks & types autonomously">Drive</button>
-          <button class="mode-btn guide" id="guideBtn" title="Guide: highlights & arrows only">Guide</button>
+          <button class="mode-btn drive active" id="driveBtn" title="Drive: clicks & types autonomously">D</button>
+          <button class="mode-btn guide" id="guideBtn" title="Guide: highlights & arrows only">G</button>
         </div>
         <button class="icon-btn mic" id="micBtn" title="Voice input (Alt+Shift+Space)">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
             <rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 17v4"/>
           </svg>
         </button>
-        <button class="icon-btn" id="ttsBtn" title="Toggle voice replies (chat only when muted)">
-          <svg id="ttsOn" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
-            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
-          </svg>
-          <svg id="ttsOff" class="hidden" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
-            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>
-          </svg>
-        </button>
-        <button class="icon-btn" id="typeBtn" title="Type command">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-            <rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M8 13h8"/>
-          </svg>
-        </button>
         <button class="icon-btn stop hidden" id="stopBtn" title="Stop (Esc twice)">
-          <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><rect x="2" y="2" width="12" height="12" rx="2.5"/></svg>
-        </button>
-        <button class="icon-btn hidden" id="clearAnnBtn" title="Clear guide overlays">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
-            <path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/>
-          </svg>
+          <svg width="10" height="10" viewBox="0 0 16 16" fill="currentColor"><rect x="2" y="2" width="12" height="12" rx="2.5"/></svg>
         </button>
         <button class="icon-btn" id="panelBtn" title="Open Side Panel">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
             <rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/>
           </svg>
         </button>
-        <button class="icon-btn" id="closeBtn" title="Hide capsule (Alt+Shift+D)">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+        <button class="icon-btn" id="closeBtn" title="Close & clear screen">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
             <path d="M18 6L6 18M6 6l12 12"/>
           </svg>
         </button>
       </div>
-      <form class="drawer hidden" id="inputDrawer">
-        <input id="promptInput" type="text" placeholder="Ask VECTRA to do or show something on this page..." autocomplete="off" />
-        <button class="send-btn" type="submit">Go</button>
-      </form>
       <div class="confirm-card hidden" id="confirmCard"></div>
       <div class="toast hidden" id="toast"></div>
     `;
@@ -380,48 +306,44 @@ export class FloatingOverlay {
     const s = this.shadow!;
     const wrap = s.getElementById('wrap') as HTMLDivElement;
     const dragOrb = s.getElementById('dragOrb') as HTMLButtonElement;
-    const caption = s.getElementById('caption') as HTMLDivElement;
     const miniOrb = s.getElementById('miniOrb') as HTMLDivElement;
     const micBtn = s.getElementById('micBtn') as HTMLButtonElement;
-    const ttsBtn = s.getElementById('ttsBtn') as HTMLButtonElement;
-    const typeBtn = s.getElementById('typeBtn') as HTMLButtonElement;
     const stopBtn = s.getElementById('stopBtn') as HTMLButtonElement;
-    const clearAnnBtn = s.getElementById('clearAnnBtn') as HTMLButtonElement;
     const panelBtn = s.getElementById('panelBtn') as HTMLButtonElement;
     const closeBtn = s.getElementById('closeBtn') as HTMLButtonElement;
     const driveBtn = s.getElementById('driveBtn') as HTMLButtonElement;
     const guideBtn = s.getElementById('guideBtn') as HTMLButtonElement;
-    const drawer = s.getElementById('inputDrawer') as HTMLFormElement;
-    const input = s.getElementById('promptInput') as HTMLInputElement;
 
     const startDrag = (ev: MouseEvent) => {
       if (ev.button !== 0) return;
       const r = wrap.getBoundingClientRect();
-      this.dragOffset = { x: ev.clientX - r.left, y: ev.clientY - r.top };
+      const right = Math.max(8, window.innerWidth - r.right);
+      this.dragStart = { right, top: r.top, clientX: ev.clientX, clientY: ev.clientY };
+      this.customPos = { right, top: r.top };
       wrap.style.transform = 'none';
-      wrap.style.left = `${r.left}px`;
+      wrap.style.left = 'auto';
+      wrap.style.bottom = 'auto';
+      wrap.style.right = `${right}px`;
       wrap.style.top = `${r.top}px`;
     };
     let dragged = false;
-    caption.addEventListener('mousedown', (ev) => {
-      dragged = false;
-      startDrag(ev);
-    });
     dragOrb.addEventListener('mousedown', (ev) => {
       dragged = false;
       startDrag(ev);
     });
     window.addEventListener('mousemove', (ev) => {
-      if (!this.dragOffset) return;
-      dragged = true;
-      const left = Math.max(8, Math.min(window.innerWidth - 120, ev.clientX - this.dragOffset.x));
-      const top = Math.max(8, Math.min(window.innerHeight - 60, ev.clientY - this.dragOffset.y));
-      this.customPos = { left, top };
-      wrap.style.left = `${left}px`;
+      if (!this.dragStart) return;
+      const dx = ev.clientX - this.dragStart.clientX;
+      const dy = ev.clientY - this.dragStart.clientY;
+      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) dragged = true;
+      const right = Math.max(8, Math.min(window.innerWidth - 52, this.dragStart.right - dx));
+      const top = Math.max(8, Math.min(window.innerHeight - 60, this.dragStart.top + dy));
+      this.customPos = { right, top };
+      wrap.style.right = `${right}px`;
       wrap.style.top = `${top}px`;
     });
     window.addEventListener('mouseup', () => {
-      this.dragOffset = null;
+      this.dragStart = null;
     });
     dragOrb.addEventListener('click', () => {
       if (dragged) return;
@@ -436,31 +358,9 @@ export class FloatingOverlay {
     driveBtn.addEventListener('click', () => this.callbacks.onSetMode('drive'));
     guideBtn.addEventListener('click', () => this.callbacks.onSetMode('guide'));
     micBtn.addEventListener('click', () => this.callbacks.onToggleVoice());
-    ttsBtn.addEventListener('click', () => this.callbacks.onToggleTts());
-    typeBtn.addEventListener('click', () => {
-      this.inputOpen = !this.inputOpen;
-      this.render();
-      if (this.inputOpen) setTimeout(() => input.focus(), 20);
-    });
     stopBtn.addEventListener('click', () => this.callbacks.onStop());
-    clearAnnBtn.addEventListener('click', () => this.callbacks.onClearAnnotations());
     panelBtn.addEventListener('click', () => this.callbacks.onOpenSidePanel());
     closeBtn.addEventListener('click', () => this.callbacks.onHide());
-
-    drawer.addEventListener('submit', (ev) => {
-      ev.preventDefault();
-      const val = input.value.trim();
-      if (!val) return;
-      input.value = '';
-      this.inputOpen = false;
-      this.callbacks.onSendPrompt(val);
-      this.render();
-    });
-
-    // Prevent host page hotkeys from firing while user types in VECTRA prompt box
-    input.addEventListener('keydown', (ev) => ev.stopPropagation());
-    input.addEventListener('keyup', (ev) => ev.stopPropagation());
-    input.addEventListener('keypress', (ev) => ev.stopPropagation());
   }
 
   setVisible(visible: boolean): void {
@@ -471,20 +371,14 @@ export class FloatingOverlay {
   }
 
   focusInput(): void {
-    this.visible = true;
-    this.minimized = false;
-    this.inputOpen = true;
-    this.ensure();
-    this.render();
-    const input = this.shadow?.getElementById('promptInput') as HTMLInputElement | null;
-    setTimeout(() => input?.focus(), 30);
+    this.callbacks.onOpenSidePanel();
   }
 
   updateState(state: SessionState): void {
     this.lastState = state;
-    if (state.overlayVisible && !this.visible) {
-      this.visible = true;
-      this.ensure();
+    if (state.overlayVisible !== this.visible) {
+      this.visible = state.overlayVisible;
+      if (this.visible) this.ensure();
     }
     visualGuide.setScreenBorder(state.status, this.visible);
     this.render();
@@ -527,6 +421,10 @@ export class FloatingOverlay {
     target.className = 'confirm-target';
     target.textContent = req.targetSummary;
     body.appendChild(target);
+    const voiceHint = document.createElement('div');
+    voiceHint.style.cssText = 'font-size:10.5px;color:#a3a3a3;margin-top:6px;';
+    voiceHint.textContent = 'Say "Allow", "Deny", or "Stop"';
+    body.appendChild(voiceHint);
 
     const actions = document.createElement('div');
     actions.className = 'confirm-actions';
@@ -555,32 +453,28 @@ export class FloatingOverlay {
     const wrap = this.shadow.getElementById('wrap')!;
     const capsule = this.shadow.getElementById('capsule')!;
     const miniOrb = this.shadow.getElementById('miniOrb')!;
-    const caption = this.shadow.getElementById('caption')!;
+    const dragOrb = this.shadow.getElementById('dragOrb')!;
     const driveBtn = this.shadow.getElementById('driveBtn')!;
     const guideBtn = this.shadow.getElementById('guideBtn')!;
     const micBtn = this.shadow.getElementById('micBtn')!;
-    const ttsOn = this.shadow.getElementById('ttsOn')!;
-    const ttsOff = this.shadow.getElementById('ttsOff')!;
     const stopBtn = this.shadow.getElementById('stopBtn')!;
-    const clearAnnBtn = this.shadow.getElementById('clearAnnBtn')!;
-    const drawer = this.shadow.getElementById('inputDrawer')!;
 
     wrap.classList.toggle('hidden', !this.visible);
     if (this.customPos) {
       wrap.style.transform = 'none';
-      wrap.style.left = `${this.customPos.left}px`;
+      wrap.style.left = 'auto';
+      wrap.style.bottom = 'auto';
+      wrap.style.right = `${this.customPos.right}px`;
       wrap.style.top = `${this.customPos.top}px`;
     }
     miniOrb.classList.toggle('hidden', !this.minimized);
     capsule.classList.toggle('hidden', this.minimized);
-    drawer.classList.toggle('hidden', !this.inputOpen || this.minimized || !this.visible);
 
     const st = this.lastState;
     if (!st) return;
 
     capsule.setAttribute('data-status', st.status);
-    caption.textContent = st.interimTranscript?.trim() || st.caption || 'Ready';
-    caption.title = caption.textContent;
+    dragOrb.title = `${st.interimTranscript?.trim() || st.caption || 'Ready'} — drag to move, click to minimize`;
 
     const busy =
       st.status === 'thinking' ||
@@ -592,9 +486,6 @@ export class FloatingOverlay {
     driveBtn.classList.toggle('active', st.mode === 'drive');
     guideBtn.classList.toggle('active', st.mode === 'guide');
     micBtn.classList.toggle('active', st.isVoiceActive);
-    ttsOn.classList.toggle('hidden', !st.ttsEnabled);
-    ttsOff.classList.toggle('hidden', st.ttsEnabled);
-    clearAnnBtn.classList.toggle('hidden', st.annotationsCount <= 0);
 
     this.renderConfirm(st.pendingConfirm);
   }

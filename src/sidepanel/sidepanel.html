@@ -72,12 +72,28 @@
 
       <div class="confirm-slot hidden" id="confirmSlot"></div>
 
+      <div class="confirm-slot hidden" id="handoffSlot"></div>
+
+      <div class="suggest-card hidden" id="suggestCard"></div>
+
       <div class="plan-card hidden" id="planCard">
         <div class="plan-head">
           <span class="plan-title">Task Plan</span>
           <span class="plan-badge" id="planBadge">Step 1/1</span>
         </div>
         <ol class="plan-list" id="planList"></ol>
+      </div>
+
+      <div class="media-card hidden" id="mediaCard">
+        <div class="media-head">
+          <span class="media-label" id="mediaLabel">Generated Image</span>
+          <div class="media-actions">
+            <button class="text-btn" id="copyMediaBtn" type="button">Copy</button>
+            <button class="text-btn" id="pasteMediaBtn" type="button">Paste</button>
+            <button class="text-btn" id="downloadMediaBtn" type="button">Download</button>
+          </div>
+        </div>
+        <img id="mediaImg" alt="Generated image or diagram" />
       </div>
 
       <main class="timeline" id="timeline">
@@ -118,10 +134,11 @@
             </svg>
           </button>
         </form>
+        <div class="scorecard hidden" id="scorecard"></div>
         <div class="footer-meta">
           <span id="modelMeta">openai · gpt-4o-mini</span>
           <button class="text-btn hidden" id="clearAnnBtn">Clear guides</button>
-          <span class="privacy-pill" id="privacyPill" title="Password & payment fields are masked before capture">Protected</span>
+          <button class="privacy-pill" id="privacyPill" type="button" title="Click to toggle verification scorecard & trace export">Protected</button>
         </div>
       </footer>
     </div>

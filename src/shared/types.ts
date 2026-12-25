@@ -92,6 +92,7 @@ export interface AgentTuning {
   streamActions: boolean;
   autoOpenOverlay: boolean;
   temperature: number;
+  imageModel: string;
 }
 
 export interface VectraSettings {
@@ -156,6 +157,18 @@ export interface DomSnapshot {
   timestamp: number;
 }
 
+export type CanvasTool = 'select' | 'rectangle' | 'ellipse' | 'diamond' | 'arrow' | 'line' | 'pen' | 'text' | 'none';
+
+export interface DrawShapeSpec {
+  kind: 'rectangle' | 'ellipse' | 'diamond' | 'arrow' | 'line' | 'text' | 'stroke';
+  x1?: number;
+  y1?: number;
+  x2?: number;
+  y2?: number;
+  label?: string;
+  points?: Array<[number, number]>;
+}
+
 export type AgentAction =
   | { type: 'say'; text: string }
   | { type: 'click'; id?: number; label?: string; x?: number; y?: number; button?: 'left' | 'right'; reason?: string }
@@ -181,6 +194,12 @@ export type AgentAction =
       reason?: string;
     }
   | {
+      type: 'zoom';
+      direction?: 'in' | 'out' | 'reset';
+      factor?: number;
+      reason?: string;
+    }
+  | {
       type: 'press';
       key: string;
       modifiers?: Array<'ctrl' | 'shift' | 'alt' | 'meta'>;
@@ -196,6 +215,33 @@ export type AgentAction =
   | { type: 'split_screen'; tabId?: number; reason?: string }
   | { type: 'save_notes'; title?: string; content: string }
   | { type: 'write_notes'; text?: string; reason?: string }
+  | {
+      type: 'drag';
+      x1: number;
+      y1: number;
+      x2: number;
+      y2: number;
+      tool?: CanvasTool;
+      label?: string;
+      steps?: number;
+      reason?: string;
+    }
+  | {
+      type: 'draw_stroke';
+      points: Array<[number, number]>;
+      tool?: 'pen' | 'line' | 'arrow';
+      reason?: string;
+    }
+  | {
+      type: 'draw_shapes';
+      shapes: DrawShapeSpec[];
+      clearCanvas?: boolean;
+      reason?: string;
+    }
+  | { type: 'generate_image'; prompt: string; paste?: boolean; reason?: string }
+  | { type: 'draw_diagram'; title?: string; svg: string; paste?: boolean }
+  | { type: 'copy_image'; id?: number; label?: string; x?: number; y?: number; reason?: string }
+  | { type: 'paste_image'; reason?: string }
   | { type: 'wait'; ms?: number; reason?: string }
   | {
       type: 'highlight';
@@ -205,8 +251,10 @@ export type AgentAction =
       width?: number;
       height?: number;
       label?: string;
+      detail?: string;
       step?: number;
       color?: string;
+      reason?: string;
     }
   | {
       type: 'arrow';
@@ -215,9 +263,33 @@ export type AgentAction =
       y?: number;
       fromSide?: 'top' | 'bottom' | 'left' | 'right';
       label?: string;
+      detail?: string;
       step?: number;
+      reason?: string;
     }
-  | { type: 'annotate'; id?: number; x?: number; y?: number; text: string; step?: number }
+  | { type: 'annotate'; id?: number; x?: number; y?: number; title?: string; text: string; step?: number }
+  | {
+      type: 'find_text';
+      text: string;
+      label?: string;
+      detail?: string;
+      arrows?: boolean;
+      maxMatches?: number;
+    }
+  | {
+      type: 'draw_path';
+      points: Array<[number, number]>;
+      label?: string;
+      arrows?: boolean;
+    }
+  | {
+      type: 'solve_maze';
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+      label?: string;
+    }
   | { type: 'clear_annotations' }
   | { type: 'plan'; steps: string[] }
   | { type: 'complete_step'; step: number; note?: string }
@@ -257,6 +329,33 @@ export interface TranscriptEntry {
   tabUrl?: string;
 }
 
+export interface GeneratedMedia {
+  dataUrl: string;
+  prompt: string;
+  kind: 'nano-banana' | 'diagram';
+  svg?: string;
+  createdAt: number;
+}
+
+export interface ExecutionMetrics {
+  totalActions: number;
+  verifiedActions: number;
+  failedActions: number;
+  safetyGatesTriggered: number;
+  humanHandoffsTriggered: number;
+  autoModeSwitches: number;
+  maskedFieldsCount: number;
+  deterministicOps: number;
+  totalLatencyMs: number;
+}
+
+export interface HumanHandoffState {
+  kind: 'captcha' | 'two_factor';
+  reason: string;
+  resumeGoal: string;
+  targetId?: number;
+}
+
 export interface SessionState {
   status: AgentStatus;
   mode: AgentMode;
@@ -265,6 +364,7 @@ export interface SessionState {
   caption: string;
   interimTranscript: string;
   pendingConfirm: ConfirmRequest | null;
+  pendingHandoff?: HumanHandoffState | null;
   step: number;
   maxSteps: number;
   planSteps: PlanStep[];
@@ -277,7 +377,10 @@ export interface SessionState {
   transcript: TranscriptEntry[];
   activeProvider: ProviderId;
   activeModel: string;
+  lastStepMs?: number | null;
+  metrics?: ExecutionMetrics;
   lastScreenshotDataUrl?: string | null;
+  lastGeneratedMedia?: GeneratedMedia | null;
 }
 
 export interface LlmMessage {
@@ -309,6 +412,12 @@ export type ExtMessage =
   | { type: 'VECTRA_OPEN_MIC_PERMISSION' }
   | { type: 'VECTRA_CLEAR_HISTORY' }
   | { type: 'VECTRA_CLEAR_ANNOTATIONS' }
+  | { type: 'VECTRA_DISMISS_ALL' }
+  | { type: 'VECTRA_PASTE_LAST_IMAGE' }
+  | { type: 'VECTRA_RUN_PRESET_DIAGRAM'; kind: 'p-vs-np' | 'ml-types' | 'system-arch' }
+  | { type: 'VECTRA_SOLVE_MAZE_NOW' }
+  | { type: 'VECTRA_RESUME_HANDOFF' }
+  | { type: 'VECTRA_DISMISS_HANDOFF' }
   | { type: 'VECTRA_CONFIRM_RESPONSE'; confirmId: string; decision: 'allow' | 'deny' | 'stop' }
   | { type: 'VECTRA_SET_PROVIDER'; provider: ProviderId; model?: string }
   | { type: 'VECTRA_TEST_CONNECTION'; provider: ProviderId; config: ProviderConfig }
@@ -333,6 +442,8 @@ export type ExtMessage =
   | { type: 'CONTENT_UNMASK_SENSITIVE' }
   | { type: 'CONTENT_EXEC_ACTION'; action: AgentAction; mode: AgentMode }
   | { type: 'CONTENT_CLEAR_ANNOTATIONS' }
+  | { type: 'CONTENT_FIND_IMAGE_URL'; id?: number; label?: string; x?: number; y?: number }
+  | { type: 'CONTENT_PASTE_IMAGE'; dataUrl: string; filename: string; svg?: string; copyOnly?: boolean }
   | { type: 'CONTENT_VOICE_CONTROL'; command: 'start' | 'stop' }
   | { type: 'SIDEPANEL_VOICE_CONTROL'; command: 'start' | 'stop' }
   | { type: 'CONTENT_TOAST'; text: string; tone?: 'info' | 'warn' | 'error' | 'ok' }

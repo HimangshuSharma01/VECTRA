@@ -32,7 +32,8 @@
     "scripting",
     "storage",
     "sidePanel",
-    "offscreen"
+    "offscreen",
+    "clipboardWrite"
   ],
   "host_permissions": [
     "<all_urls>"

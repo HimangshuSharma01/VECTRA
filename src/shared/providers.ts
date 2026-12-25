@@ -217,6 +217,7 @@ export function createDefaultSettings(): VectraSettings {
       streamActions: true,
       autoOpenOverlay: false,
       temperature: 0.2,
+      imageModel: 'gemini-nano-banana-3',
     },
     customSystemPrompt: '',
   };
