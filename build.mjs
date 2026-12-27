@@ -21,6 +21,7 @@ function copyStaticAssets() {
   copyFile('src/offscreen/offscreen.html', path.join(outDir, 'offscreen.html'));
   copyFile('src/offscreen/pcm-worklet.js', path.join(outDir, 'pcm-worklet.js'));
   copyFile('src/permissions/mic.html', path.join(outDir, 'mic.html'));
+  copyFile('src/permissions/camera.html', path.join(outDir, 'camera.html'));
 
   const iconsDir = path.resolve('icons');
   if (fs.existsSync(iconsDir)) {
@@ -108,6 +109,12 @@ async function buildExtension() {
       ...common,
       entryPoints: ['src/permissions/mic.ts'],
       outfile: path.join(outDir, 'mic.js'),
+      format: 'esm',
+    },
+    {
+      ...common,
+      entryPoints: ['src/permissions/camera.ts'],
+      outfile: path.join(outDir, 'camera.js'),
       format: 'esm',
     },
   ];

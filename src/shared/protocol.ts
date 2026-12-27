@@ -66,7 +66,7 @@ Available actions:
 - {"type":"new_tab","url":"https://...","reason":"why"}
 - {"type":"switch_tab","tabId":123,"reason":"why"}
 - {"type":"close_tab","reason":"why"}
-- {"type":"split_screen","tabId":123,"reason":"tile current tab left and tabId right side-by-side"}
+- {"type":"split_screen","tabId":123,"reason":"pair current tab with tabId in native Chrome Split View inside the same window"}
 - {"type":"save_notes","title":"optional title","content":"structured notes saved in cross-tab memory"}
 - {"type":"write_notes","text":"optional notes (defaults to saved notes)","reason":"insert notes into Google Docs / Notion / active editor"}
 - {"type":"drag","x1":300,"y1":200,"x2":550,"y2":320,"tool":"select|rectangle|ellipse|diamond|arrow|line|pen|none","label":"optional text inside shape","reason":"use tool=select to move an existing shape on Excalidraw/canvas, or a shape tool to draw a new one"}
@@ -92,7 +92,7 @@ Available actions:
 RELIABILITY RULES:
 1. Prefer element "id" from the DOM list over raw (x,y) coordinates whenever an ID matches.
 2. Never invent element IDs that aren't in the snapshot.
-3. Sensitive fields are marked [REDACTED]; never ask the user to read passwords aloud or try to exfiltrate secrets.
+3. Sensitive fields are marked [REDACTED]; never ask the user to read passwords aloud or try to exfiltrate secrets. If the user request contains opaque vault tokens such as {{VECTRA_PHONE_1}}, {{VECTRA_OTP_1}}, or {{VECTRA_EMAIL_1}}, copy the exact token verbatim into your "type" action — VECTRA decrypts it locally inside the browser, types it directly into the input, and wipes it from memory immediately.
 4. You will receive the updated page state automatically after executing actions, so keep each turn focused (1 "say" line + 1 to 3 cohesive actions max; STOP the turn before actions that navigate or radically change the page).
 5. If an action result shows a toggle button changed state (e.g. Clicked "Pause (k)" (now "Play (k)")), the action SUCCEEDED — mark that step done instead of clicking it again! Before clicking an icon/toggle to open a panel, sidebar, or assistant (e.g. Gemini, ChatGPT, search drawer, menu), CHECK the screenshot and DOM first — if that panel/chat box is ALREADY open and visible, DO NOT click its icon again (that closes it); interact directly with the input inside it.
 6. CODE EDITORS / IDEs (Ace, Monaco, CodeMirror, GeeksforGeeks, LeetCode, etc.):
@@ -122,6 +122,9 @@ RELIABILITY RULES:
    - NEVER click "Save & close" or open "Drafts" to edit or remove a recipient in an already-open Compose window!
    - NEVER click the "To" link label to remove a recipient (that opens the "Select contacts" modal). Instead click the chip's "Remove recipient ..." / "x" button directly, or focus "To recipients" and press Backspace.
    - If a "Select contacts" modal or cross-origin iframe opens (or is listed in the page excerpt), press {"type":"press","key":"Escape"} to close it — NEVER click background inbox/draft rows behind it!
+10d. IN-PAGE NAVIGATION & LOCATION DROPDOWNS:
+   - To return to a DM/chat/feed from a post, profile, or overlay inside the same app (Instagram, WhatsApp, X, etc.), stay on the CURRENT tab: click the in-page Back/Close ("x") button, the bottom/floating Messages/Chat bubble, or press Escape. NEVER call close_tab or switch_tab to unrelated browser tabs!
+   - For location/city/autocomplete pickers (OLX, Amazon, Zomato, Uber, Maps, etc.): click the location input ONCE, type the location name with "pressEnter": false, wait ONE turn to read the visible dropdown list, then click the exact matching suggestion item ONCE (never double-click, never hit Enter blindly before the suggestion is shown).
 11. BROWSER CHROME UI (outside the webpage): The browser's native tab bar, '+' New Tab button, address bar, extensions icon, bookmarks bar, and window controls live OUTSIDE the webpage DOM — extensions CANNOT highlight or click them. NEVER highlight a '+' button inside a webpage or a video screenshot pretending it is the browser's New Tab button! Instead, explain clearly in "say" + "done" where it is (e.g. "Click the + button in Chrome's top tab bar right next to your current tab, or press Cmd+T / Ctrl+T").
 12. If the user asks a pure question about the visible page, answer in "say" and "done" without clicking unnecessarily.
 13. Never emit prose outside JSON lines.`;
@@ -893,15 +896,359 @@ const KNOWN_SITE_URLS: Record<string, string> = {
   x: 'https://x.com',
   instagram: 'https://www.instagram.com',
   amazon: 'https://www.amazon.com',
+  'amazon india': 'https://www.amazon.in',
+  'amazon.in': 'https://www.amazon.in',
+  flipkart: 'https://www.flipkart.com',
+  swiggy: 'https://www.swiggy.com',
+  zomato: 'https://www.zomato.com',
   whatsapp: 'https://web.whatsapp.com',
   stackoverflow: 'https://stackoverflow.com',
   'stack overflow': 'https://stackoverflow.com',
   leetcode: 'https://leetcode.com',
 };
 
+export interface DirectNavTarget {
+  url: string;
+  label: string;
+  isSearchFallback?: boolean;
+}
+
+function resolveSingleSiteTarget(rawChunk: string): DirectNavTarget | null {
+  const cleaned = rawChunk
+    .trim()
+    .replace(/^['"`]+|['"`]+$/g, '')
+    .replace(/^(?:(?:please|also|then)\s+)?(?:open|go\s+to|goto|visit|launch)\s+/i, '')
+    .replace(/^(?:a\s+|the\s+|my\s+)?(?:website\s+(?:named|called)\s+|site\s+(?:named|called)\s+)?/i, '')
+    .replace(/\s+(?:website|site|webpage|tab)$/i, '')
+    .replace(/\s+in\s+(?:a\s+)?(?:separate\s+)?(?:new\s+)?tab$/i, '')
+    .trim();
+  if (!cleaned) return null;
+
+  const key = cleaned.toLowerCase();
+  if (
+    /\b(video|playlist|channel|tutorial|song|chat|message|dm|comment|profile|menu|button|settings|dropdown|modal|link|result|file|folder|search|about|write|compose|send|play|pause|compare|summarize|analyze|login|buy|book|watch|download|copy|paste|draw)\b/i.test(
+      key
+    )
+  ) {
+    return null;
+  }
+
+  const known = KNOWN_SITE_URLS[key];
+  if (known) return { url: known, label: cleaned };
+  if (/^https?:\/\/\S+$/i.test(cleaned)) return { url: cleaned, label: cleaned };
+  if (/^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/\S*)?$/i.test(cleaned)) {
+    return { url: `https://${cleaned}`, label: cleaned };
+  }
+  return null;
+}
+
+/**
+ * Detects unambiguous parallel multi-tab open commands such as:
+ *   "open YouTube, Gmail, and GitHub"
+ *   "open 3 tabs: YouTube, Reddit, and Google Docs"
+ *   "open github.com and notion.so simultaneously"
+ * Returns 2-6 deduplicated destinations, or null if any part requires agent reasoning.
+ */
+export function resolveMultiTabIntent(prompt: string): DirectNavTarget[] | null {
+  let cleaned = prompt.trim().replace(/[.!?]+$/, '').trim();
+  const leadRe =
+    /^(?:please\s+|just\s+|can\s+you\s+|could\s+you\s+)?(?:open|launch|pull\s+up|bring\s+up)\s+(?:up\s+)?/i;
+  if (!leadRe.test(cleaned)) return null;
+  cleaned = cleaned.replace(leadRe, '').trim();
+
+  // Strip optional tab-count lead-in ("two tabs:", "3 new tabs with", "these tabs:")
+  cleaned = cleaned
+    .replace(
+      /^(?:(?:\d+|two|three|four|five|six|a\s+few|multiple|these)\s+)?(?:new\s+|separate\s+)?tabs?\s*(?::|—|-|with|for|of|like)?\s+/i,
+      ''
+    )
+    .trim();
+
+  // Strip trailing parallel/tab phrasing
+  cleaned = cleaned
+    .replace(
+      /\s+(?:in\s+(?:separate\s+|different\s+)?(?:new\s+)?tabs?|simultaneously|at\s+the\s+same\s+time|in\s+parallel|all\s+at\s+once|together|side\s+by\s+side)$/i,
+      ''
+    )
+    .trim();
+
+  // Must contain at least one explicit list separator
+  if (!/(?:,|;|\band\b|&|\+)/i.test(cleaned)) return null;
+
+  const chunks = cleaned
+    .split(/\s*(?:,|;|&|\+|\band\b)\s*/i)
+    .map((c) => c.trim())
+    .filter(Boolean);
+  if (chunks.length < 2 || chunks.length > 6) return null;
+
+  const targets: DirectNavTarget[] = [];
+  const seenUrls = new Set<string>();
+  for (const chunk of chunks) {
+    const resolved = resolveSingleSiteTarget(chunk);
+    if (!resolved) return null;
+    const norm = resolved.url.replace(/\/+$/, '').toLowerCase();
+    if (seenUrls.has(norm)) continue;
+    seenUrls.add(norm);
+    targets.push(resolved);
+  }
+  return targets.length >= 2 ? targets : null;
+}
+
+export function isPureMultiTabOpenGoal(prompt: string): boolean {
+  return resolveMultiTabIntent(prompt) !== null;
+}
+
+export interface SplitViewIntent {
+  urls: DirectNavTarget[]; // 0 = split current tab with New Tab, 1 = split current tab with target, 2 = open both side-by-side
+}
+
+const SPLIT_VIEW_PHRASE_RE =
+  /\b(split[\s-]?screen|split[\s-]?view|split[\s-]?tabs?|separate[\s-]?views?|side[\s-]?by[\s-]?side)\b/i;
+
+/**
+ * Detects native Chrome Split View commands such as:
+ *   "open YouTube and Amazon in split screen"
+ *   "open up split screen and search YouTube in one and Amazon in the other one"
+ *   "open Amazon in split view"
+ *   "split screen" / "split view"
+ */
+export function resolveSplitViewIntent(prompt: string): SplitViewIntent | null {
+  const cleaned = prompt
+    .trim()
+    .replace(/[’‘]/g, "'")
+    .replace(/[.!?]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned || !SPLIT_VIEW_PHRASE_RE.test(cleaned)) return null;
+  // Let compound note/docs workflows stay in the agent loop
+  if (/\b(notes|summarize|summary|write\s+them|docs\.new|google\s+docs\s+and\s+write)\b/i.test(cleaned)) {
+    return null;
+  }
+
+  // Extract up to 2 unambiguous known sites or explicit domains mentioned in order
+  const matches: Array<{ index: number; target: DirectNavTarget }> = [];
+  const lower = cleaned.toLowerCase();
+  const seenUrls = new Set<string>();
+  const siteKeys = Object.keys(KNOWN_SITE_URLS).sort((a, b) => b.length - a.length);
+  for (const key of siteKeys) {
+    if (key.length <= 1) continue; // skip bare "x" so it doesn't false-match words
+    const esc = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const m = new RegExp(`\\b${esc}\\b`, 'i').exec(lower);
+    if (!m) continue;
+    const url = KNOWN_SITE_URLS[key]!;
+    const norm = url.replace(/\/+$/, '').toLowerCase();
+    // Avoid double-matching "amazon" inside "amazon india"
+    if (key === 'amazon' && /\bamazon\s+india\b|\bamazon\.in\b/i.test(lower)) continue;
+    if (key === 'google' && /\bgoogle\s+(?:docs|sheets|slides|drive|calendar|maps)\b/i.test(lower)) continue;
+    if (seenUrls.has(norm)) continue;
+    seenUrls.add(norm);
+    matches.push({ index: m.index, target: { url, label: key } });
+  }
+  const urlRe = /https?:\/\/\S+|\b[a-z0-9-]+(?:\.[a-z0-9-]+)+\b/gi;
+  let um: RegExpExecArray | null;
+  while ((um = urlRe.exec(cleaned)) !== null) {
+    const raw = um[0];
+    if (raw.includes('chrome://')) continue;
+    const url = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+    const norm = url.replace(/\/+$/, '').toLowerCase();
+    if (seenUrls.has(norm)) continue;
+    seenUrls.add(norm);
+    matches.push({ index: um.index, target: { url, label: raw } });
+  }
+  matches.sort((a, b) => a.index - b.index);
+  return { urls: matches.slice(0, 2).map((m) => m.target) };
+}
+
+export interface TabSwitchIntent {
+  kind: 'query' | 'index';
+  query?: string;
+  index?: number; // 1-based; -1 means last tab
+  explicitTabWord: boolean;
+}
+
+export interface OpenTabCandidate {
+  id: number;
+  windowId?: number;
+  title?: string;
+  url?: string;
+  active?: boolean;
+}
+
+const ORDINAL_TAB_INDEX: Record<string, number> = {
+  first: 1,
+  '1st': 1,
+  second: 2,
+  '2nd': 2,
+  third: 3,
+  '3rd': 3,
+  fourth: 4,
+  '4th': 4,
+  fifth: 5,
+  '5th': 5,
+  last: -1,
+};
+
+/**
+ * Detects pure tab-switching requests such as:
+ *   "go to the YouTube tab"
+ *   "switch to Gmail tab"
+ *   "go back to the Amazon India tab"
+ *   "switch to tab 2" / "go to the first tab"
+ * Never matches "open a new tab ..." or compound tasks ("go to YouTube tab and pause").
+ */
+export function resolveTabSwitchIntent(prompt: string): TabSwitchIntent | null {
+  const cleaned = prompt
+    .trim()
+    .replace(/[’‘]/g, "'")
+    .replace(/[.!?]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return null;
+
+  // Reject creating new tabs, closing tabs, or compound multi-step tasks
+  if (/\b(?:new\s+(?:browser\s+)?tab|next\s+(?:tab|page)|close\s+(?:the\s+)?tab|and\b|then\b)\b/i.test(cleaned)) {
+    return null;
+  }
+
+  // Ordinal / numeric tab switch ("go to tab 2", "switch to the first tab", "last tab")
+  const numMatch =
+    /^(?:(?:please|just|can\s+you|could\s+you)\s+)?(?:switch|go|head|jump|move|back|go\s+back|switch\s+back)\s+(?:to\s+)?(?:the\s+)?tab\s+(?:number\s+)?(\d+)$/i.exec(
+      cleaned
+    );
+  if (numMatch?.[1]) {
+    const n = Number(numMatch[1]);
+    if (n >= 1 && n <= 99) return { kind: 'index', index: n, explicitTabWord: true };
+  }
+  const ordMatch =
+    /^(?:(?:please|just|can\s+you|could\s+you)\s+)?(?:switch|go|head|jump|move|back|go\s+back|switch\s+back)\s+(?:to\s+)?(?:the\s+)?(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|last)\s+tab$/i.exec(
+      cleaned
+    );
+  if (ordMatch?.[1]) {
+    const idx = ORDINAL_TAB_INDEX[ordMatch[1].toLowerCase()];
+    if (idx !== undefined) return { kind: 'index', index: idx, explicitTabWord: true };
+  }
+
+  // Named tab switch ("go to the YouTube tab", "switch to Gmail tab", "switch back to Amazon")
+  const explicitMatch =
+    /^(?:(?:please|just|can\s+you|could\s+you)\s+)?(?:switch(?:\s+back)?|go(?:\s+back)?|head(?:\s+back)?|jump|move|focus|return|bring\s+me\s+back|take\s+me(?:\s+back)?)\s+(?:to\s+|over\s+to\s+|on\s+)?(?:the\s+|my\s+)?(.+?)\s+tab$/i.exec(
+      cleaned
+    );
+  if (explicitMatch?.[1]) {
+    const q = explicitMatch[1].replace(/^(?:open|active|existing)\s+/i, '').trim();
+    if (q.length >= 1 && q.length <= 60) {
+      return { kind: 'query', query: q, explicitTabWord: true };
+    }
+  }
+
+  // Bare "switch to YouTube" / "switch back to Gmail" (without the word "tab"):
+  // only activates an existing tab if one is actually open — otherwise falls through to navigation!
+  const implicitMatch =
+    /^(?:(?:please|just|can\s+you|could\s+you)\s+)?(?:switch(?:\s+back)?|go\s+back|return|head\s+back|bring\s+me\s+back|take\s+me\s+back)\s+(?:to\s+)?(?:the\s+|my\s+)?([a-z0-9][a-z0-9 ._-]{0,40})$/i.exec(
+      cleaned
+    );
+  if (implicitMatch?.[1]) {
+    const q = implicitMatch[1].trim();
+    if (!/\b(drive|guide|previous|last|next|page|home)\b/i.test(q)) {
+      return { kind: 'query', query: q, explicitTabWord: false };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Deterministically picks the best matching open tab WITHOUT guessing randomly.
+ * Returns null if no open tab genuinely matches the requested site/title.
+ */
+export function matchOpenTab(
+  tabs: OpenTabCandidate[],
+  intent: TabSwitchIntent,
+  currentWindowId?: number
+): OpenTabCandidate | null {
+  if (tabs.length === 0) return null;
+
+  if (intent.kind === 'index' && intent.index !== undefined) {
+    const pool =
+      currentWindowId !== undefined
+        ? tabs.filter((t) => t.windowId === currentWindowId)
+        : tabs;
+    const list = pool.length > 0 ? pool : tabs;
+    if (intent.index === -1) return list[list.length - 1] ?? null;
+    return list[intent.index - 1] ?? null;
+  }
+
+  const rawQuery = (intent.query ?? '').trim().toLowerCase();
+  if (!rawQuery) return null;
+  const knownUrl = KNOWN_SITE_URLS[rawQuery];
+  let expectedHost = '';
+  if (knownUrl) {
+    try {
+      expectedHost = new URL(knownUrl).hostname.replace(/^www\./i, '').toLowerCase();
+    } catch {
+      expectedHost = '';
+    }
+  }
+  const tokens = rawQuery
+    .split(/[^a-z0-9]+/i)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2);
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  let best: OpenTabCandidate | null = null;
+  let bestScore = 0;
+
+  for (const tab of tabs) {
+    const title = (tab.title ?? '').toLowerCase();
+    const urlStr = (tab.url ?? '').toLowerCase();
+    let host = '';
+    try {
+      host = new URL(urlStr).hostname.replace(/^www\./i, '').toLowerCase();
+    } catch {
+      host = '';
+    }
+
+    let score = 0;
+    if (expectedHost && host) {
+      if (host === expectedHost) score += 120;
+      else if (host.endsWith(`.${expectedHost}`) || expectedHost.endsWith(`.${host}`)) score += 100;
+    }
+
+    if (host) {
+      const hostMain = host.split('.')[0] ?? host;
+      if (host === rawQuery || hostMain === rawQuery) score += 95;
+      else if (tokens.length > 0 && tokens.every((tk) => host.includes(tk))) score += 75;
+    }
+
+    if (title) {
+      if (title === rawQuery) score += 90;
+      else if (new RegExp(`\\b${esc(rawQuery)}\\b`, 'i').test(title)) score += 60;
+      else if (title.includes(rawQuery)) score += 40;
+      else if (tokens.length > 0 && tokens.every((tk) => new RegExp(`\\b${esc(tk)}\\b`, 'i').test(title))) {
+        score += 45;
+      }
+    }
+
+    if (score === 0 && urlStr && tokens.length > 0 && tokens.every((tk) => urlStr.includes(tk))) {
+      score += 25;
+    }
+
+    if (score > 0 && currentWindowId !== undefined && tab.windowId === currentWindowId) {
+      score += 5;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = tab;
+    }
+  }
+
+  return bestScore >= 25 ? best : null;
+}
+
 /**
  * Fast, deterministic direct-navigation parser for clear commands like
- * "open google docs", "go to github.com", or "open youtube in a new tab".
+ * "open google docs", "go to github.com", "open youtube in a new tab",
+ * or "open a new tab and go to Amazon".
  * Avoids wasting LLM steps or accidentally searching inside the current site.
  */
 export function resolveDirectNavigationIntent(
@@ -912,8 +1259,20 @@ export function resolveDirectNavigationIntent(
     /(?:^|\b)(?:please\s+|just\s+)?(?:open|go\s+to|goto|head\s+to|head\s+over\s+to|navigate\s+to|take\s+me\s+to|visit|switch\s+to)\s+/i;
   if (!cmdRe.test(cleaned)) return null;
 
-  // Take the segment after the LAST navigation verb so corrective sentences
-  // like "I did not say open X, just open the Y website" always pick Y.
+  // Detect new-tab requests anywhere in the sentence ("open a new tab and go to Amazon",
+  // "open Amazon India in the next page", "open YouTube in a new tab").
+  const wantsNewTab =
+    /\b(?:open|create|make|start)\s+(?:up\s+)?(?:a\s+)?new\s+(?:browser\s+)?tab\b/i.test(cleaned) ||
+    /\bin\s+(?:a\s+|the\s+)?(?:new|next)\s+(?:browser\s+)?(?:tab|page)\b/i.test(cleaned) ||
+    /^\s*(?:in\s+)?(?:a\s+)?new\s+tab\b/i.test(cleaned);
+
+  // Never hijack pure tab-switch commands ("go to the YouTube tab") as page navigations
+  if (!wantsNewTab && /\btab\s*$/i.test(cleaned)) {
+    return null;
+  }
+
+  // Take the segment after the LAST navigation verb so sentences like
+  // "open a new tab and go to Amazon" or "I did not say open X, just open Y" pick the real target.
   const parts = cleaned.split(
     /(?:^|\b)(?:please\s+|just\s+)?(?:open|go\s+to|goto|head\s+to|head\s+over\s+to|navigate\s+to|take\s+me\s+to|visit|switch\s+to)\s+/i
   );
@@ -922,11 +1281,14 @@ export function resolveDirectNavigationIntent(
     .replace(/^(?:a\s+|the\s+)?(?:website\s+(?:named|called)\s+|site\s+(?:named|called)\s+)?/i, '')
     .trim();
 
-  // Strip trailing "website" / "site" (e.g. "open the claude code website")
+  // Strip trailing "website" / "site" / "in a new tab" / "in the next page"
   const explicitlyWebsite = /\b(?:website|site|webpage)\b/i.test(cleaned);
-  target = target.replace(/\s+(?:website|site|webpage)$/i, '').trim();
+  target = target
+    .replace(/\s+in\s+(?:a\s+|the\s+)?(?:new|next)\s+(?:browser\s+)?(?:tab|page)$/i, '')
+    .replace(/\s+(?:website|site|webpage)$/i, '')
+    .trim();
 
-  let newTab = false;
+  let newTab = wantsNewTab;
   if (/\s+in\s+(?:a\s+)?new\s+tab$/i.test(target)) {
     newTab = true;
     target = target.replace(/\s+in\s+(?:a\s+)?new\s+tab$/i, '').trim();

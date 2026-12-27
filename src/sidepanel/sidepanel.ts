@@ -1,7 +1,7 @@
 import { ContentVoiceEngine } from '../content/voice';
 import { WakeWordEngine } from '../content/wakeword';
 import { PROVIDER_ORDER, PROVIDER_PRESETS } from '../shared/providers';
-import { matchVoiceConfirmDecision } from '../shared/safety';
+import { isVoiceStopCommand, matchVoiceConfirmDecision } from '../shared/safety';
 import { getProactiveSuggestion } from '../shared/suggestions';
 import {
   createEmptyMetrics,
@@ -9,10 +9,18 @@ import {
   getVerificationRatePct,
 } from '../shared/telemetry';
 import { updateSettings } from '../shared/storage';
-import type { ExtMessage, VectraSettings, ProviderId, SessionState } from '../shared/types';
+import type {
+  ExtMessage,
+  MediaAttachment,
+  ProviderId,
+  SessionState,
+  VectraSettings,
+} from '../shared/types';
 
 const headerOrb = document.getElementById('headerOrb') as HTMLDivElement;
 const statusText = document.getElementById('statusText') as HTMLDivElement;
+const headerModeBtn = document.getElementById('headerModeBtn') as HTMLButtonElement;
+const quietToggleBtn = document.getElementById('quietToggleBtn') as HTMLButtonElement;
 const ttsToggleBtn = document.getElementById('ttsToggleBtn') as HTMLButtonElement;
 const ttsIconOn = document.getElementById('ttsIconOn') as HTMLElement;
 const ttsIconOff = document.getElementById('ttsIconOff') as HTMLElement;
@@ -20,9 +28,30 @@ const toggleOverlayBtn = document.getElementById('toggleOverlayBtn') as HTMLButt
 const previewBtn = document.getElementById('previewBtn') as HTMLButtonElement;
 const clearBtn = document.getElementById('clearBtn') as HTMLButtonElement;
 const settingsBtn = document.getElementById('settingsBtn') as HTMLButtonElement;
-const driveModeBtn = document.getElementById('driveModeBtn') as HTMLButtonElement;
-const guideModeBtn = document.getElementById('guideModeBtn') as HTMLButtonElement;
-const wakeToggleBtn = document.getElementById('wakeToggleBtn') as HTMLButtonElement;
+const actionLiveBtn = document.getElementById('actionLiveBtn') as HTMLButtonElement;
+const workflowsBtn = document.getElementById('workflowsBtn') as HTMLButtonElement;
+const workflowsCount = document.getElementById('workflowsCount') as HTMLSpanElement;
+const actionLiveCard = document.getElementById('actionLiveCard') as HTMLElement;
+const actionLiveBadge = document.getElementById('actionLiveBadge') as HTMLSpanElement;
+const actionEndBtn = document.getElementById('actionEndBtn') as HTMLButtonElement;
+const actionVideo = document.getElementById('actionVideo') as HTMLVideoElement;
+const actionVideoFallback = document.getElementById('actionVideoFallback') as HTMLDivElement;
+const actionCamToggleBtn = document.getElementById('actionCamToggleBtn') as HTMLButtonElement;
+const actionSnapBtn = document.getElementById('actionSnapBtn') as HTMLButtonElement;
+const translateLangSelect = document.getElementById('translateLangSelect') as HTMLSelectElement;
+const captureCard = document.getElementById('captureCard') as HTMLElement;
+const captureTitle = document.getElementById('captureTitle') as HTMLSpanElement;
+const captureCloseBtn = document.getElementById('captureCloseBtn') as HTMLButtonElement;
+const captureVideo = document.getElementById('captureVideo') as HTMLVideoElement;
+const captureShutterBtn = document.getElementById('captureShutterBtn') as HTMLButtonElement;
+const captureTimer = document.getElementById('captureTimer') as HTMLSpanElement;
+const attachPlusBtn = document.getElementById('attachPlusBtn') as HTMLButtonElement;
+const attachMenu = document.getElementById('attachMenu') as HTMLDivElement;
+const attachStrip = document.getElementById('attachStrip') as HTMLDivElement;
+const attachFileInput = document.getElementById('attachFileInput') as HTMLInputElement;
+const menuUploadBtn = document.getElementById('menuUploadBtn') as HTMLButtonElement;
+const menuPhotoBtn = document.getElementById('menuPhotoBtn') as HTMLButtonElement;
+const menuVideoBtn = document.getElementById('menuVideoBtn') as HTMLButtonElement;
 const providerSelect = document.getElementById('providerSelect') as HTMLSelectElement;
 const keyBanner = document.getElementById('keyBanner') as HTMLDivElement;
 const keyBannerText = document.getElementById('keyBannerText') as HTMLSpanElement;
@@ -57,6 +86,22 @@ const clearAnnBtn = document.getElementById('clearAnnBtn') as HTMLButtonElement;
 const privacyPill = document.getElementById('privacyPill') as HTMLButtonElement;
 
 let scorecardOpen = false;
+let renamingMacroId: string | null = null;
+let pendingAttachments: MediaAttachment[] = [];
+
+// Action Live Camera state
+let actionLiveOpen = false;
+let actionCamStream: MediaStream | null = null;
+let actionCamTimer: ReturnType<typeof setInterval> | null = null;
+let actionCamEnabled = true;
+
+// Photo / 12s Short Video capture modal state
+let captureMode: 'photo' | 'video' | null = null;
+let captureStream: MediaStream | null = null;
+let videoRecorder: MediaRecorder | null = null;
+let videoChunks: Blob[] = [];
+let videoTickTimer: ReturnType<typeof setInterval> | null = null;
+let videoElapsedSec = 0;
 
 let currentState: SessionState | null = null;
 let currentSettings: VectraSettings | null = null;
@@ -71,7 +116,7 @@ let micHoldTimer: ReturnType<typeof setTimeout> | null = null;
 let micPointerDown = false;
 let micHolding = false;
 let suppressNextMicClick = false;
-const MIC_HOLD_THRESHOLD_MS = 320;
+const MIC_HOLD_THRESHOLD_MS = 520;
 let activeConfirmVoiceId: string | null = null;
 let confirmVoiceTimer: ReturnType<typeof setTimeout> | null = null;
 let confirmRecognition: {
@@ -181,8 +226,8 @@ const wakeWord = new WakeWordEngine({
     void chrome.runtime.sendMessage({ type: 'VECTRA_TOGGLE_OVERLAY', visible: true });
     if (cmd) {
       // One-shot: "Hey Vectra, open YouTube" / "Hi Vectra, ..." runs immediately then resumes wake listening
-      if (/^(stop|cancel|halt|pause)$/i.test(cmd.replace(/[.!?,]/g, ''))) {
-        void chrome.runtime.sendMessage({ type: 'VECTRA_STOP', reason: 'Stopped by voice.' });
+      if (isVoiceStopCommand(cmd)) {
+        void chrome.runtime.sendMessage({ type: 'VECTRA_STOP', reason: 'Stopped — marked done by you.' });
       } else {
         void chrome.runtime.sendMessage({ type: 'VECTRA_RUN_PROMPT', text: cmd, source: 'voice' });
       }
@@ -211,14 +256,13 @@ const wakeWord = new WakeWordEngine({
   },
   onStatus: (listening, error) => {
     wakeListeningActive = listening;
-    wakeToggleBtn.classList.toggle('active', wakeWord.isEnabled());
     if (error === 'not-allowed') {
       void chrome.runtime.sendMessage({ type: 'VECTRA_OPEN_MIC_PERMISSION' });
       void chrome.runtime.sendMessage({
         type: 'VECTRA_VOICE_STATE',
         isVoiceActive: false,
         isSpeaking: false,
-        error: 'Click "Allow Microphone" once in the opened tab, then turn Wake back on.',
+        error: 'Click "Allow Microphone" once in the opened tab.',
       });
       void updateSettings((s) => ({ ...s, voice: { ...s.voice, wakeWordEnabled: false } }));
     } else if (error) {
@@ -230,7 +274,9 @@ const wakeWord = new WakeWordEngine({
       });
     }
     if (currentState && currentState.status === 'idle') {
-      statusText.textContent = listening ? 'Say "Hey Vectra" or "Hi Vectra"' : 'Ready';
+      statusText.textContent = currentState.quietMode
+        ? 'Quiet · say "Hey Vectra"'
+        : 'Ready · Auto';
     }
   },
 });
@@ -294,11 +340,13 @@ function render(state: SessionState, settings?: VectraSettings | null): void {
     stopped: 'Stopped',
     error: 'Error',
   };
-  statusText.textContent =
-    state.status === 'idle' && wakeListeningActive
-      ? 'Say "Hey Vectra" or "Hi Vectra"'
-      : (statusLabels[state.status] ?? state.status);
-  wakeToggleBtn.classList.toggle('active', wakeWord.isEnabled());
+  statusText.textContent = state.quietMode
+    ? 'Quiet · say "Hey Vectra"'
+    : state.actionCameraActive
+      ? 'Action Live · Camera'
+      : state.status === 'idle'
+        ? 'Ready · Auto'
+        : (statusLabels[state.status] ?? state.status);
   ttsToggleBtn.classList.toggle('active', state.ttsEnabled);
   ttsToggleBtn.title = state.ttsEnabled
     ? 'Voice replies ON — click to mute (chat only)'
@@ -306,8 +354,24 @@ function render(state: SessionState, settings?: VectraSettings | null): void {
   ttsIconOn.classList.toggle('hidden', !state.ttsEnabled);
   ttsIconOff.classList.toggle('hidden', state.ttsEnabled);
   toggleOverlayBtn.classList.toggle('active', state.overlayVisible);
-  driveModeBtn.classList.toggle('active', state.mode === 'drive');
-  guideModeBtn.classList.toggle('active', state.mode === 'guide');
+  actionLiveBtn.classList.toggle('active', actionLiveOpen || Boolean(state.actionCameraActive));
+  headerModeBtn.textContent = state.mode === 'guide' ? 'G' : 'D';
+  headerModeBtn.classList.toggle('guide', state.mode === 'guide');
+  headerModeBtn.title =
+    state.mode === 'guide'
+      ? 'Guide mode (click to switch to Drive)'
+      : 'Drive mode (click to switch to Guide)';
+  quietToggleBtn.classList.toggle('active', Boolean(state.quietMode));
+  quietToggleBtn.title = state.quietMode
+    ? 'Quiet mode ON — click or say "Hey Vectra" to resume'
+    : 'Quiet mode — stay silent until you say "Hey Vectra"';
+  if (state.translateLang && translateLangSelect.value !== state.translateLang) {
+    translateLangSelect.value = state.translateLang;
+  }
+  const wfLen = state.macros?.length ?? 0;
+  workflowsCount.textContent = String(wfLen);
+  workflowsCount.classList.toggle('hidden', wfLen === 0);
+  workflowsBtn.classList.toggle('active', scorecardOpen);
   providerSelect.value = state.activeProvider;
   modelMeta.textContent = `${PROVIDER_PRESETS[state.activeProvider].name} · ${state.activeModel}`;
   micBtn.classList.toggle('active', state.isVoiceActive || liveVoicePending);
@@ -362,7 +426,7 @@ function render(state: SessionState, settings?: VectraSettings | null): void {
       dot.className = 'plan-dot';
       dot.textContent = step.done ? '✓' : '';
       const txt = document.createElement('span');
-      txt.textContent = `${i + 1}. ${step.text}`;
+      txt.textContent = `${i + 1}. ${step.text.replace(/\{\{VECTRA_(OTP|PHONE|EMAIL)_\d+\}\}/g, '[ENCRYPTED $1]')}`;
       li.append(dot, txt);
       planList.appendChild(li);
     }
@@ -394,15 +458,18 @@ function render(state: SessionState, settings?: VectraSettings | null): void {
     if (needsKey) {
       keyBannerText.textContent = `No API key for ${preset.name}. Add one or switch to local Ollama.`;
     }
+    const savedTok = state.metrics?.macroTokensSaved ?? 0;
     const privacyLabel = currentSettings.safety.domOnlyMode
       ? 'DOM-only'
       : currentSettings.safety.maskPasswords
-        ? 'Masked'
+        ? 'Protected'
         : 'Unmasked';
     privacyPill.textContent =
-      state.lastStepMs && state.lastStepMs > 0
-        ? `${state.lastStepMs}ms · ${privacyLabel}`
-        : privacyLabel;
+      savedTok > 0
+        ? `~${savedTok.toLocaleString()} tok saved`
+        : state.lastStepMs && state.lastStepMs > 0
+          ? `${state.lastStepMs}ms · ${privacyLabel}`
+          : 'Tokens & Audit';
   }
 
   // Confirmation card
@@ -660,26 +727,29 @@ function renderScorecard(state: SessionState): void {
   head.className = 'score-head';
   const title = document.createElement('span');
   title.className = 'score-title';
-  title.textContent = 'Verification Scorecard';
+  title.textContent = 'Workflows & Tokens';
   const closeB = document.createElement('button');
   closeB.type = 'button';
   closeB.className = 'text-btn';
   closeB.textContent = 'Close';
   closeB.onclick = () => {
     scorecardOpen = false;
+    workflowsBtn.classList.remove('active');
     scorecard.classList.add('hidden');
   };
   head.append(title, closeB);
 
+  const aiEstTokens = (m.totalActions ?? 0) * 1800;
+  const savedTokens = m.macroTokensSaved ?? 0;
   const grid = document.createElement('div');
   grid.className = 'score-grid';
   const cells: Array<[string, string]> = [
+    [aiEstTokens ? `~${aiEstTokens.toLocaleString()}` : '0', 'AI Est. tok'],
+    [savedTokens ? `~${savedTokens.toLocaleString()}` : '0', '0-Tok Saved'],
     [m.totalActions ? `${m.verifiedActions}/${m.totalActions} (${rate}%)` : '0/0', 'Verified'],
     [avgMs ? `${avgMs}ms` : '—', 'Avg step'],
-    [String(m.deterministicOps), 'Exact tools'],
-    [String(m.autoModeSwitches), 'Mode flips'],
     [String(m.maskedFieldsCount), 'Masked'],
-    [String(m.safetyGatesTriggered + m.humanHandoffsTriggered), 'Safety gates'],
+    [String(state.auditChainCount ?? 0), 'Audit log'],
   ];
   for (const [val, lbl] of cells) {
     const cell = document.createElement('div');
@@ -696,18 +766,152 @@ function renderScorecard(state: SessionState): void {
 
   scorecard.append(head, grid);
 
-  if (/flash-lite/i.test(state.activeModel)) {
+  if (state.liveAudioMutedForPrivacy) {
+    const muteNote = document.createElement('div');
+    muteNote.className = 'score-tip';
+    muteNote.textContent = 'Gemini Live mic auto-muted: sensitive OTP / phone / login field detected.';
+    scorecard.appendChild(muteNote);
+  } else if (/flash-lite/i.test(state.activeModel)) {
     const tip = document.createElement('div');
     tip.className = 'score-tip';
     tip.textContent = 'Tip: switch Model ID to gemini-4-hydrogen in Settings for higher multi-step accuracy.';
     scorecard.appendChild(tip);
   }
 
+  // Record Once, Replay at 0 Tokens workflows + Undo
+  const macroBox = document.createElement('div');
+  macroBox.style.cssText = 'display:flex;flex-direction:column;gap:5px;margin-top:6px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.12);';
+  const toolRow = document.createElement('div');
+  toolRow.style.cssText = 'display:flex;gap:5px;flex-wrap:wrap;';
+
+  const undoBtn = document.createElement('button');
+  undoBtn.type = 'button';
+  undoBtn.className = 'suggest-btn';
+  undoBtn.textContent = `Undo (${state.undoAvailable ?? 0})`;
+  undoBtn.disabled = !(state.undoAvailable && state.undoAvailable > 0);
+  undoBtn.onclick = () => {
+    void chrome.runtime.sendMessage({ type: 'VECTRA_UNDO_CHECKPOINT' });
+  };
+
+  const saveMacroBtn = document.createElement('button');
+  saveMacroBtn.type = 'button';
+  saveMacroBtn.className = 'suggest-btn';
+  saveMacroBtn.textContent = state.lastRunRecordableSteps
+    ? `Save Workflow (${state.lastRunRecordableSteps})`
+    : 'Save Workflow';
+  saveMacroBtn.disabled = !(state.lastRunRecordableSteps && state.lastRunRecordableSteps > 0);
+  saveMacroBtn.onclick = () => {
+    void chrome.runtime.sendMessage({ type: 'VECTRA_SAVE_MACRO' });
+  };
+
+  const auditBtn = document.createElement('button');
+  auditBtn.type = 'button';
+  auditBtn.className = 'suggest-btn';
+  auditBtn.textContent = `Verify Audit (${state.auditChainCount ?? 0})`;
+  auditBtn.onclick = () => {
+    void chrome.runtime.sendMessage({ type: 'VECTRA_VERIFY_AUDIT' });
+  };
+
+  toolRow.append(undoBtn, saveMacroBtn, auditBtn);
+  macroBox.appendChild(toolRow);
+
+  if (state.macros && state.macros.length > 0) {
+    const list = document.createElement('div');
+    list.className = 'wf-list';
+    for (const macro of state.macros.slice(0, 8)) {
+      const row = document.createElement('div');
+      row.className = 'wf-row';
+      const top = document.createElement('div');
+      top.className = 'wf-row-top';
+
+      if (renamingMacroId === macro.id) {
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.className = 'wf-rename-input';
+        inp.value = macro.name;
+        const commit = () => {
+          const next = inp.value.trim();
+          renamingMacroId = null;
+          if (next) {
+            void chrome.runtime.sendMessage({ type: 'VECTRA_RENAME_MACRO', id: macro.id, name: next });
+          } else {
+            renderScorecard(state);
+          }
+        };
+        inp.onkeydown = (e) => {
+          if (e.key === 'Enter') commit();
+          if (e.key === 'Escape') {
+            renamingMacroId = null;
+            renderScorecard(state);
+          }
+        };
+        const saveB = document.createElement('button');
+        saveB.type = 'button';
+        saveB.className = 'wf-play';
+        saveB.textContent = 'Save';
+        saveB.onclick = commit;
+        top.append(inp, saveB);
+        setTimeout(() => { inp.focus(); inp.select(); }, 20);
+      } else {
+        const lbl = document.createElement('span');
+        lbl.className = 'wf-name';
+        lbl.textContent = macro.name;
+        lbl.title = macro.name;
+        const acts = document.createElement('div');
+        acts.className = 'wf-actions';
+        const renB = document.createElement('button');
+        renB.type = 'button';
+        renB.className = 'text-btn';
+        renB.textContent = 'Rename';
+        renB.onclick = () => {
+          renamingMacroId = macro.id;
+          renderScorecard(state);
+        };
+        const playB = document.createElement('button');
+        playB.type = 'button';
+        playB.className = 'wf-play';
+        playB.textContent = 'Play · 0 tok';
+        playB.title = 'Replay deterministically at 0 LLM tokens';
+        playB.onclick = () => {
+          void chrome.runtime.sendMessage({ type: 'VECTRA_RUN_MACRO', id: macro.id });
+        };
+        const delB = document.createElement('button');
+        delB.type = 'button';
+        delB.className = 'text-btn';
+        delB.textContent = '×';
+        delB.title = 'Delete workflow';
+        delB.onclick = () => {
+          void chrome.runtime.sendMessage({ type: 'VECTRA_DELETE_MACRO', id: macro.id });
+        };
+        acts.append(renB, playB, delB);
+        top.append(lbl, acts);
+      }
+
+      const meta = document.createElement('div');
+      meta.className = 'wf-meta';
+      meta.textContent = `${macro.hostPattern || '*'} · ${macro.stepCount} steps · ${macro.runCount} runs · ~${macro.estimatedTokensSaved.toLocaleString()} tok saved`;
+      row.append(top, meta);
+      list.appendChild(row);
+    }
+    macroBox.appendChild(list);
+  } else {
+    const emptyWf = document.createElement('div');
+    emptyWf.className = 'wf-meta';
+    emptyWf.textContent = 'Run any page task once, then click Save Workflow to replay it at 0 tokens.';
+    macroBox.appendChild(emptyWf);
+  }
+  scorecard.appendChild(macroBox);
+
   const actions = document.createElement('div');
   actions.className = 'score-actions';
   const hint = document.createElement('span');
   hint.style.cssText = 'font-size:10px;color:#737373;';
-  hint.textContent = 'Live session telemetry';
+  hint.textContent =
+    state.auditChainValid === true
+      ? 'SHA-256 audit intact'
+      : state.auditChainValid === false
+        ? 'Audit check warning'
+        : 'Live session telemetry';
   const exportBtn = document.createElement('button');
   exportBtn.type = 'button';
   exportBtn.className = 'suggest-btn primary';
@@ -721,6 +925,8 @@ function renderScorecard(state: SessionState): void {
       metrics: m,
       avgLatencyMs: avgMs,
       verificationRatePct: rate,
+      auditChainCount: state.auditChainCount ?? 0,
+      auditChainValid: state.auditChainValid ?? null,
       planSteps: state.planSteps,
       transcript: state.transcript,
     };
@@ -736,8 +942,14 @@ function renderScorecard(state: SessionState): void {
   scorecard.appendChild(actions);
 }
 
+workflowsBtn.addEventListener('click', () => {
+  scorecardOpen = !scorecardOpen;
+  workflowsBtn.classList.toggle('active', scorecardOpen);
+  if (currentState) renderScorecard(currentState);
+});
 privacyPill.addEventListener('click', () => {
   scorecardOpen = !scorecardOpen;
+  workflowsBtn.classList.toggle('active', scorecardOpen);
   if (currentState) renderScorecard(currentState);
 });
 
@@ -746,7 +958,11 @@ ttsToggleBtn.addEventListener('click', () => {
   void chrome.runtime.sendMessage({ type: 'VECTRA_SET_TTS', enabled: next });
 });
 toggleOverlayBtn.addEventListener('click', () => {
-  void chrome.runtime.sendMessage({ type: 'VECTRA_TOGGLE_OVERLAY' });
+  void chrome.runtime.sendMessage({
+    type: 'VECTRA_TOGGLE_OVERLAY',
+    visible: true,
+    closeSidePanel: true,
+  });
 });
 settingsBtn.addEventListener('click', () => {
   void chrome.runtime.sendMessage({ type: 'VECTRA_OPEN_OPTIONS' });
@@ -839,24 +1055,433 @@ downloadMediaBtn.addEventListener('click', async () => {
   }
 });
 
-driveModeBtn.addEventListener('click', () => {
-  void chrome.runtime.sendMessage({ type: 'VECTRA_SET_MODE', mode: 'drive' });
+// ── VECTRA 2.0: Action Live Camera Hub, + Attachments, Photo & 12s Video ────
+function captureVideoFrameJpeg(video: HTMLVideoElement, maxW = 640, quality = 0.72): string | null {
+  if (!video.videoWidth || !video.videoHeight) return null;
+  const scale = Math.min(1, maxW / video.videoWidth);
+  const w = Math.max(1, Math.round(video.videoWidth * scale));
+  const h = Math.max(1, Math.round(video.videoHeight * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.drawImage(video, 0, 0, w, h);
+  return canvas.toDataURL('image/jpeg', quality);
+}
+
+function isCameraPermissionError(err: unknown): boolean {
+  const name = err instanceof DOMException ? err.name : '';
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return (
+    name === 'NotAllowedError' ||
+    name === 'PermissionDeniedError' ||
+    /not-allowed|permission\s*(?:denied|dismissed)|denied/i.test(msg)
+  );
+}
+
+/**
+ * Chrome MV3 suppresses camera permission prompts inside Side Panels.
+ * Check permission first; if it is 'prompt' or 'denied', open camera.html in a regular tab
+ * so Chrome reliably displays the Allow/Block camera dialog once for the extension origin.
+ */
+async function ensureCameraAccessViaTab(): Promise<'ok' | 'prompt_opened'> {
+  try {
+    const perm = await navigator.permissions?.query({ name: 'camera' as PermissionName });
+    if (perm && (perm.state === 'prompt' || perm.state === 'denied')) {
+      void chrome.runtime.sendMessage({ type: 'VECTRA_OPEN_CAMERA_PERMISSION' });
+      return 'prompt_opened';
+    }
+  } catch {
+    // Permissions API not supported for camera in this context — fall through to getUserMedia
+  }
+  return 'ok';
+}
+
+async function openCameraStream(): Promise<MediaStream> {
+  const precheck = await ensureCameraAccessViaTab();
+  if (precheck === 'prompt_opened') {
+    throw new DOMException('Camera permission tab opened', 'NotAllowedError');
+  }
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'environment', width: { ideal: 960 }, height: { ideal: 720 } },
+      audio: false,
+    });
+  } catch (err) {
+    if (isCameraPermissionError(err)) {
+      void chrome.runtime.sendMessage({ type: 'VECTRA_OPEN_CAMERA_PERMISSION' });
+      throw err;
+    }
+    return await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+  }
+}
+
+function stopActionCamera(): void {
+  if (actionCamTimer) {
+    clearInterval(actionCamTimer);
+    actionCamTimer = null;
+  }
+  if (actionCamStream) {
+    for (const t of actionCamStream.getTracks()) t.stop();
+    actionCamStream = null;
+  }
+  actionVideo.srcObject = null;
+}
+
+async function startActionLive(): Promise<void> {
+  actionLiveOpen = true;
+  actionLiveCard.classList.remove('hidden');
+  actionLiveBtn.classList.add('active');
+  actionVideoFallback.classList.add('hidden');
+  actionCamEnabled = true;
+  actionCamToggleBtn.classList.add('active');
+  actionCamToggleBtn.textContent = 'Camera';
+  actionLiveBadge.textContent = 'ACTION LIVE · CAMERA + VOICE';
+
+  try {
+    actionCamStream = await openCameraStream();
+    actionVideo.srcObject = actionCamStream;
+    void chrome.runtime.sendMessage({ type: 'VECTRA_ACTION_CAMERA_ACTIVE', active: true });
+    actionCamTimer = setInterval(() => {
+      if (!actionLiveOpen || !actionCamEnabled) return;
+      const dataUrl = captureVideoFrameJpeg(actionVideo, 640, 0.7);
+      const b64 = dataUrl?.split(',')[1];
+      if (b64) {
+        void chrome.runtime.sendMessage({ type: 'VECTRA_ACTION_CAMERA_FRAME', jpegBase64: b64 });
+      }
+    }, 1000);
+  } catch (err) {
+    actionCamEnabled = false;
+    actionCamToggleBtn.classList.remove('active');
+    actionCamToggleBtn.textContent = isCameraPermissionError(err) ? 'Enable Cam' : 'Screen';
+    actionLiveBadge.textContent = 'ACTION LIVE · SCREEN + VOICE';
+    actionVideoFallback.textContent = isCameraPermissionError(err)
+      ? 'Opened Camera Permission tab — click "Allow Camera" once, then tap Enable Cam'
+      : 'Camera unavailable — Action voice + screen active';
+    actionVideoFallback.classList.remove('hidden');
+    void chrome.runtime.sendMessage({ type: 'VECTRA_ACTION_CAMERA_ACTIVE', active: false });
+  }
+
+  // Start Gemini Live duplex voice alongside Camera/Screen
+  if (!currentState?.isVoiceActive && !liveVoicePending) {
+    liveVoicePending = true;
+    void chrome.runtime.sendMessage({ type: 'VECTRA_VOICE_START', preferLive: true });
+  }
+}
+
+function stopActionLive(): void {
+  actionLiveOpen = false;
+  actionLiveCard.classList.add('hidden');
+  actionLiveBtn.classList.remove('active');
+  stopActionCamera();
+  void chrome.runtime.sendMessage({ type: 'VECTRA_ACTION_CAMERA_ACTIVE', active: false });
+  if (currentState?.isVoiceActive || liveVoicePending) {
+    liveVoicePending = false;
+    void chrome.runtime.sendMessage({ type: 'VECTRA_VOICE_STOP' });
+  }
+}
+
+actionLiveBtn.addEventListener('click', () => {
+  if (actionLiveOpen) stopActionLive();
+  else void startActionLive();
 });
-guideModeBtn.addEventListener('click', () => {
-  void chrome.runtime.sendMessage({ type: 'VECTRA_SET_MODE', mode: 'guide' });
+actionEndBtn.addEventListener('click', () => stopActionLive());
+actionCamToggleBtn.addEventListener('click', async () => {
+  if (actionCamEnabled) {
+    actionCamEnabled = false;
+    stopActionCamera();
+    actionVideoFallback.textContent = 'Screen sharing active — click Camera to resume Lens';
+    actionVideoFallback.classList.remove('hidden');
+    actionCamToggleBtn.classList.remove('active');
+    actionCamToggleBtn.textContent = 'Screen';
+    actionLiveBadge.textContent = 'ACTION LIVE · SCREEN + VOICE';
+    void chrome.runtime.sendMessage({ type: 'VECTRA_ACTION_CAMERA_ACTIVE', active: false });
+  } else {
+    try {
+      actionCamStream = await openCameraStream();
+      actionVideo.srcObject = actionCamStream;
+      actionCamEnabled = true;
+      actionVideoFallback.classList.add('hidden');
+      actionCamToggleBtn.classList.add('active');
+      actionCamToggleBtn.textContent = 'Camera';
+      actionLiveBadge.textContent = 'ACTION LIVE · CAMERA + VOICE';
+      void chrome.runtime.sendMessage({ type: 'VECTRA_ACTION_CAMERA_ACTIVE', active: true });
+      if (actionCamTimer) clearInterval(actionCamTimer);
+      actionCamTimer = setInterval(() => {
+        if (!actionLiveOpen || !actionCamEnabled) return;
+        const dataUrl = captureVideoFrameJpeg(actionVideo, 640, 0.7);
+        const b64 = dataUrl?.split(',')[1];
+        if (b64) {
+          void chrome.runtime.sendMessage({ type: 'VECTRA_ACTION_CAMERA_FRAME', jpegBase64: b64 });
+        }
+      }, 1000);
+    } catch (err) {
+      if (isCameraPermissionError(err)) {
+        actionCamToggleBtn.textContent = 'Enable Cam';
+      }
+      actionVideoFallback.textContent = isCameraPermissionError(err)
+        ? 'Opened Camera Permission tab — click "Allow Camera" once, then tap Enable Cam'
+        : 'Camera unavailable on this device';
+      actionVideoFallback.classList.remove('hidden');
+    }
+  }
 });
-wakeToggleBtn.addEventListener('click', async () => {
-  const next = !wakeWord.isEnabled();
-  const updated = await updateSettings((s) => ({
-    ...s,
-    voice: { ...s.voice, wakeWordEnabled: next },
-  }));
-  currentSettings = updated;
-  wakeWord.configure({ lang: updated.voice.speechLang });
-  wakeWord.setEnabled(next);
-  wakeToggleBtn.classList.toggle('active', next);
-  void chrome.runtime.sendMessage({ type: 'VECTRA_SETTINGS_UPDATED' });
+actionSnapBtn.addEventListener('click', () => {
+  const dataUrl = captureVideoFrameJpeg(actionVideo, 960, 0.85);
+  if (!dataUrl) return;
+  const att: MediaAttachment = {
+    id: `lens-${Date.now()}`,
+    kind: 'image',
+    name: 'Lens snap',
+    mimeType: 'image/jpeg',
+    dataUrl,
+  };
+  void chrome.runtime.sendMessage({
+    type: 'VECTRA_RUN_PROMPT',
+    text: 'Identify what is in this photo (brand, model, details, and key info) like Google Lens.',
+    source: 'text',
+    attachments: [att],
+  });
 });
+headerModeBtn.addEventListener('click', () => {
+  const next = currentState?.mode === 'guide' ? 'drive' : 'guide';
+  void chrome.runtime.sendMessage({ type: 'VECTRA_SET_MODE', mode: next });
+});
+quietToggleBtn.addEventListener('click', () => {
+  const next = !currentState?.quietMode;
+  void chrome.runtime.sendMessage({ type: 'VECTRA_SET_QUIET_MODE', quiet: next });
+});
+translateLangSelect.addEventListener('change', () => {
+  void chrome.runtime.sendMessage({ type: 'VECTRA_SET_TRANSLATE_LANG', lang: translateLangSelect.value });
+});
+
+function renderAttachments(): void {
+  attachStrip.classList.toggle('hidden', pendingAttachments.length === 0);
+  attachStrip.innerHTML = '';
+  for (const att of pendingAttachments) {
+    const chip = document.createElement('div');
+    chip.className = 'attach-chip';
+    const thumbSrc = att.kind === 'image' ? att.dataUrl : att.kind === 'video' ? att.frames?.[0] : undefined;
+    if (thumbSrc) {
+      const img = document.createElement('img');
+      img.src = thumbSrc;
+      img.alt = att.name;
+      chip.appendChild(img);
+    }
+    const name = document.createElement('span');
+    name.className = 'attach-chip-name';
+    name.textContent = `${att.kind === 'video' ? 'Video: ' : att.kind === 'pdf' ? 'PDF: ' : ''}${att.name}`;
+    const rm = document.createElement('button');
+    rm.type = 'button';
+    rm.textContent = '×';
+    rm.onclick = () => {
+      pendingAttachments = pendingAttachments.filter((a) => a.id !== att.id);
+      renderAttachments();
+    };
+    chip.append(name, rm);
+    attachStrip.appendChild(chip);
+  }
+}
+
+function closeCaptureModal(): void {
+  if (videoTickTimer) {
+    clearInterval(videoTickTimer);
+    videoTickTimer = null;
+  }
+  if (videoRecorder && videoRecorder.state === 'recording') {
+    try {
+      videoRecorder.stop();
+    } catch {
+      // ignore
+    }
+  }
+  videoRecorder = null;
+  if (captureStream) {
+    for (const t of captureStream.getTracks()) t.stop();
+    captureStream = null;
+  }
+  captureVideo.srcObject = null;
+  captureCard.classList.add('hidden');
+  captureTimer.classList.add('hidden');
+  captureMode = null;
+}
+
+async function openCaptureModal(kind: 'photo' | 'video'): Promise<void> {
+  attachMenu.classList.add('hidden');
+  closeCaptureModal();
+  captureMode = kind;
+  captureTitle.textContent = kind === 'photo' ? 'Take Photo (Lens)' : 'Shoot Short Video (max 12s)';
+  captureShutterBtn.textContent = kind === 'photo' ? 'Capture Photo' : 'Start Recording';
+  captureTimer.classList.toggle('hidden', kind !== 'video');
+  captureTimer.textContent = '0s / 12s';
+  captureCard.classList.remove('hidden');
+  try {
+    captureStream = await openCameraStream();
+    captureVideo.srcObject = captureStream;
+  } catch (err) {
+    closeCaptureModal();
+    void chrome.runtime.sendMessage({
+      type: 'VECTRA_VOICE_STATE',
+      isVoiceActive: false,
+      isSpeaking: false,
+      error: isCameraPermissionError(err)
+        ? 'Click "Allow Camera" in the newly opened tab once, then try Photo or Video again.'
+        : 'Camera unavailable or permission denied.',
+    });
+  }
+}
+
+async function extractVideoKeyframes(blob: Blob, count = 4): Promise<string[]> {
+  const url = URL.createObjectURL(blob);
+  try {
+    const v = document.createElement('video');
+    v.src = url;
+    v.muted = true;
+    await new Promise<void>((resolve, reject) => {
+      v.onloadedmetadata = () => resolve();
+      v.onerror = () => reject(new Error('video decode failed'));
+    });
+    const dur = Math.max(0.2, Number.isFinite(v.duration) ? v.duration : 1);
+    const frames: string[] = [];
+    for (let i = 0; i < count; i++) {
+      const targetTime = Math.min(dur - 0.05, (dur * i) / Math.max(1, count - 1));
+      v.currentTime = Math.max(0, targetTime);
+      await new Promise<void>((resolve) => {
+        v.onseeked = () => resolve();
+        setTimeout(resolve, 450);
+      });
+      const frame = captureVideoFrameJpeg(v, 640, 0.72);
+      if (frame) frames.push(frame);
+    }
+    return frames;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+captureCloseBtn.addEventListener('click', () => closeCaptureModal());
+captureShutterBtn.addEventListener('click', () => {
+  if (captureMode === 'photo') {
+    const dataUrl = captureVideoFrameJpeg(captureVideo, 960, 0.85);
+    if (dataUrl) {
+      pendingAttachments.push({
+        id: `photo-${Date.now()}`,
+        kind: 'image',
+        name: `photo-${new Date().toLocaleTimeString()}.jpg`,
+        mimeType: 'image/jpeg',
+        dataUrl,
+      });
+      renderAttachments();
+    }
+    closeCaptureModal();
+    promptInput.focus();
+    return;
+  }
+  if (captureMode === 'video' && captureStream) {
+    if (videoRecorder && videoRecorder.state === 'recording') {
+      videoRecorder.stop();
+      return;
+    }
+    videoChunks = [];
+    videoElapsedSec = 0;
+    captureTimer.textContent = '0s / 12s';
+    captureShutterBtn.textContent = 'Stop Recording';
+    const rec = new MediaRecorder(captureStream, { mimeType: 'video/webm' });
+    videoRecorder = rec;
+    rec.ondataavailable = (e) => {
+      if (e.data.size > 0) videoChunks.push(e.data);
+    };
+    rec.onstop = async () => {
+      if (videoTickTimer) {
+        clearInterval(videoTickTimer);
+        videoTickTimer = null;
+      }
+      const blob = new Blob(videoChunks, { type: 'video/webm' });
+      const frames = await extractVideoKeyframes(blob, 4).catch(() => []);
+      if (frames.length > 0) {
+        pendingAttachments.push({
+          id: `video-${Date.now()}`,
+          kind: 'video',
+          name: `clip-${videoElapsedSec || 1}s.webm`,
+          mimeType: 'video/webm',
+          frames,
+        });
+        renderAttachments();
+      }
+      closeCaptureModal();
+      promptInput.focus();
+    };
+    rec.start();
+    videoTickTimer = setInterval(() => {
+      videoElapsedSec++;
+      captureTimer.textContent = `${videoElapsedSec}s / 12s`;
+      if (videoElapsedSec >= 12 && rec.state === 'recording') {
+        rec.stop();
+      }
+    }, 1000);
+  }
+});
+
+attachPlusBtn.addEventListener('click', () => {
+  attachMenu.classList.toggle('hidden');
+});
+menuUploadBtn.addEventListener('click', () => {
+  attachMenu.classList.add('hidden');
+  attachFileInput.click();
+});
+menuPhotoBtn.addEventListener('click', () => void openCaptureModal('photo'));
+menuVideoBtn.addEventListener('click', () => void openCaptureModal('video'));
+
+attachFileInput.addEventListener('change', async () => {
+  const files = Array.from(attachFileInput.files ?? []).slice(0, 5);
+  for (const file of files) {
+    if (file.type.startsWith('image/')) {
+      const dataUrl = await new Promise<string>((resolve) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(String(fr.result ?? ''));
+        fr.readAsDataURL(file);
+      });
+      if (dataUrl) {
+        pendingAttachments.push({
+          id: `file-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          kind: 'image',
+          name: file.name,
+          mimeType: file.type,
+          dataUrl,
+        });
+      }
+    } else if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
+      const dataUrl = await new Promise<string>((resolve) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(String(fr.result ?? ''));
+        fr.readAsDataURL(file);
+      });
+      if (dataUrl) {
+        pendingAttachments.push({
+          id: `pdf-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          kind: 'pdf',
+          name: file.name,
+          mimeType: 'application/pdf',
+          dataUrl,
+        });
+      }
+    } else {
+      const textContent = await file.text();
+      pendingAttachments.push({
+        id: `doc-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        kind: 'text',
+        name: file.name,
+        mimeType: file.type || 'text/plain',
+        textContent: textContent.slice(0, 12000),
+      });
+    }
+  }
+  attachFileInput.value = '';
+  renderAttachments();
+  promptInput.focus();
+});
+
 providerSelect.addEventListener('change', () => {
   const provider = providerSelect.value as ProviderId;
   void chrome.runtime.sendMessage({ type: 'VECTRA_SET_PROVIDER', provider }).then(() => hydrate());
@@ -874,23 +1499,6 @@ function configureSidePanelVoice(): void {
 
 function handleMicTap(): void {
   stopConfirmVoiceListener();
-  const sttEngine = currentSettings?.voice.sttEngine ?? 'webspeech';
-  const useLiveDuplex = Boolean(currentSettings?.voice.geminiLiveDuplexEnabled);
-  if (sttEngine === 'webspeech' && !useLiveDuplex) {
-    if (sidePanelVoice.isActive() || currentState?.isVoiceActive || liveVoicePending) {
-      liveVoicePending = false;
-      sidePanelVoice.stop();
-      if (currentState?.isVoiceActive) {
-        void chrome.runtime.sendMessage({ type: 'VECTRA_VOICE_STOP' });
-      }
-      wakeWord.resume();
-    } else {
-      wakeWord.pause();
-      configureSidePanelVoice();
-      sidePanelVoice.start();
-    }
-    return;
-  }
   if (currentState?.isVoiceActive || liveVoicePending || sidePanelVoice.isActive()) {
     liveVoicePending = false;
     sidePanelVoice.stop();
@@ -898,13 +1506,14 @@ function handleMicTap(): void {
     micBtn.setAttribute('aria-pressed', 'false');
     void chrome.runtime.sendMessage({ type: 'VECTRA_VOICE_STOP' });
     wakeWord.resume();
-  } else {
-    liveVoicePending = true;
-    micBtn.classList.add('active');
-    micBtn.setAttribute('aria-pressed', 'true');
-    wakeWord.pause();
-    void chrome.runtime.sendMessage({ type: 'VECTRA_VOICE_START' });
+    return;
   }
+  liveVoicePending = true;
+  micBtn.classList.add('active');
+  micBtn.setAttribute('aria-pressed', 'true');
+  wakeWord.pause();
+  configureSidePanelVoice();
+  void chrome.runtime.sendMessage({ type: 'VECTRA_VOICE_START' });
 }
 
 // Tap mic = toggle Live Voice (continuous duplex).
@@ -1017,8 +1626,17 @@ stopBtn.addEventListener('click', () => {
 
 function submitPrompt(text: string): void {
   const clean = text.trim();
-  if (!clean) return;
-  void chrome.runtime.sendMessage({ type: 'VECTRA_RUN_PROMPT', text: clean, source: 'text' });
+  const atts = pendingAttachments.length > 0 ? [...pendingAttachments] : undefined;
+  if (!clean && !atts) return;
+  pendingAttachments = [];
+  renderAttachments();
+  attachMenu.classList.add('hidden');
+  void chrome.runtime.sendMessage({
+    type: 'VECTRA_RUN_PROMPT',
+    text: clean,
+    source: 'text',
+    attachments: atts,
+  });
 }
 
 promptForm.addEventListener('submit', (ev) => {
@@ -1043,11 +1661,8 @@ promptInput.addEventListener('input', () => {
 
 document.querySelectorAll<HTMLButtonElement>('#quickChips .chip').forEach((chip) => {
   chip.addEventListener('click', () => {
-    const mode = chip.dataset.mode === 'guide' ? 'guide' : 'drive';
     const prompt = chip.dataset.prompt ?? '';
-    void chrome.runtime
-      .sendMessage({ type: 'VECTRA_SET_MODE', mode })
-      .then(() => chrome.runtime.sendMessage({ type: 'VECTRA_RUN_PROMPT', text: prompt, mode, source: 'text' }));
+    void chrome.runtime.sendMessage({ type: 'VECTRA_RUN_PROMPT', text: prompt, source: 'text' });
   });
 });
 
@@ -1059,6 +1674,12 @@ function connectSidePanelPort(): void {
   try {
     const port = chrome.runtime.connect({ name: 'vectra-sidepanel' });
     panelPort = port;
+    port.onMessage.addListener((msg: { type?: string }) => {
+      if (msg?.type === 'SIDEPANEL_CLOSE') {
+        panelClosing = true;
+        window.close();
+      }
+    });
     port.onDisconnect.addListener(() => {
       if (panelPort === port) panelPort = null;
       // Reconnect if Chrome merely recycled the service worker while the panel stayed open
@@ -1081,6 +1702,8 @@ window.addEventListener('pagehide', () => {
     clearTimeout(micHoldTimer);
     micHoldTimer = null;
   }
+  stopActionCamera();
+  closeCaptureModal();
   wakeWord.pause();
   sidePanelVoice.cancel();
   try {

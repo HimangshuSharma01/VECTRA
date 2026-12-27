@@ -3,25 +3,60 @@ import type { AgentMode } from './types';
 
 // Explicit user overrides to force Drive or Guide immediately
 const FORCE_DRIVE_RE =
-  /\b(switch to drive|drive mode|use drive|no,?\s+you do it|you do it|do it for me|just do it|take control|do it yourself|do that for me|move it yourself)\b/i;
+  /\b((?:switch|change|go|flip|set|turn|put)\s+(?:yourself\s+|it\s+|mode\s+|back\s+|from\s+guide\s+)?(?:to\s+(?:the\s+)?|on\s+|into\s+(?:the\s+)?)?drive(?:\s+mode)?|enable\s+drive(?:\s+mode)?|back\s+to\s+drive(?:\s+mode)?|drive\s+mode|use\s+drive|no,?\s+you\s+do\s+it|you\s+do\s+it|do\s+it\s+for\s+me|just\s+do\s+it|take\s+control|do\s+it\s+yourself|do\s+that\s+for\s+me|move\s+it\s+yourself)\b/gi;
 const FORCE_GUIDE_RE =
-  /\b(switch to guide|guide mode|use guide|just guide me|only show me|don'?t click)\b/i;
+  /\b((?:switch|change|go|flip|set|turn|put)\s+(?:yourself\s+|it\s+|mode\s+|back\s+|from\s+drive\s+)?(?:to\s+(?:the\s+)?|on\s+|into\s+(?:the\s+)?)?guide(?:\s+mode)?|enable\s+guide(?:\s+mode)?|back\s+to\s+guide(?:\s+mode)?|guide\s+mode|use\s+guide|just\s+guide\s+me|only\s+show\s+me|don'?t\s+click)\b/gi;
 
 // Explicit execution requests that always require Drive mode (including canvas manipulation!)
 const DRIVE_INTENT_RE =
   /\b(open (?:a |an |the |up |this |that )?(?:(?:\w+\s+){0,5})?(?:new (?:browser )?tab|youtube|google|github|docs|gmail|whatsapp|chatgpt|gemini|reddit|twitter|website|site|link|page|video|chat|image|picture|photo|pic|thumbnail|result|item|card|file|pdf|doc|document|untitled|maze|it)\b|in a new (?:browser )?tab\b|go to|navigate to|visit |click (?:on |the )?|double[- ]click|type |enter |fill (?:in|out)|paste |copy |write (?:the |a |some |notes|code)|compile|run (?:it|the|this)|submit |send (?:a |the )?(?:message|email|mail|prompt)|search (?:for|up)?\s|play (?:the |a |this )?(?:video|song|music)|pause (?:the )?(?:video|song|music)|mute |unmute |scroll (?:up|down|left|right)|zoom (?:in|out|reset)|split (?:the )?screen|close (?:the )?tab|switch (?:to )?tab|reload |go back|go forward|move (?:the |this |that |it |up|down|left|right)?|drag (?:the |this |that |it )?|remove |delete |erase |clear (?:the )?(?:canvas|box|circle|shape|text|input)|resize |shrink |enlarge |rotate |align |reposition |shift |pull |push |put |drop |undo\b|redo\b|duplicate |rename |edit |replace |connect |generate (?:a |an |the )?(?:image|photo|picture|painting|art|diagram|flowchart|svg|logo)|create (?:a |an |the |\d+ |two |three |four |five |six )?(?:box|boxes|diagram|flowchart|chart|tree|mind ?map|graph|shape|shapes|table|sketch|drawing|image|photo|picture|circle|ellipse|diamond)|place (?:a |an |the |\d+ |two |three |four |five |six )?(?:box|boxes|shape|shapes|arrow|arrows|label|labels|text|circle|ellipse|diamond)|make (?:a |an |the )?(?:diagram|flowchart|chart|tree|mind ?map|drawing|sketch|image|photo|box|boxes|circle|ellipse|diamond)|draw\b.{0,160}\b(?:excalidraw|canvas|paint|tldraw|miro|sketch|diagram|flowchart|chart|tree|mind ?map|box|boxes|arrow|arrows|circle|ellipse|diamond|shape|shapes|line|stroke|figure|picture|photo|image|logo|painting))/i;
 
 // Explaining an icon/button/tool, locating text/UI, or guiding through a maze/image -> Guide mode
-// Note:
-// - Bare "maze" alone must NOT force Guide mode (e.g. "open an image of a maze" -> Drive).
-// - Noun "circle" (e.g. "move the circle", "remove the other circle", "delete the circle") must NOT force Guide mode!
-//   Only VERB "circle" (e.g. "circle the play button", "circle where India is") triggers Guide mode.
 const GUIDE_QUESTION_OR_LOCATE_RE =
   /\b(point out|point to|where(?:'s| is| are)\b|locate\b|show me where|highlight\b|underline\b|mark where|find where|is written|written (?:on|in) (?:this |the )?page|what does (?:the |this |that )?.+?\bdo\b|what is (?:the |this |that )?(?:purpose|use|function) of|what(?:'s| is) (?:the |this |that )?.+?\b(?:button|icon|tool|option|menu|feature|toggle|tab|setting|switch|bar)\b|explain (?:the |this |that |what )?.+?\b(?:button|icon|tool|option|menu|feature|toggle|tab|setting|does|it)\b|give me a guide\b|guide me\b|guide through\b|guide for (?:this|that|the)\b|show me the guide\b|help me through\b|walk me through\b|teach me\b|show me how\b|(?:solve|trace|path|arrows?|guide|show)\b.{0,24}\bmaze\b|\bmaze\b.{0,24}\b(?:solution|path|arrows?|guide)\b|solve (?:this|that|it)\b|solution path\b|trace the path\b|directional arrows?\b)|(?:^\s*(?:please\s+|can you\s+|just\s+)?circle\s+(?:the|this|that|where|it)\b|\b(?:and|then|please)\s+circle\s+(?:the|this|that|where|it)\b)/i;
 
 // Drawing a maze path overlay is a Guide overlay (unlike drawing boxes/flowcharts on Excalidraw!)
 const MAZE_GUIDE_RE =
   /\b((?:solve|trace|path|arrows?|guide|show)\b.{0,24}\bmaze\b|\bmaze\b.{0,24}\b(?:solution|path|arrows?|guide)\b|solve (?:this|that|it)\b|solution path\b|trace the path\b|give me a guide\b|guide me\b|guide through\b)/i;
+
+const PURE_MODE_SWITCH_RE =
+  /^(?:(?:hey|hi|ok|okay|please|can\s+you|could\s+you|just|now|vectra)\s+)*(?:(?:switch|change|go|flip|set|turn|put)\s+(?:yourself\s+|it\s+|mode\s+|back\s+)?(?:from\s+(?:guide|drive)(?:\s+mode)?\s+)?(?:to\s+(?:the\s+)?|on\s+|into\s+(?:the\s+)?)?|enable\s+|use\s+|back\s+to\s+)?(drive|guide)(?:\s+mode)?(?:\s+(?:please|now|mode|thanks|thank\s+you))?$/i;
+
+function lastMatchEnd(re: RegExp, text: string): number {
+  re.lastIndex = 0;
+  let lastEnd = -1;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    lastEnd = m.index + m[0].length;
+    if (m[0].length === 0) break;
+  }
+  return lastEnd;
+}
+
+function matchExplicitModeOverride(text: string): AgentMode | null {
+  const driveEnd = lastMatchEnd(FORCE_DRIVE_RE, text);
+  const guideEnd = lastMatchEnd(FORCE_GUIDE_RE, text);
+  if (driveEnd === -1 && guideEnd === -1) return null;
+  return guideEnd > driveEnd ? 'guide' : 'drive';
+}
+
+/**
+ * Detects standalone mode-switch commands with no follow-up task, e.g.:
+ *   "switch to guide", "switch from drive to guide", "drive mode", "enable guide mode"
+ * Returns null if the prompt also asks to execute an action ("switch to drive and open YouTube").
+ */
+export function resolvePureModeSwitchIntent(prompt: string): AgentMode | null {
+  const clean = prompt
+    .trim()
+    .replace(/[’‘]/g, "'")
+    .replace(/[.!?,;:]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return null;
+  const m = PURE_MODE_SWITCH_RE.exec(clean);
+  if (!m?.[1]) return null;
+  return m[1].toLowerCase() === 'guide' ? 'guide' : 'drive';
+}
 
 /**
  * Classifies a single atomic step as Drive vs Guide.
@@ -31,9 +66,9 @@ export function inferStepMode(stepText: string): AgentMode | null {
   const clean = stepText.replace(/\s+/g, ' ').trim();
   if (!clean) return null;
 
-  // Explicit mode switches / "No you do it" always take top priority
-  if (FORCE_DRIVE_RE.test(clean)) return 'drive';
-  if (FORCE_GUIDE_RE.test(clean)) return 'guide';
+  // Explicit mode switches / "No you do it" always take top priority (and respect "from X to Y" order!)
+  const explicit = matchExplicitModeOverride(clean);
+  if (explicit) return explicit;
 
   const wantsDrive = DRIVE_INTENT_RE.test(clean);
   const wantsGuide = GUIDE_QUESTION_OR_LOCATE_RE.test(clean);
@@ -81,8 +116,8 @@ export function inferAgentModeFromPrompt(prompt: string): AgentMode | null {
   const clean = prompt.replace(/\s+/g, ' ').trim();
   if (!clean) return null;
 
-  if (FORCE_DRIVE_RE.test(clean)) return 'drive';
-  if (FORCE_GUIDE_RE.test(clean)) return 'guide';
+  const explicit = matchExplicitModeOverride(clean);
+  if (explicit) return explicit;
 
   const steps = decomposeGoalIntoSteps(clean);
   if (steps.length > 1) {

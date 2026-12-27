@@ -177,6 +177,14 @@
             <span>Mask password, credit-card, OTP & sensitive fields before screenshots (and redact values from DOM)</span>
           </label>
           <label class="checkbox-row span-2">
+            <input type="checkbox" id="encryptSensitiveInput" />
+            <span>Encrypt & auto-wipe phone numbers, OTPs & emails (AES-256-GCM in memory only; never sent to AI APIs or saved in chat history — turn off Gemini Live Duplex when speaking OTPs aloud so raw audio is not streamed)</span>
+          </label>
+          <label class="checkbox-row span-2">
+            <input type="checkbox" id="autoPauseLiveSensitiveInput" />
+            <span>Auto-pause Gemini Live mic audio whenever a sensitive OTP / password / phone-login field is active</span>
+          </label>
+          <label class="checkbox-row span-2">
             <input type="checkbox" id="domOnlyModeInput" />
             <span>DOM-only privacy mode (never send screenshots to any AI provider)</span>
           </label>
@@ -235,6 +243,14 @@
             <input id="autoOpenOverlayInput" type="checkbox" />
             <span>Show floating capsule automatically on every page load</span>
           </label>
+          <label class="checkbox-row span-2">
+            <input id="fallbackEnabledInput" type="checkbox" />
+            <span>Automatic rate-limit fallback chain (e.g. hydrogen → flash → flash-lite → local Ollama)</span>
+          </label>
+          <label class="field span-2">
+            <span>Custom Fallback Models (optional, comma-separated, e.g. <code>gemini:gemini-4-hydrogen, gemini:gemini-3.5-flash-lite, ollama:qwen2.5:7b</code>)</span>
+            <input id="fallbackModelsInput" type="text" placeholder="Leave empty for smart automatic chain" />
+          </label>
           <label class="field span-2">
             <span>Custom System Instructions (optional)</span>
             <textarea id="customPromptInput" rows="3" placeholder="e.g. Prefer concise answers. Always use Guide mode for banking/admin pages."></textarea>
@@ -246,6 +262,40 @@
           <span><kbd>Alt+Shift+S</kbd> Open side panel</span>
           <span><kbd>Alt+Shift+X</kbd> Stop agent</span>
           <span><kbd>Esc</kbd> × 2 Hard kill-switch</span>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Managed Proxy & Enterprise Policy (Optional)</h2>
+        <div class="form-grid">
+          <label class="checkbox-row span-2">
+            <input id="proxyEnabledInput" type="checkbox" />
+            <span>Route cloud LLM calls through a Zero-Data-Retention proxy (no client-side API key needed; see <code>server/proxy.mjs</code>)</span>
+          </label>
+          <label class="field">
+            <span>Proxy Endpoint URL</span>
+            <input id="proxyUrlInput" type="text" placeholder="https://proxy.example.com" />
+          </label>
+          <label class="field">
+            <span>Proxy Bearer Token (optional)</span>
+            <input id="proxyTokenInput" type="password" placeholder="Optional auth token" />
+          </label>
+          <label class="checkbox-row span-2">
+            <input id="enterpriseEnabledInput" type="checkbox" />
+            <span>Enable Enterprise Policy enforcement</span>
+          </label>
+          <label class="checkbox-row span-2">
+            <input id="enterpriseConfirmWritesInput" type="checkbox" />
+            <span>Require confirmation for every write/navigation action</span>
+          </label>
+          <label class="checkbox-row span-2">
+            <input id="enterpriseDisableCloudAudioInput" type="checkbox" />
+            <span>Disable cloud audio streaming (Gemini Live & Whisper)</span>
+          </label>
+          <label class="field span-2">
+            <span>Enterprise Allowlist Domains (optional, one per line — empty allows all non-blocked)</span>
+            <textarea id="enterpriseAllowlistInput" rows="2" placeholder="docs.google.com&#10;github.com"></textarea>
+          </label>
         </div>
       </section>
 

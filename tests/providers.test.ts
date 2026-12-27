@@ -73,9 +73,26 @@ test('buildLlmRequest builds OpenAI, Anthropic, and Gemini payloads accurately',
     thinkingConfig?: { thinkingLevel?: string; thinkingBudget?: number };
     maxOutputTokens?: number;
   };
-  assert.equal(genCfg.thinkingConfig?.thinkingLevel, 'medium');
+  assert.equal(genCfg.thinkingConfig?.thinkingLevel, 'low');
   assert.equal(genCfg.thinkingConfig?.thinkingBudget, undefined);
-  assert.ok((genCfg.maxOutputTokens ?? 0) >= 4096);
+  assert.equal(genCfg.maxOutputTokens, 2048);
+
+  const complexHydrogenReq = buildLlmRequest({
+    provider: 'gemini',
+    config: { ...providers.gemini, model: 'gemini-4-hydrogen' },
+    messages: [
+      { role: 'system', text: 'System' },
+      { role: 'user', text: 'USER REQUEST: Write Python code in the IDE and then compile it.' },
+    ],
+    stream: true,
+    temperature: 0.2,
+  });
+  const complexCfg = complexHydrogenReq.body.generationConfig as {
+    thinkingConfig?: { thinkingLevel?: string };
+    maxOutputTokens?: number;
+  };
+  assert.equal(complexCfg.thinkingConfig?.thinkingLevel, 'medium');
+  assert.ok((complexCfg.maxOutputTokens ?? 0) >= 4096);
 });
 
 test('SSE and full response extractors handle all three API styles', () => {

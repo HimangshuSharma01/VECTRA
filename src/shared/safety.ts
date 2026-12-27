@@ -271,19 +271,18 @@ export function classifyActionRisk(
   return { requiresConfirm: false };
 }
 
+const VOICE_STOP_CORE_RE =
+  /^(?:(?:hey|hi|ok|okay|yo|yeah|yes|alright|vectra|please)\s+)*(?:stop|stop\s+it|stop\s+now|stop\s+right\s+there|stop\s+dragging|stop\s+scrolling|stop\s+moving|stop\s+here|wait\s+stop|cancel|halt|abort|pause|hold\s+on|hold\s+it|freeze|enough|thats\s+enough|that's\s+enough|done|done\s+now|all\s+done|all\s+set|its\s+done|it's\s+done|thats\s+done|that's\s+done|were\s+done|we're\s+done|im\s+done|i'm\s+done|its\s+fine|it's\s+fine|its\s+fine\s+there|it's\s+fine\s+there|fine\s+there|fine\s+here|fine\s+right\s+there|thats\s+fine|that's\s+fine|thats\s+fine\s+there|that's\s+fine\s+there|its\s+good|it's\s+good|its\s+good\s+there|it's\s+good\s+there|good\s+there|good\s+enough|thats\s+good|that's\s+good|thats\s+good\s+(?:right\s+)?there|that's\s+good\s+(?:right\s+)?there|all\s+good|looks\s+good|looks\s+good\s+there|right\s+there|stay\s+there|leave\s+it|leave\s+it\s+there|leave\s+it\s+here|keep\s+it\s+there|keep\s+it\s+right\s+there|perfect|perfect\s+there|that\s+works|thatll\s+do|that'll\s+do|no\s+more|nothing\s+else)(?:\s+(?:please|now|right\s+there|here|thanks|thank\s+you|vectra))*$/i;
+
 export function isVoiceStopCommand(text: string): boolean {
-  const clean = text.trim().toLowerCase().replace(/[.!?,]/g, '');
-  return (
-    clean === 'stop' ||
-    clean === 'cancel' ||
-    clean === 'halt' ||
-    clean === 'abort' ||
-    clean === 'pause' ||
-    clean === 'stop it' ||
-    clean === 'stop now' ||
-    clean === 'wait stop' ||
-    clean === 'vectra stop'
-  );
+  const clean = text
+    .trim()
+    .toLowerCase()
+    .replace(/[’‘]/g, "'")
+    .replace(/[.!?,;:"()]/g, '')
+    .replace(/\s+/g, ' ');
+  if (!clean) return false;
+  return VOICE_STOP_CORE_RE.test(clean);
 }
 
 /**

@@ -11,6 +11,8 @@ export type AgentStatus =
   | 'stopped'
   | 'error';
 
+import type { DockAnchor } from './overlay-dock';
+
 export type ProviderId =
   | 'openai'
   | 'anthropic'
@@ -72,9 +74,18 @@ export interface VoiceSettings {
   speechLang: string;
 }
 
+export interface ProxyConfig {
+  enabled: boolean;
+  endpointUrl: string;
+  authToken?: string;
+  zeroDataRetention: boolean;
+}
+
 export interface SafetySettings {
   confirmCategories: Record<ActionRiskCategory, boolean>;
   maskPasswords: boolean;
+  encryptSensitiveInputs: boolean;
+  autoPauseLiveOnSensitive: boolean;
   maskCustomSelectors: string[];
   domainBlocklist: string[];
   pauseOnUserOverride: boolean;
@@ -93,6 +104,19 @@ export interface AgentTuning {
   autoOpenOverlay: boolean;
   temperature: number;
   imageModel: string;
+  fallbackEnabled: boolean;
+  fallbackModels: string[];
+}
+
+export interface EnterprisePolicyConfig {
+  enabled: boolean;
+  orgName?: string;
+  allowedDomains: string[];
+  blockedDomains: string[];
+  requireConfirmAllWrites: boolean;
+  disableCloudAudio: boolean;
+  enforceZeroKnowledgeVault: boolean;
+  maxStepsCap?: number;
 }
 
 export interface VectraSettings {
@@ -102,6 +126,8 @@ export interface VectraSettings {
   voice: VoiceSettings;
   safety: SafetySettings;
   tuning: AgentTuning;
+  proxyConfig?: ProxyConfig;
+  enterprisePolicy?: EnterprisePolicyConfig;
   customSystemPrompt: string;
 }
 
@@ -347,6 +373,10 @@ export interface ExecutionMetrics {
   maskedFieldsCount: number;
   deterministicOps: number;
   totalLatencyMs: number;
+  fallbackSwitches?: number;
+  macroTokensSaved?: number;
+  verificationsPassed?: number;
+  verificationsFlagged?: number;
 }
 
 export interface HumanHandoffState {
@@ -381,12 +411,43 @@ export interface SessionState {
   metrics?: ExecutionMetrics;
   lastScreenshotDataUrl?: string | null;
   lastGeneratedMedia?: GeneratedMedia | null;
+  liveAudioMutedForPrivacy?: boolean;
+  undoAvailable?: number;
+  macros?: Array<{
+    id: string;
+    name: string;
+    hostPattern: string;
+    stepCount: number;
+    runCount: number;
+    estimatedTokensSaved: number;
+  }>;
+  lastRunRecordableSteps?: number;
+  auditChainCount?: number;
+  auditChainValid?: boolean;
+  dockAnchor?: DockAnchor | null;
+  quietMode?: boolean;
+  translateLang?: string;
+  actionLiveActive?: boolean;
+  actionCameraActive?: boolean;
+}
+
+export interface MediaAttachment {
+  id: string;
+  kind: 'image' | 'pdf' | 'text' | 'video';
+  name: string;
+  mimeType: string;
+  dataUrl?: string;
+  textContent?: string;
+  /** Extracted JPEG data URLs for short video clips (Gemini Vision analyzes keyframes natively). */
+  frames?: string[];
 }
 
 export interface LlmMessage {
   role: 'system' | 'user' | 'assistant';
   text: string;
   imageDataUrl?: string;
+  /** Additional inline media data URLs (e.g. PDFs, extra photos, or short video keyframes). */
+  extraMediaDataUrls?: string[];
 }
 
 export interface ActionExecResult {
@@ -401,15 +462,23 @@ export interface ActionExecResult {
 export type ExtMessage =
   // UI / Content -> Background
   | { type: 'VECTRA_GET_STATE' }
-  | { type: 'VECTRA_RUN_PROMPT'; text: string; mode?: AgentMode; source?: 'text' | 'voice' }
+  | {
+      type: 'VECTRA_RUN_PROMPT';
+      text: string;
+      mode?: AgentMode;
+      source?: 'text' | 'voice';
+      attachments?: MediaAttachment[];
+    }
   | { type: 'VECTRA_STOP'; reason?: string }
   | { type: 'VECTRA_PAUSE'; reason?: string }
   | { type: 'VECTRA_RESUME' }
   | { type: 'VECTRA_SET_MODE'; mode: AgentMode }
-  | { type: 'VECTRA_TOGGLE_OVERLAY'; visible?: boolean }
+  | { type: 'VECTRA_TOGGLE_OVERLAY'; visible?: boolean; closeSidePanel?: boolean }
+  | { type: 'VECTRA_SET_DOCK_ANCHOR'; anchor: DockAnchor }
   | { type: 'VECTRA_OPEN_SIDEPANEL' }
   | { type: 'VECTRA_OPEN_OPTIONS' }
   | { type: 'VECTRA_OPEN_MIC_PERMISSION' }
+  | { type: 'VECTRA_OPEN_CAMERA_PERMISSION' }
   | { type: 'VECTRA_CLEAR_HISTORY' }
   | { type: 'VECTRA_CLEAR_ANNOTATIONS' }
   | { type: 'VECTRA_DISMISS_ALL' }
@@ -418,10 +487,20 @@ export type ExtMessage =
   | { type: 'VECTRA_SOLVE_MAZE_NOW' }
   | { type: 'VECTRA_RESUME_HANDOFF' }
   | { type: 'VECTRA_DISMISS_HANDOFF' }
+  | { type: 'VECTRA_UNDO_CHECKPOINT' }
+  | { type: 'VECTRA_SAVE_MACRO'; name?: string }
+  | { type: 'VECTRA_RENAME_MACRO'; id: string; name: string }
+  | { type: 'VECTRA_RUN_MACRO'; id: string }
+  | { type: 'VECTRA_DELETE_MACRO'; id: string }
+  | { type: 'VECTRA_VERIFY_AUDIT' }
+  | { type: 'VECTRA_SET_QUIET_MODE'; quiet: boolean }
+  | { type: 'VECTRA_SET_TRANSLATE_LANG'; lang: string }
+  | { type: 'VECTRA_ACTION_CAMERA_ACTIVE'; active: boolean }
+  | { type: 'VECTRA_ACTION_CAMERA_FRAME'; jpegBase64: string }
   | { type: 'VECTRA_CONFIRM_RESPONSE'; confirmId: string; decision: 'allow' | 'deny' | 'stop' }
   | { type: 'VECTRA_SET_PROVIDER'; provider: ProviderId; model?: string }
   | { type: 'VECTRA_TEST_CONNECTION'; provider: ProviderId; config: ProviderConfig }
-  | { type: 'VECTRA_VOICE_START' }
+  | { type: 'VECTRA_VOICE_START'; preferLive?: boolean }
   | { type: 'VECTRA_VOICE_STOP' }
   | { type: 'VECTRA_VOICE_INTERIM'; text: string }
   | { type: 'VECTRA_VOICE_FINAL'; text: string }
@@ -465,6 +544,8 @@ export type ExtMessage =
       enableTools?: boolean;
     }
   | { type: 'OFFSCREEN_STOP_GEMINI_LIVE' }
+  | { type: 'OFFSCREEN_SET_GEMINI_LIVE_MUTED'; muted: boolean }
+  | { type: 'OFFSCREEN_SET_QUIET_MODE'; quiet: boolean }
   | { type: 'OFFSCREEN_GEMINI_SEND_TEXT'; text: string }
   | { type: 'OFFSCREEN_GEMINI_SEND_FRAME'; jpegBase64: string }
   | {

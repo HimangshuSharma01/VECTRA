@@ -1,7 +1,12 @@
 import { testProviderConnection } from '../shared/llm';
+import {
+  isEnterQuietModeCommand,
+  matchResumeFromQuietPhrase,
+  parseTranslationRequest,
+} from '../shared/quiet-mode';
 import { isRestrictedBrowserUrl, isVoiceStopCommand, matchVoiceConfirmDecision } from '../shared/safety';
 import { loadSettings, updateSettings } from '../shared/storage';
-import type { ExtMessage, OffscreenEvent } from '../shared/types';
+import type { ExtMessage, OffscreenEvent, VectraSettings } from '../shared/types';
 import { AgentOrchestrator } from './agent';
 import { captureMaskedFrame, captureTabPerception, ensureContentScript, getActiveTab, sendToTab } from './capture';
 
@@ -11,6 +16,8 @@ let liveFrameInFlight = false;
 let liveFramePending = false;
 let geminiInputBuffer = '';
 let geminiInputTimer: ReturnType<typeof setTimeout> | null = null;
+let geminiOutBuffer = '';
+let geminiOutTimer: ReturnType<typeof setTimeout> | null = null;
 
 async function ensureOffscreenDocument(): Promise<void> {
   const existingContexts = await chrome.runtime.getContexts({
@@ -35,12 +42,31 @@ async function ensureOffscreenDocument(): Promise<void> {
   await creatingOffscreen;
 }
 
+function shouldUseGeminiLive(settings: VectraSettings, preferLive = false): boolean {
+  if (settings.enterprisePolicy?.disableCloudAudio) return false;
+  if (!settings.providers.gemini.apiKey.trim()) return false;
+  if (
+    settings.voice.sttEngine === 'whisper' &&
+    !preferLive &&
+    !settings.voice.geminiLiveDuplexEnabled
+  ) {
+    return false;
+  }
+  return (
+    settings.voice.sttEngine === 'gemini-live' ||
+    settings.voice.geminiLiveDuplexEnabled ||
+    preferLive ||
+    (settings.activeProvider === 'gemini' && settings.voice.sttEngine !== 'whisper')
+  );
+}
+
 async function speakText(text: string, interrupt = false): Promise<void> {
+  if (orchestrator.getState().quietMode) return;
   const settings = await loadSettings();
   if (settings.voice.ttsEngine === 'off' || !text.trim()) return;
 
   // In Gemini Live mode, audio replies come natively over the live duplex socket
-  if (settings.voice.sttEngine === 'gemini-live' && orchestrator.getState().isVoiceActive) {
+  if (shouldUseGeminiLive(settings) && orchestrator.getState().isVoiceActive) {
     return;
   }
 
@@ -105,7 +131,7 @@ async function pushLiveFrameNow(force = false): Promise<void> {
   try {
     const settings = await loadSettings();
     const state = orchestrator.getState();
-    if (settings.safety.domOnlyMode || !state.isVoiceActive) return;
+    if (settings.safety.domOnlyMode || !state.isVoiceActive || state.actionCameraActive) return;
     if (
       !force &&
       (state.status === 'acting' ||
@@ -208,7 +234,14 @@ chrome.commands.onCommand.addListener(async (command) => {
   const tab = await getActiveTab();
   if (command === 'toggle-overlay') {
     const next = !orchestrator.getState().overlayVisible;
-    await orchestrator.setOverlayVisible(next, tab?.id);
+    if (next) {
+      islandHandoffActive = true;
+      await orchestrator.setOverlayVisible(true, tab?.id);
+      closeOpenSidePanels();
+    } else {
+      islandHandoffActive = false;
+      await orchestrator.setOverlayVisible(false, tab?.id);
+    }
   } else if (command === 'toggle-voice') {
     await handleVoiceToggle(tab);
   } else if (command === 'toggle-sidepanel') {
@@ -244,10 +277,19 @@ async function isSidePanelOpen(): Promise<boolean> {
 
 async function startVoice(
   tab: chrome.tabs.Tab | null,
-  engine: 'webspeech' | 'whisper' | 'gemini-live'
+  engine: 'webspeech' | 'whisper' | 'gemini-live',
+  opts?: { preferLive?: boolean }
 ): Promise<void> {
   const settings = await loadSettings();
-  const useGeminiLive = engine === 'gemini-live' || settings.voice.geminiLiveDuplexEnabled;
+  const useGeminiLive = shouldUseGeminiLive(settings, opts?.preferLive);
+  if (settings.enterprisePolicy?.disableCloudAudio && (engine === 'gemini-live' || engine === 'whisper')) {
+    await orchestrator.updateVoiceState(
+      false,
+      false,
+      'Cloud audio streaming is disabled by Enterprise Policy. Use Browser Web Speech or type instead.'
+    );
+    return;
+  }
   if (useGeminiLive) {
     const key = settings.providers.gemini.apiKey.trim();
     if (!key) {
@@ -264,11 +306,12 @@ async function startVoice(
       apiKey: key,
       model: settings.voice.geminiLiveModel,
       voiceName: settings.voice.geminiLiveVoice,
-      enableTools: settings.voice.geminiLiveDuplexEnabled,
-      systemInstruction: settings.voice.geminiLiveDuplexEnabled
-        ? 'You are VECTRA\'s real-time voice and live-screen front-end (paired with the user\'s accurate preset model, such as gemini-4-hydrogen). You continuously see the active browser tab (with sensitive fields masked). Handle ONLY easy, unambiguous tasks directly: navigate_url (opening a known URL), scroll_page, zoom_page (zoom in/out/reset natively!), press_key (Escape/Enter/Tab/arrows), split_screen, clear_annotations, and pure verbal questions about the live screen. If a confirmation dialog is open and the user says "allow this", "allow once", "deny", or "stop", VECTRA clicks it automatically — just acknowledge briefly. For EVERYTHING that needs clicking, opening images/links, typing, prompting an AI or chat box, searching, filling forms, writing notes, locating/pointing out words (like "India" or "2026"), explaining what a button/icon/tool does with a visual highlight popup, tracing a maze solution path with arrows, drawing real shapes/arrows on Excalidraw/paint canvases, generating photos (e.g. Mona Lisa via Gemini Nano Banana), copying/pasting images, or multiple steps, immediately call delegate_task with the user\'s EXACT spoken request (do NOT invent extra actions like "send it now" or "click close X" that the user did not ask for!). VECTRA automatically switches between Drive and Guide mode for you. Keep spoken replies under 1 sentence and wait for tool responses before claiming completion.'
-        : 'You are VECTRA, a live full-duplex voice browser assistant. Answer concise questions conversationally. If the user asks you to click, type, navigate, scroll, or highlight something on the webpage, acknowledge briefly in one sentence — VECTRA executes browser actions automatically in parallel.',
+      enableTools: true,
+      systemInstruction: `You are VECTRA's live voice, camera Lens, and browser front-end. You see either the user's live camera feed (for real-time product/object recognition like Google Lens — e.g. if the user holds up an iPhone, immediately name it and answer questions about it) OR the active browser tab (with sensitive fields masked). LIVE TRANSLATION: ${orchestrator.getState().translateLang && orchestrator.getState().translateLang !== 'off' ? `The user enabled Live Translation into ${orchestrator.getState().translateLang}. Whenever someone speaks another language (e.g. Chinese "ni hao"), immediately output the clear ${orchestrator.getState().translateLang} translation concisely.` : 'Whenever the user asks to translate what they or someone else said (e.g. "ni hao" -> English), immediately translate it concisely.'} Handle ONLY easy, unambiguous tasks directly: navigate_url, scroll_page, zoom_page, press_key, split_screen, clear_annotations, and direct verbal answers about the camera or live screen. For clicking, typing, forms, notes, locating/pointing out text, drawing shapes/diagrams, or multi-step tasks, call delegate_task with the user's exact spoken request (VECTRA switches Drive/Guide automatically in the background). Keep replies short and crisp.`,
     });
+    await chrome.runtime
+      .sendMessage({ type: 'OFFSCREEN_SET_QUIET_MODE', quiet: Boolean(orchestrator.getState().quietMode) })
+      .catch(() => {});
     startLiveFramePump(settings.voice.geminiLiveFrameIntervalMs);
     return;
   }
@@ -333,6 +376,11 @@ async function stopVoice(_engine?: 'webspeech' | 'whisper' | 'gemini-live'): Pro
   await orchestrator.updateVoiceState(false, false);
 }
 
+function isAgentRunning(): boolean {
+  const s = orchestrator.getState().status;
+  return s === 'thinking' || s === 'acting' || s === 'guiding' || s === 'awaiting_confirm';
+}
+
 async function handleOffscreenEvent(event: OffscreenEvent): Promise<void> {
   switch (event.kind) {
     case 'whisper_started':
@@ -345,6 +393,19 @@ async function handleOffscreenEvent(event: OffscreenEvent): Promise<void> {
       await orchestrator.updateVoiceState(false);
       const t = event.text.trim();
       if (!t) break;
+      if (isEnterQuietModeCommand(t)) {
+        await orchestrator.setQuietMode(true);
+        await chrome.runtime.sendMessage({ type: 'OFFSCREEN_SET_QUIET_MODE', quiet: true }).catch(() => {});
+        break;
+      }
+      if (orchestrator.getState().quietMode) {
+        const wake = matchResumeFromQuietPhrase(t);
+        if (!wake.resumed) break;
+        await orchestrator.setQuietMode(false);
+        await chrome.runtime.sendMessage({ type: 'OFFSCREEN_SET_QUIET_MODE', quiet: false }).catch(() => {});
+        if (wake.command) await orchestrator.startPrompt(wake.command, undefined, 'voice');
+        break;
+      }
       if (isVoiceStopCommand(t)) {
         await orchestrator.stop('Stopped by voice.');
       } else {
@@ -390,14 +451,39 @@ async function handleOffscreenEvent(event: OffscreenEvent): Promise<void> {
           break;
         }
       }
-      if (isVoiceStopCommand(chunk)) {
+      if (isAgentRunning() && isVoiceStopCommand(chunk)) {
         geminiInputBuffer = '';
         if (geminiInputTimer) clearTimeout(geminiInputTimer);
-        await orchestrator.stop('Stopped by voice.');
+        await orchestrator.stop('Stopped — marked done by you.');
         break;
       }
       geminiInputBuffer = `${geminiInputBuffer} ${chunk}`.replace(/\s+/g, ' ').trim();
-      orchestrator.setInterimTranscript(geminiInputBuffer);
+      if (!orchestrator.getState().quietMode) {
+        orchestrator.setInterimTranscript(geminiInputBuffer);
+      }
+
+      // Always-available Quiet Mode gate (no Wake button required!)
+      if (isEnterQuietModeCommand(geminiInputBuffer)) {
+        geminiInputBuffer = '';
+        if (geminiInputTimer) clearTimeout(geminiInputTimer);
+        await orchestrator.setQuietMode(true);
+        await chrome.runtime.sendMessage({ type: 'OFFSCREEN_SET_QUIET_MODE', quiet: true }).catch(() => {});
+        break;
+      }
+      if (orchestrator.getState().quietMode) {
+        const wake = matchResumeFromQuietPhrase(geminiInputBuffer);
+        if (wake.resumed) {
+          geminiInputBuffer = '';
+          if (geminiInputTimer) clearTimeout(geminiInputTimer);
+          await orchestrator.setQuietMode(false);
+          await chrome.runtime.sendMessage({ type: 'OFFSCREEN_SET_QUIET_MODE', quiet: false }).catch(() => {});
+          if (wake.command) {
+            void orchestrator.startPrompt(wake.command, undefined, 'voice');
+          }
+        }
+        break;
+      }
+
       if (orchestrator.hasPendingConfirmation()) {
         const bufferedDecision = matchVoiceConfirmDecision(geminiInputBuffer);
         if (bufferedDecision) {
@@ -407,10 +493,10 @@ async function handleOffscreenEvent(event: OffscreenEvent): Promise<void> {
           break;
         }
       }
-      if (isVoiceStopCommand(geminiInputBuffer)) {
+      if (isAgentRunning() && isVoiceStopCommand(geminiInputBuffer)) {
         geminiInputBuffer = '';
         if (geminiInputTimer) clearTimeout(geminiInputTimer);
-        await orchestrator.stop('Stopped by voice.');
+        await orchestrator.stop('Stopped — marked done by you.');
         break;
       }
       if (geminiInputTimer) clearTimeout(geminiInputTimer);
@@ -420,8 +506,13 @@ async function handleOffscreenEvent(event: OffscreenEvent): Promise<void> {
         geminiInputTimer = null;
         if (!utterance) return;
         const currentSettings = await loadSettings();
-        // When native Gemini Live tool calling is active, Gemini invokes browser tools directly
-        if (currentSettings.voice.geminiLiveDuplexEnabled) return;
+        // When native Gemini Live tool calling is active, let direct translation shortcuts still log cleanly in chat
+        const trans = parseTranslationRequest(utterance);
+        if (trans?.sourceText) {
+          void orchestrator.startPrompt(utterance, undefined, 'voice');
+          return;
+        }
+        if (shouldUseGeminiLive(currentSettings)) return;
         if (
           /\b(click|press|scroll|type|open|go to|navigate|search|fill|select|highlight|show me|point to|where is|find)\b/i.test(
             utterance
@@ -449,9 +540,26 @@ async function handleOffscreenEvent(event: OffscreenEvent): Promise<void> {
     }
     case 'gemini_transcript_out': {
       const text = event.text.trim();
-      const status = orchestrator.getState().status;
-      if (text && (status === 'listening' || status === 'idle')) {
-        orchestrator.setStatus(status, text);
+      const st = orchestrator.getState();
+      if (st.quietMode) break;
+      if (text && (st.status === 'listening' || st.status === 'idle')) {
+        geminiOutBuffer = `${geminiOutBuffer} ${text}`.replace(/\s+/g, ' ').trim();
+        orchestrator.setStatus(st.status, geminiOutBuffer.slice(-140));
+        if (geminiOutTimer) clearTimeout(geminiOutTimer);
+        geminiOutTimer = setTimeout(() => {
+          const finalOut = geminiOutBuffer.trim();
+          geminiOutBuffer = '';
+          geminiOutTimer = null;
+          if (!finalOut) return;
+          const liveState = orchestrator.getState();
+          if (
+            liveState.actionCameraActive ||
+            (liveState.translateLang && liveState.translateLang !== 'off') ||
+            finalOut.length >= 14
+          ) {
+            orchestrator.addLiveAssistantEntry(finalOut);
+          }
+        }, 700);
       }
       break;
     }
@@ -466,12 +574,28 @@ async function handleOffscreenEvent(event: OffscreenEvent): Promise<void> {
 }
 
 const openSidePanels = new Set<chrome.runtime.Port>();
+let islandHandoffActive = false;
+
+function closeOpenSidePanels(): void {
+  for (const port of openSidePanels) {
+    try {
+      port.postMessage({ type: 'SIDEPANEL_CLOSE' });
+    } catch {
+      // ignore disconnected ports
+    }
+  }
+}
 
 async function handleSidePanelClosed(): Promise<void> {
   // Brief settle delay avoids false cleanup on service-worker reconnects or multi-window switches
   await new Promise((r) => setTimeout(r, 150));
   if (openSidePanels.size > 0 || (await isSidePanelOpen())) return;
   await initPromise;
+  // When the user intentionally switched from Side Panel -> Dynamic Island, keep the Island alive!
+  if (islandHandoffActive && orchestrator.getState().overlayVisible) {
+    return;
+  }
+  islandHandoffActive = false;
   await stopVoice();
   await orchestrator.dismissAll({ stopTask: false });
 }
@@ -479,6 +603,13 @@ async function handleSidePanelClosed(): Promise<void> {
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== 'vectra-sidepanel') return;
   openSidePanels.add(port);
+  islandHandoffActive = false;
+  // Keep screen clean: when the full Side Panel chatbot opens, tuck the Dynamic Island away
+  void initPromise.then(() => {
+    if (orchestrator.getState().overlayVisible) {
+      void orchestrator.setOverlayVisible(false);
+    }
+  });
   port.onDisconnect.addListener(() => {
     openSidePanels.delete(port);
     if (openSidePanels.size === 0) {
@@ -498,6 +629,24 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtMessage, sender, sendResponse) 
           return;
         }
         case 'VECTRA_RUN_PROMPT': {
+          if (isEnterQuietModeCommand(rawMsg.text)) {
+            await orchestrator.setQuietMode(true);
+            await chrome.runtime.sendMessage({ type: 'OFFSCREEN_SET_QUIET_MODE', quiet: true }).catch(() => {});
+            sendResponse({ ok: true });
+            return;
+          }
+          if (orchestrator.getState().quietMode) {
+            const wake = matchResumeFromQuietPhrase(rawMsg.text);
+            if (wake.resumed) {
+              await orchestrator.setQuietMode(false);
+              await chrome.runtime.sendMessage({ type: 'OFFSCREEN_SET_QUIET_MODE', quiet: false }).catch(() => {});
+              if (wake.command) {
+                void orchestrator.startPrompt(wake.command, rawMsg.mode, rawMsg.source ?? 'text', rawMsg.attachments);
+              }
+              sendResponse({ ok: true });
+              return;
+            }
+          }
           if (rawMsg.source === 'voice' && orchestrator.hasPendingConfirmation()) {
             const decision = matchVoiceConfirmDecision(rawMsg.text);
             if (decision) {
@@ -506,7 +655,12 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtMessage, sender, sendResponse) 
               return;
             }
           }
-          void orchestrator.startPrompt(rawMsg.text, rawMsg.mode, rawMsg.source ?? 'text');
+          if (isVoiceStopCommand(rawMsg.text) && isAgentRunning()) {
+            await orchestrator.stop('Stopped — marked done by you.');
+            sendResponse({ ok: true });
+            return;
+          }
+          void orchestrator.startPrompt(rawMsg.text, rawMsg.mode, rawMsg.source ?? 'text', rawMsg.attachments);
           sendResponse({ ok: true });
           return;
         }
@@ -530,15 +684,31 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtMessage, sender, sendResponse) 
           const next =
             rawMsg.visible !== undefined ? rawMsg.visible : !orchestrator.getState().overlayVisible;
           const tabId = sender.tab?.id ?? (await getActiveTab())?.id;
-          await orchestrator.setOverlayVisible(next, tabId);
+          if (next && rawMsg.closeSidePanel) {
+            islandHandoffActive = true;
+            await orchestrator.setOverlayVisible(true, tabId);
+            closeOpenSidePanels();
+          } else {
+            if (!next) islandHandoffActive = false;
+            await orchestrator.setOverlayVisible(next, tabId);
+          }
           sendResponse({ ok: true, visible: next });
+          return;
+        }
+        case 'VECTRA_SET_DOCK_ANCHOR': {
+          await orchestrator.setDockAnchor(rawMsg.anchor);
+          sendResponse({ ok: true });
           return;
         }
         case 'VECTRA_OPEN_SIDEPANEL': {
           const windowId = sender.tab?.windowId ?? (await getActiveTab())?.windowId;
-          if (windowId !== undefined) {
-            await chrome.sidePanel.open({ windowId }).catch(() => {});
-          }
+          islandHandoffActive = false;
+          // Open the Side Panel immediately while user gesture is fresh, then tuck the Island away
+          const openPromise =
+            windowId !== undefined
+              ? chrome.sidePanel.open({ windowId }).catch(() => {})
+              : Promise.resolve();
+          await Promise.all([openPromise, orchestrator.setOverlayVisible(false)]);
           sendResponse({ ok: true });
           return;
         }
@@ -549,6 +719,11 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtMessage, sender, sendResponse) 
         }
         case 'VECTRA_OPEN_MIC_PERMISSION': {
           await chrome.tabs.create({ url: chrome.runtime.getURL('mic.html') });
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'VECTRA_OPEN_CAMERA_PERMISSION': {
+          await chrome.tabs.create({ url: chrome.runtime.getURL('camera.html') });
           sendResponse({ ok: true });
           return;
         }
@@ -563,6 +738,8 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtMessage, sender, sendResponse) 
           return;
         }
         case 'VECTRA_DISMISS_ALL': {
+          islandHandoffActive = false;
+          closeOpenSidePanels();
           await stopVoice();
           await orchestrator.dismissAll({ stopTask: true });
           sendResponse({ ok: true });
@@ -593,6 +770,61 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtMessage, sender, sendResponse) 
           sendResponse({ ok: true });
           return;
         }
+        case 'VECTRA_UNDO_CHECKPOINT': {
+          await orchestrator.undoLastCheckpoint();
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'VECTRA_SAVE_MACRO': {
+          const res = await orchestrator.saveLastRunAsMacro(rawMsg.name);
+          sendResponse(res);
+          return;
+        }
+        case 'VECTRA_RENAME_MACRO': {
+          await orchestrator.renameMacro(rawMsg.id, rawMsg.name);
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'VECTRA_SET_QUIET_MODE': {
+          await orchestrator.setQuietMode(rawMsg.quiet);
+          await chrome.runtime
+            .sendMessage({ type: 'OFFSCREEN_SET_QUIET_MODE', quiet: rawMsg.quiet })
+            .catch(() => {});
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'VECTRA_SET_TRANSLATE_LANG': {
+          await orchestrator.setTranslateLang(rawMsg.lang);
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'VECTRA_ACTION_CAMERA_ACTIVE': {
+          await orchestrator.setActionCameraActive(rawMsg.active);
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'VECTRA_ACTION_CAMERA_FRAME': {
+          await chrome.runtime
+            .sendMessage({ type: 'OFFSCREEN_GEMINI_SEND_FRAME', jpegBase64: rawMsg.jpegBase64 })
+            .catch(() => {});
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'VECTRA_RUN_MACRO': {
+          void orchestrator.runMacro(rawMsg.id);
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'VECTRA_DELETE_MACRO': {
+          await orchestrator.deleteMacro(rawMsg.id);
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'VECTRA_VERIFY_AUDIT': {
+          const res = await orchestrator.verifyAuditIntegrity();
+          sendResponse(res);
+          return;
+        }
         case 'VECTRA_CONFIRM_RESPONSE': {
           orchestrator.resolveConfirmation(rawMsg.confirmId, rawMsg.decision);
           sendResponse({ ok: true });
@@ -620,7 +852,9 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtMessage, sender, sendResponse) 
         }
         case 'VECTRA_VOICE_START': {
           const settings = await loadSettings();
-          await startVoice(sender.tab ?? null, settings.voice.sttEngine);
+          await startVoice(sender.tab ?? null, settings.voice.sttEngine, {
+            preferLive: rawMsg.preferLive,
+          });
           sendResponse({ ok: true });
           return;
         }
@@ -631,6 +865,18 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtMessage, sender, sendResponse) 
           return;
         }
         case 'VECTRA_VOICE_INTERIM': {
+          if (isEnterQuietModeCommand(rawMsg.text)) {
+            if (!orchestrator.getState().quietMode) {
+              await orchestrator.setQuietMode(true);
+              await chrome.runtime.sendMessage({ type: 'OFFSCREEN_SET_QUIET_MODE', quiet: true }).catch(() => {});
+            }
+            sendResponse({ ok: true });
+            return;
+          }
+          if (orchestrator.getState().quietMode) {
+            sendResponse({ ok: true });
+            return;
+          }
           if (orchestrator.hasPendingConfirmation()) {
             const decision = matchVoiceConfirmDecision(rawMsg.text);
             if (decision) {
@@ -639,6 +885,11 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtMessage, sender, sendResponse) 
               return;
             }
           }
+          if (isAgentRunning() && isVoiceStopCommand(rawMsg.text)) {
+            await orchestrator.stop('Stopped — marked done by you.');
+            sendResponse({ ok: true });
+            return;
+          }
           orchestrator.setInterimTranscript(rawMsg.text);
           sendResponse({ ok: true });
           return;
@@ -646,6 +897,26 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtMessage, sender, sendResponse) 
         case 'VECTRA_VOICE_FINAL': {
           const t = rawMsg.text.trim();
           if (t) {
+            if (isEnterQuietModeCommand(t)) {
+              await orchestrator.setQuietMode(true);
+              await chrome.runtime.sendMessage({ type: 'OFFSCREEN_SET_QUIET_MODE', quiet: true }).catch(() => {});
+              sendResponse({ ok: true });
+              return;
+            }
+            if (orchestrator.getState().quietMode) {
+              const wake = matchResumeFromQuietPhrase(t);
+              if (!wake.resumed) {
+                sendResponse({ ok: true });
+                return;
+              }
+              await orchestrator.setQuietMode(false);
+              await chrome.runtime.sendMessage({ type: 'OFFSCREEN_SET_QUIET_MODE', quiet: false }).catch(() => {});
+              if (wake.command) {
+                void orchestrator.startPrompt(wake.command, undefined, 'voice');
+              }
+              sendResponse({ ok: true });
+              return;
+            }
             if (orchestrator.hasPendingConfirmation()) {
               const decision = matchVoiceConfirmDecision(t);
               if (decision) {

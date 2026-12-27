@@ -65,6 +65,11 @@ if (!window.__VECTRA_LOADED__) {
       if (!next) voice.stopSpeaking();
       safeSend({ type: 'VECTRA_SET_TTS', enabled: next });
     },
+    onToggleQuiet: () => {
+      const next = !(currentState?.quietMode ?? false);
+      if (next) voice.stopSpeaking();
+      safeSend({ type: 'VECTRA_SET_QUIET_MODE', quiet: next });
+    },
     onStop: () => {
       voice.stopSpeaking();
       safeSend({ type: 'VECTRA_STOP', reason: 'Stopped by user.' });
@@ -89,6 +94,9 @@ if (!window.__VECTRA_LOADED__) {
       visualGuide.setScreenBorder('idle', false);
       overlay.setVisible(false);
       safeSend({ type: 'VECTRA_DISMISS_ALL' });
+    },
+    onDockChange: (anchor) => {
+      safeSend({ type: 'VECTRA_SET_DOCK_ANCHOR', anchor });
     },
   });
 

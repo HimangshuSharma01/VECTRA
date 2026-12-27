@@ -7,6 +7,8 @@ const TTS_DEFAULT_OFF_MIGRATION_KEY = 'vectra_tts_default_off_v2';
 const UNLIMITED_STEPS_MIGRATION_KEY = 'vectra_unlimited_steps_v3';
 const HYDROGEN_MODEL_MIGRATION_KEY = 'vectra_hydrogen_test_v4';
 const LIVE1_FIX_MIGRATION_KEY = 'vectra_live1_fix_v5';
+const HYDROGEN_DEFAULT_V6_KEY = 'vectra_hydrogen_default_v6';
+const AGGREGATOR_DEFAULT_V7_KEY = 'vectra_aggregator_default_v7';
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -114,6 +116,12 @@ export function mergeSettings(raw: unknown): VectraSettings {
       }
     }
     if (typeof raw.safety.maskPasswords === 'boolean') safety.maskPasswords = raw.safety.maskPasswords;
+    if (typeof raw.safety.encryptSensitiveInputs === 'boolean') {
+      safety.encryptSensitiveInputs = raw.safety.encryptSensitiveInputs;
+    }
+    if (typeof raw.safety.autoPauseLiveOnSensitive === 'boolean') {
+      safety.autoPauseLiveOnSensitive = raw.safety.autoPauseLiveOnSensitive;
+    }
     if (Array.isArray(raw.safety.maskCustomSelectors)) {
       safety.maskCustomSelectors = raw.safety.maskCustomSelectors
         .filter((s): s is string => typeof s === 'string')
@@ -168,11 +176,86 @@ export function mergeSettings(raw: unknown): VectraSettings {
     if (typeof raw.tuning.imageModel === 'string' && raw.tuning.imageModel.trim()) {
       tuning.imageModel = raw.tuning.imageModel.trim();
     }
+    if (typeof raw.tuning.fallbackEnabled === 'boolean') {
+      tuning.fallbackEnabled = raw.tuning.fallbackEnabled;
+    }
+    if (Array.isArray(raw.tuning.fallbackModels)) {
+      tuning.fallbackModels = raw.tuning.fallbackModels
+        .filter((s): s is string => typeof s === 'string')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+  }
+
+  const proxyConfig = defaults.proxyConfig
+    ? { ...defaults.proxyConfig }
+    : { enabled: false, endpointUrl: '', authToken: '', zeroDataRetention: true };
+  if (isRecord(raw.proxyConfig)) {
+    if (typeof raw.proxyConfig.enabled === 'boolean') proxyConfig.enabled = raw.proxyConfig.enabled;
+    if (typeof raw.proxyConfig.endpointUrl === 'string') proxyConfig.endpointUrl = raw.proxyConfig.endpointUrl.trim();
+    if (typeof raw.proxyConfig.authToken === 'string') proxyConfig.authToken = raw.proxyConfig.authToken.trim();
+    if (typeof raw.proxyConfig.zeroDataRetention === 'boolean') {
+      proxyConfig.zeroDataRetention = raw.proxyConfig.zeroDataRetention;
+    }
+  }
+
+  const enterprisePolicy = defaults.enterprisePolicy
+    ? {
+        ...defaults.enterprisePolicy,
+        allowedDomains: [...defaults.enterprisePolicy.allowedDomains],
+        blockedDomains: [...defaults.enterprisePolicy.blockedDomains],
+      }
+    : {
+        enabled: false,
+        orgName: '',
+        allowedDomains: [] as string[],
+        blockedDomains: [] as string[],
+        requireConfirmAllWrites: false,
+        disableCloudAudio: false,
+        enforceZeroKnowledgeVault: true,
+      };
+  if (isRecord(raw.enterprisePolicy)) {
+    if (typeof raw.enterprisePolicy.enabled === 'boolean') enterprisePolicy.enabled = raw.enterprisePolicy.enabled;
+    if (typeof raw.enterprisePolicy.orgName === 'string') enterprisePolicy.orgName = raw.enterprisePolicy.orgName.trim();
+    if (Array.isArray(raw.enterprisePolicy.allowedDomains)) {
+      enterprisePolicy.allowedDomains = raw.enterprisePolicy.allowedDomains
+        .filter((s): s is string => typeof s === 'string')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    if (Array.isArray(raw.enterprisePolicy.blockedDomains)) {
+      enterprisePolicy.blockedDomains = raw.enterprisePolicy.blockedDomains
+        .filter((s): s is string => typeof s === 'string')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    if (typeof raw.enterprisePolicy.requireConfirmAllWrites === 'boolean') {
+      enterprisePolicy.requireConfirmAllWrites = raw.enterprisePolicy.requireConfirmAllWrites;
+    }
+    if (typeof raw.enterprisePolicy.disableCloudAudio === 'boolean') {
+      enterprisePolicy.disableCloudAudio = raw.enterprisePolicy.disableCloudAudio;
+    }
+    if (typeof raw.enterprisePolicy.enforceZeroKnowledgeVault === 'boolean') {
+      enterprisePolicy.enforceZeroKnowledgeVault = raw.enterprisePolicy.enforceZeroKnowledgeVault;
+    }
+    if (typeof raw.enterprisePolicy.maxStepsCap === 'number' && Number.isFinite(raw.enterprisePolicy.maxStepsCap)) {
+      enterprisePolicy.maxStepsCap = Math.max(1, Math.min(200, Math.round(raw.enterprisePolicy.maxStepsCap)));
+    }
   }
 
   const customSystemPrompt = typeof raw.customSystemPrompt === 'string' ? raw.customSystemPrompt : '';
 
-  return { activeProvider, providers, mode, voice, safety, tuning, customSystemPrompt };
+  return {
+    activeProvider,
+    providers,
+    mode,
+    voice,
+    safety,
+    tuning,
+    proxyConfig,
+    enterprisePolicy,
+    customSystemPrompt,
+  };
 }
 
 export async function loadSettings(): Promise<VectraSettings> {
@@ -184,6 +267,8 @@ export async function loadSettings(): Promise<VectraSettings> {
     UNLIMITED_STEPS_MIGRATION_KEY,
     HYDROGEN_MODEL_MIGRATION_KEY,
     LIVE1_FIX_MIGRATION_KEY,
+    HYDROGEN_DEFAULT_V6_KEY,
+    AGGREGATOR_DEFAULT_V7_KEY,
   ]);
   const raw = result[SETTINGS_KEY] ?? result[LEGACY_SETTINGS_KEY];
   const merged = mergeSettings(raw);
@@ -217,6 +302,25 @@ export async function loadSettings(): Promise<VectraSettings> {
       merged.providers.gemini.model = 'gemini-4-hydrogen';
     }
     extraFlags[LIVE1_FIX_MIGRATION_KEY] = true;
+    dirty = true;
+  }
+  if (!result[HYDROGEN_DEFAULT_V6_KEY]) {
+    // Ensure Gemini starts on gemini-4-hydrogen so the fallback chain runs hydrogen -> flash -> flash-lite -> Ollama
+    if (/^gemini-(?:3(?:\.5)?-flash-lite|live-)/i.test(merged.providers.gemini.model)) {
+      merged.providers.gemini.model = 'gemini-4-hydrogen';
+      merged.providers.gemini.supportsVision = true;
+    }
+    extraFlags[HYDROGEN_DEFAULT_V6_KEY] = true;
+    dirty = true;
+  }
+  if (!result[AGGREGATOR_DEFAULT_V7_KEY]) {
+    // Enable fast-first Flash-Lite <-> Hydrogen aggregator (everyday turns fast, complex/failed turns escalate to Hydrogen)
+    merged.tuning.fallbackEnabled = true;
+    if (/^gemini-4-hydrogen$/i.test(merged.providers.gemini.model)) {
+      merged.providers.gemini.model = 'gemini-3.5-flash-lite';
+      merged.providers.gemini.supportsVision = true;
+    }
+    extraFlags[AGGREGATOR_DEFAULT_V7_KEY] = true;
     dirty = true;
   }
   if (dirty) {

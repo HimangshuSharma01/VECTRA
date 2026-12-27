@@ -114,11 +114,20 @@ test('classifyActionRisk gates payments, deletes, sends, and password typing', (
   assert.equal(waSearch.requiresConfirm, false);
 });
 
-test('isVoiceStopCommand recognizes spoken hard-stop phrases', () => {
+test('isVoiceStopCommand recognizes spoken hard-stop and done/fine-there phrases', () => {
   assert.equal(isVoiceStopCommand('Stop!'), true);
   assert.equal(isVoiceStopCommand('cancel'), true);
   assert.equal(isVoiceStopCommand('vectra stop'), true);
+  assert.equal(isVoiceStopCommand("It's done"), true);
+  assert.equal(isVoiceStopCommand('done'), true);
+  assert.equal(isVoiceStopCommand("Okay, it's fine there"), true);
+  assert.equal(isVoiceStopCommand("That's good right there"), true);
+  assert.equal(isVoiceStopCommand('Leave it there'), true);
+  assert.equal(isVoiceStopCommand('Perfect, thanks'), true);
+  assert.equal(isVoiceStopCommand('Stop dragging'), true);
   assert.equal(isVoiceStopCommand('stop scrolling down the page'), false);
+  assert.equal(isVoiceStopCommand('check if the build is done and deploy it'), false);
+  assert.equal(isVoiceStopCommand('keep it open'), false);
 });
 
 test('matchVoiceConfirmDecision handles Allow / Allow this / Deny / Stop confirmations by voice', () => {

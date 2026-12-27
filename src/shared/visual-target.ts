@@ -212,3 +212,49 @@ export function isMetricOrStatusText(text: string): boolean {
     /\b(?:last account activity|updated|quota|storage)\b/i.test(text)
   );
 }
+
+/**
+ * Extracts high-specificity literal targets quoted inside a Guide callout's "detail" text
+ * (e.g. quoted comment/article text, @handles, prices, percentages) so arrow/highlight always
+ * locks onto the exact item the popup describes instead of falling back to a generic section
+ * header like "Comments" when action.label is paraphrased (e.g. "Funny comment").
+ */
+export function extractDetailTargetHints(detail?: string | null): string[] {
+  if (!detail) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string) => {
+    const clean = raw.trim().replace(/\s+/g, ' ');
+    if (clean.length < 4) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(clean);
+  };
+
+  // 1. Quoted snippets (single, double, or curly quotes — works for English, Hindi/Devanagari, etc.)
+  const quoteRe = /['‘“"]([^'’”"]{4,120})['’”"]/g;
+  let m: RegExpExecArray | null;
+  while ((m = quoteRe.exec(detail)) !== null) {
+    const q = (m[1] ?? '').trim();
+    if (!q) continue;
+    push(q);
+    if (q.length > 34) {
+      push(q.slice(0, 32).replace(/\s+\S*$/, ''));
+    }
+  }
+
+  // 2. Social @handles (uniquely pinpoints the exact comment/post/author row)
+  const handleRe = /@[a-zA-Z0-9._-]{3,40}/g;
+  while ((m = handleRe.exec(detail)) !== null) {
+    push(m[0]);
+  }
+
+  // 3. Explicit prices or percentages
+  const metricRe = /(?:[$₹€£¥]\s*\d[\d,]*(?:\.\d+)?|\b\d+(?:\.\d+)?\s*%)/g;
+  while ((m = metricRe.exec(detail)) !== null) {
+    push(m[0]);
+  }
+
+  return out.slice(0, 8);
+}

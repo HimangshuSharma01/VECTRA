@@ -1,5 +1,5 @@
 import { PROVIDER_PRESETS } from './providers';
-import type { AgentAction, LlmMessage, ProviderConfig, ProviderId } from './types';
+import type { AgentAction, LlmMessage, ProviderConfig, ProviderId, ProxyConfig } from './types';
 import { StreamingActionParser } from './protocol';
 
 export interface DataUrlParts {
@@ -23,6 +23,21 @@ function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, '');
 }
 
+/**
+ * Uses fast "low" thinking for everyday clicks, typing, scrolling, video controls, and navigation,
+ * escalating to "medium" only for complex code/IDE, diagram/SVG, notes, or multi-step turns.
+ */
+export function pickGemini4ThinkingLevel(messages: LlmMessage[]): 'low' | 'medium' {
+  const lastUser = [...messages].reverse().find((m) => m.role === 'user')?.text ?? '';
+  const taskMatch = /^(?:USER REQUEST|GOAL):\s*(.+)$/im.exec(lastUser);
+  const taskText = (taskMatch?.[1] ?? lastUser.slice(0, 220)).trim();
+  const isComplex =
+    /\b(code|editor|ide|compile|debug|python|java|c\+\+|javascript|typescript|algorithm|svg|diagram|flowchart|venn|architecture|mind\s*map|notes|summarize|compare|then)\b/i.test(
+      taskText
+    ) || taskText.split(/\s+/).length >= 26;
+  return isComplex ? 'medium' : 'low';
+}
+
 export function buildLlmRequest(opts: {
   provider: ProviderId;
   config: ProviderConfig;
@@ -30,6 +45,7 @@ export function buildLlmRequest(opts: {
   stream: boolean;
   temperature: number;
   maxTokens?: number;
+  thinkingLevelOverride?: 'minimal' | 'low' | 'medium';
 }): BuiltRequest {
   const preset = PROVIDER_PRESETS[opts.provider];
   const base = normalizeBaseUrl(opts.config.baseUrl || preset.baseUrl);
@@ -89,10 +105,18 @@ export function buildLlmRequest(opts: {
       .filter((m) => m.role !== 'system')
       .map((m) => {
         const parts: Array<Record<string, unknown>> = [];
-        if (m.imageDataUrl && opts.config.supportsVision) {
+        if (m.imageDataUrl && (opts.config.supportsVision || /^data:application\/pdf;/i.test(m.imageDataUrl))) {
           const img = parseDataUrl(m.imageDataUrl);
           if (img) {
             parts.push({ inline_data: { mime_type: img.mimeType, data: img.base64 } });
+          }
+        }
+        if (m.extraMediaDataUrls?.length) {
+          for (const url of m.extraMediaDataUrls.slice(0, 6)) {
+            const media = parseDataUrl(url);
+            if (media) {
+              parts.push({ inline_data: { mime_type: media.mimeType, data: media.base64 } });
+            }
           }
         }
         parts.push({ text: m.text });
@@ -110,6 +134,14 @@ export function buildLlmRequest(opts: {
 
     const isFlash25 = /^gemini-2\.5-flash(-|$)/i.test(opts.config.model);
     const isGemini4 = /^gemini-4-/i.test(opts.config.model);
+    const thinkingLevel = isGemini4
+      ? (opts.thinkingLevelOverride ?? pickGemini4ThinkingLevel(opts.messages))
+      : null;
+    const outTokens = opts.maxTokens
+      ? opts.maxTokens
+      : isGemini4 && thinkingLevel === 'medium'
+        ? 4096
+        : 2048;
     return {
       url,
       headers: { 'Content-Type': 'application/json' },
@@ -118,11 +150,11 @@ export function buildLlmRequest(opts: {
         contents,
         generationConfig: {
           temperature: opts.temperature,
-          maxOutputTokens: isGemini4 ? Math.max(maxTokens, 4096) : Math.max(maxTokens, 2048),
+          maxOutputTokens: outTokens,
           ...(isFlash25
             ? { thinkingConfig: { thinkingBudget: 0 } }
-            : isGemini4
-              ? { thinkingConfig: { thinkingLevel: 'medium' } }
+            : isGemini4 && thinkingLevel
+              ? { thinkingConfig: { thinkingLevel } }
               : {}),
         },
       },
@@ -270,12 +302,19 @@ export async function runLlmTurn(opts: {
   messages: LlmMessage[];
   stream: boolean;
   temperature: number;
+  maxTokens?: number;
+  thinkingLevelOverride?: 'minimal' | 'low' | 'medium';
+  proxyConfig?: ProxyConfig;
   signal: AbortSignal;
   onAction: (action: AgentAction) => Promise<void> | void;
   onToken?: (text: string) => void;
 }): Promise<{ rawText: string; actions: AgentAction[] }> {
   const preset = PROVIDER_PRESETS[opts.provider];
-  if (preset.requiresKey && !opts.config.apiKey.trim()) {
+  const useProxy =
+    Boolean(opts.proxyConfig?.enabled && opts.proxyConfig.endpointUrl.trim()) &&
+    (opts.provider === 'gemini' || opts.provider === 'openai' || opts.provider === 'anthropic');
+
+  if (preset.requiresKey && !useProxy && !opts.config.apiKey.trim()) {
     throw new Error(
       `No API key configured for ${preset.name}. Open VECTRA Settings to add your key (or switch to Ollama for local free mode).`
     );
@@ -287,13 +326,30 @@ export async function runLlmTurn(opts: {
     messages: opts.messages,
     stream: opts.stream,
     temperature: opts.temperature,
+    maxTokens: opts.maxTokens,
+    thinkingLevelOverride: opts.thinkingLevelOverride,
   });
+
+  let fetchUrl = req.url;
+  const fetchHeaders: Record<string, string> = { ...req.headers };
+  if (useProxy && opts.proxyConfig) {
+    const parsedTarget = new URL(req.url);
+    parsedTarget.searchParams.delete('key');
+    const proxyBase = normalizeBaseUrl(opts.proxyConfig.endpointUrl);
+    fetchUrl = `${proxyBase}/v1/proxy/${opts.provider}`;
+    fetchHeaders['x-vectra-target-path'] = `${parsedTarget.pathname}${parsedTarget.search}`;
+    delete fetchHeaders['x-api-key'];
+    delete fetchHeaders.Authorization;
+    if (opts.proxyConfig.authToken?.trim()) {
+      fetchHeaders.Authorization = `Bearer ${opts.proxyConfig.authToken.trim()}`;
+    }
+  }
 
   let resp: Response;
   try {
-    resp = await fetch(req.url, {
+    resp = await fetch(fetchUrl, {
       method: 'POST',
-      headers: req.headers,
+      headers: fetchHeaders,
       body: JSON.stringify(req.body),
       signal: opts.signal,
     });

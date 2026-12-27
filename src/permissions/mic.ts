@@ -16,3 +16,5 @@ grantBtn.addEventListener('click', async () => {
     statusEl.textContent = `Permission denied: ${err instanceof Error ? err.message : String(err)}`;
   }
 });
+
+export {};

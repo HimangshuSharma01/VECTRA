@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  extractDetailTargetHints,
   scoreVisualTextCandidate,
   type VisualCandidate,
 } from '../src/shared/visual-target';
@@ -75,4 +76,13 @@ test('semantic visual target never returns false positives for unrelated missing
   ]);
   assert.equal(best, null);
   assert.equal(bestScore, 0);
+});
+
+test('extractDetailTargetHints extracts quoted snippets, @handles, and metrics from Guide detail text', () => {
+  const hints = extractDetailTargetHints(
+    "@exampleUser-123 writes: 'Great breakdown of sorting algorithms today!'"
+  );
+  assert.ok(hints.some((h) => h.includes('Great breakdown of sorting algorithms')));
+  assert.ok(hints.includes('@exampleUser-123'));
+  assert.deepEqual(extractDetailTargetHints('Click this icon to speak.'), []);
 });

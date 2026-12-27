@@ -16,6 +16,7 @@ import {
   type MinimalElement,
 } from '../shared/recipient-dom';
 import {
+  extractDetailTargetHints,
   isMetricOrStatusText,
   normalizeTextForMatch,
   scoreVisualTextCandidate,
@@ -949,6 +950,39 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
         };
       }
 
+      // Auto-expand YouTube's placeholder comment row ("Add a comment...") into the real contenteditable box
+      const ytPlaceholder = el.closest<HTMLElement>('#placeholder-area, #simple-box, ytd-comment-simplebox-renderer');
+      if (
+        ytPlaceholder &&
+        (el.matches('yt-formatted-string, #placeholder-area, #simplebox-placeholder') ||
+          /add a comment/i.test(el.textContent ?? ''))
+      ) {
+        markAgentAction();
+        const clickTarget = ytPlaceholder.querySelector<HTMLElement>('#placeholder-area, #simplebox-placeholder') ?? el;
+        clickTarget.click();
+        await new Promise((r) => setTimeout(r, 240));
+        const liveInput =
+          ytPlaceholder.querySelector<HTMLElement>('#contenteditable-root[contenteditable="true"]') ??
+          document.querySelector<HTMLElement>('ytd-comment-simplebox-renderer #contenteditable-root[contenteditable="true"]');
+        if (liveInput) {
+          liveInput.focus();
+          markAgentAction();
+          try {
+            document.execCommand('insertText', false, action.text);
+          } catch {
+            liveInput.textContent = action.text;
+          }
+          liveInput.dispatchEvent(new InputEvent('input', { bubbles: true, data: action.text }));
+          const verified = (liveInput.textContent ?? '').includes(action.text.slice(0, 12));
+          if (verified) {
+            return {
+              ok: true,
+              message: `Typed "${action.text.slice(0, 40)}" into YouTube comment box`,
+            };
+          }
+        }
+      }
+
       return { ok: false, message: `Target <${el.tagName.toLowerCase()}> is not editable` };
     }
 
@@ -980,6 +1014,30 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
     case 'scroll': {
       const amount = Math.max(120, Math.min(2000, action.amount ?? Math.round(window.innerHeight * 0.72)));
       visualGuide.scrollIndicator(action.direction);
+
+      // Infinite canvas apps (Excalidraw) ignore window.scrollBy — pan smoothly via native WheelEvent!
+      const excaliCanvas = document.querySelector<HTMLCanvasElement>('canvas.excalidraw__canvas');
+      if (excaliCanvas) {
+        const beforeFp = getCanvasFingerprint(excaliCanvas);
+        const dx =
+          action.direction === 'right'
+            ? amount
+            : action.direction === 'left'
+              ? -amount
+              : 0;
+        const dy =
+          action.direction === 'down' || action.direction === 'bottom'
+            ? amount
+            : action.direction === 'up' || action.direction === 'top'
+              ? -amount
+              : 0;
+        await dispatchCanvasWheelPan(excaliCanvas, dx, dy);
+        const afterFp = getCanvasFingerprint(excaliCanvas);
+        const moved = !beforeFp || !afterFp || beforeFp !== afterFp;
+        return moved
+          ? { ok: true, message: `Panned canvas ${action.direction} (${amount}px)` }
+          : { ok: false, message: `Canvas did not move when panning ${action.direction}` };
+      }
 
       const isHoriz = action.direction === 'left' || action.direction === 'right';
       const canScrollInDir = (el: Element | Window, dir: string): boolean => {
@@ -1670,6 +1728,22 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
         .replace(/^["']|["']$/g, '')
         .trim();
       const searchContext = `${action.detail ?? ''} ${action.reason ?? ''}`.trim();
+      // 0. If the popup detail quotes specific visible text or an @handle (e.g. a specific comment/review),
+      //    snap straight to that exact visible item instead of falling back to a generic label like "Comments"!
+      const detailHints = extractDetailTargetHints(action.detail);
+      for (const hint of detailHints) {
+        const dMatches = findVisibleTextRects(hint, 4);
+        const dHit = dMatches.find((m) => m.y >= 0 && m.y + m.h <= window.innerHeight) ?? dMatches[0];
+        if (!dHit) continue;
+        if (dHit.y < 0 || dHit.y + dHit.h > window.innerHeight) {
+          window.scrollTo({ top: Math.max(0, window.scrollY + dHit.y - window.innerHeight / 3), behavior: 'smooth' });
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        const refreshed = findVisibleTextRects(hint, 4);
+        const exact = refreshed.find((m) => m.y >= 0 && m.y + m.h <= window.innerHeight) ?? refreshed[0] ?? dHit;
+        visualGuide.highlight(exact, action);
+        return { ok: true, message: `Highlighted "${hint.slice(0, 40)}"` };
+      }
       if (action.id === undefined && cleanLabel) {
         const textMatches = findVisibleTextRects(cleanLabel, 6);
         const inView =
@@ -1756,6 +1830,22 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
         .replace(/^["']|["']$/g, '')
         .trim();
       const searchContext = `${action.detail ?? ''} ${action.reason ?? ''}`.trim();
+      // 0. Always prefer exact quoted text or @handles inside action.detail over a paraphrased label
+      //    so e.g. "Funny comment" quoting "@author: 'exact text'" points to THAT comment, not "Comments"!
+      const detailHints = extractDetailTargetHints(action.detail);
+      for (const hint of detailHints) {
+        const dMatches = findVisibleTextRects(hint, 4);
+        const dHit = dMatches.find((m) => m.y >= 0 && m.y + m.h <= window.innerHeight) ?? dMatches[0];
+        if (!dHit) continue;
+        if (dHit.y < 0 || dHit.y + dHit.h > window.innerHeight) {
+          window.scrollTo({ top: Math.max(0, window.scrollY + dHit.y - window.innerHeight / 3), behavior: 'smooth' });
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        const refreshed = findVisibleTextRects(hint, 4);
+        const exact = refreshed.find((m) => m.y >= 0 && m.y + m.h <= window.innerHeight) ?? refreshed[0] ?? dHit;
+        visualGuide.arrow(exact, action);
+        return { ok: true, message: `Pointed arrow to "${hint.slice(0, 40)}"` };
+      }
       if (action.id === undefined && cleanLabel) {
         const textMatches = findVisibleTextRects(cleanLabel, 6);
         const inView =
@@ -2024,8 +2114,24 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
       if (action.label && (action.tool === 'rectangle' || action.tool === 'ellipse' || action.tool === 'diamond')) {
         await typeCanvasLabel(canvas, (p1.x + p2.x) / 2, (p1.y + p2.y) / 2, action.label, false);
       }
-      const afterFp = getCanvasFingerprint(canvas);
-      const changed = !beforeFp || !afterFp || beforeFp !== afterFp;
+      let afterFp = getCanvasFingerprint(canvas);
+      let changed = !beforeFp || !afterFp || beforeFp !== afterFp;
+      // On Excalidraw, dragging empty canvas with Select (V) only draws a selection box (does not pan!).
+      // If the pointer drag did not move any shape, automatically pan the canvas via native WheelEvent.
+      if (
+        !changed &&
+        canvas.classList.contains('excalidraw__canvas') &&
+        (!effectiveTool || effectiveTool === 'select' || effectiveTool === 'none')
+      ) {
+        const dx = p2.x - p1.x;
+        const dy = p2.y - p1.y;
+        await dispatchCanvasWheelPan(canvas, -dx, -dy);
+        afterFp = getCanvasFingerprint(canvas);
+        changed = !beforeFp || !afterFp || beforeFp !== afterFp;
+        if (changed) {
+          return { ok: true, message: 'Panned Excalidraw canvas (verified)' };
+        }
+      }
       return changed
         ? {
             ok: true,
@@ -2419,6 +2525,7 @@ function findPrimaryCanvas(): HTMLCanvasElement | null {
 
 const TOOL_SPEC: Record<string, { labelRe: RegExp; key: string }> = {
   select: { labelRe: /\bselection\b|\bselect\b/i, key: 'v' },
+  hand: { labelRe: /\bhand\b|\bpan\b/i, key: 'h' },
   rectangle: { labelRe: /\brectangle\b/i, key: 'r' },
   ellipse: { labelRe: /\bellipse\b|\bcircle\b/i, key: 'o' },
   diamond: { labelRe: /\bdiamond\b/i, key: 'd' },
@@ -2427,6 +2534,36 @@ const TOOL_SPEC: Record<string, { labelRe: RegExp; key: string }> = {
   pen: { labelRe: /\bfreedraw\b|\bdraw\b|\bpencil\b|\bpen\b/i, key: 'p' },
   text: { labelRe: /\btext\b/i, key: 't' },
 };
+
+async function dispatchCanvasWheelPan(
+  canvas: HTMLCanvasElement,
+  totalDeltaX: number,
+  totalDeltaY: number
+): Promise<void> {
+  const r = canvas.getBoundingClientRect();
+  const cx = r.left + r.width / 2;
+  const cy = r.top + r.height / 2;
+  const steps = 6;
+  const stepX = totalDeltaX / steps;
+  const stepY = totalDeltaY / steps;
+  markAgentAction();
+  for (let i = 0; i < steps; i++) {
+    canvas.dispatchEvent(
+      new WheelEvent('wheel', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        clientX: cx,
+        clientY: cy,
+        deltaX: stepX,
+        deltaY: stepY,
+        deltaMode: WheelEvent.DOM_DELTA_PIXEL,
+      })
+    );
+    await new Promise((res) => setTimeout(res, 18));
+  }
+  await new Promise((res) => setTimeout(res, 80));
+}
 
 async function exitCanvasTextEditor(): Promise<void> {
   const excaliTa = document.querySelector<HTMLTextAreaElement>('textarea.excalidraw-wysiwyg');

@@ -140,6 +140,8 @@ let liveMicStream: MediaStream | null = null;
 let liveAudioCtx: AudioContext | null = null;
 let liveMicSource: MediaStreamAudioSourceNode | null = null;
 let liveWorkletNode: AudioWorkletNode | null = null;
+let liveMicMutedForPrivacy = false;
+let liveQuietMode = false;
 let liveSessionSeq = 0;
 let playbackCtx: AudioContext | null = null;
 let nextPlayTime = 0;
@@ -358,6 +360,8 @@ async function startGeminiLive(opts: {
         channelCount: 1,
       });
       worklet.port.onmessage = (ev: MessageEvent<ArrayBuffer>) => {
+        // Zero-knowledge privacy gate: drop PCM frames locally when a sensitive OTP/phone/login field is active
+        if (liveMicMutedForPrivacy) return;
         if (seq !== liveSessionSeq || !liveWs || liveWs.readyState !== WebSocket.OPEN) return;
         if (!(ev.data instanceof ArrayBuffer)) return;
         liveWs.send(
@@ -427,11 +431,11 @@ async function startGeminiLive(opts: {
       if (sc.inputTranscription?.text) {
         emit({ kind: 'gemini_transcript_in', text: sc.inputTranscription.text });
       }
-      if (sc.outputTranscription?.text) {
+      if (!liveQuietMode && sc.outputTranscription?.text) {
         emit({ kind: 'gemini_transcript_out', text: sc.outputTranscription.text });
       }
       const parts = sc.modelTurn?.parts;
-      if (Array.isArray(parts)) {
+      if (!liveQuietMode && Array.isArray(parts)) {
         for (const p of parts) {
           if (p.inlineData?.data && (p.inlineData.mimeType ?? '').includes('audio/pcm')) {
             playPcm24k(p.inlineData.data);
@@ -482,6 +486,8 @@ function cleanupGeminiLive(): void {
     liveMicStream = null;
   }
   liveWs = null;
+  liveMicMutedForPrivacy = false;
+  liveQuietMode = false;
 }
 
 function stopGeminiLive(): void {
@@ -521,6 +527,15 @@ chrome.runtime.onMessage.addListener((msg: ExtMessage) => {
       break;
     case 'OFFSCREEN_STOP_GEMINI_LIVE':
       stopGeminiLive();
+      break;
+    case 'OFFSCREEN_SET_GEMINI_LIVE_MUTED':
+      liveMicMutedForPrivacy = Boolean(msg.muted);
+      break;
+    case 'OFFSCREEN_SET_QUIET_MODE':
+      liveQuietMode = Boolean(msg.quiet);
+      if (liveQuietMode) {
+        stopGeminiPlaybackQueue();
+      }
       break;
     case 'OFFSCREEN_GEMINI_SEND_FRAME':
       if (liveWs && liveWs.readyState === WebSocket.OPEN) {

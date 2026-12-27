@@ -43,6 +43,17 @@ const confAuth = $<HTMLInputElement>('confAuth');
 const confFile = $<HTMLInputElement>('confFile');
 const confExtNav = $<HTMLInputElement>('confExtNav');
 const maskPasswordsInput = $<HTMLInputElement>('maskPasswordsInput');
+const encryptSensitiveInput = $<HTMLInputElement>('encryptSensitiveInput');
+const autoPauseLiveSensitiveInput = $<HTMLInputElement>('autoPauseLiveSensitiveInput');
+const fallbackEnabledInput = $<HTMLInputElement>('fallbackEnabledInput');
+const fallbackModelsInput = $<HTMLInputElement>('fallbackModelsInput');
+const proxyEnabledInput = $<HTMLInputElement>('proxyEnabledInput');
+const proxyUrlInput = $<HTMLInputElement>('proxyUrlInput');
+const proxyTokenInput = $<HTMLInputElement>('proxyTokenInput');
+const enterpriseEnabledInput = $<HTMLInputElement>('enterpriseEnabledInput');
+const enterpriseConfirmWritesInput = $<HTMLInputElement>('enterpriseConfirmWritesInput');
+const enterpriseDisableCloudAudioInput = $<HTMLInputElement>('enterpriseDisableCloudAudioInput');
+const enterpriseAllowlistInput = $<HTMLTextAreaElement>('enterpriseAllowlistInput');
 const domOnlyModeInput = $<HTMLInputElement>('domOnlyModeInput');
 const pauseOverrideInput = $<HTMLInputElement>('pauseOverrideInput');
 const doubleEscInput = $<HTMLInputElement>('doubleEscInput');
@@ -185,6 +196,17 @@ function renderAll(): void {
   confFile.checked = settings.safety.confirmCategories.file_transfer;
   confExtNav.checked = settings.safety.confirmCategories.external_nav;
   maskPasswordsInput.checked = settings.safety.maskPasswords;
+  encryptSensitiveInput.checked = settings.safety.encryptSensitiveInputs;
+  autoPauseLiveSensitiveInput.checked = settings.safety.autoPauseLiveOnSensitive;
+  fallbackEnabledInput.checked = settings.tuning.fallbackEnabled;
+  fallbackModelsInput.value = settings.tuning.fallbackModels.join(', ');
+  proxyEnabledInput.checked = Boolean(settings.proxyConfig?.enabled);
+  proxyUrlInput.value = settings.proxyConfig?.endpointUrl ?? '';
+  proxyTokenInput.value = settings.proxyConfig?.authToken ?? '';
+  enterpriseEnabledInput.checked = Boolean(settings.enterprisePolicy?.enabled);
+  enterpriseConfirmWritesInput.checked = Boolean(settings.enterprisePolicy?.requireConfirmAllWrites);
+  enterpriseDisableCloudAudioInput.checked = Boolean(settings.enterprisePolicy?.disableCloudAudio);
+  enterpriseAllowlistInput.value = (settings.enterprisePolicy?.allowedDomains ?? []).join('\n');
   domOnlyModeInput.checked = settings.safety.domOnlyMode;
   pauseOverrideInput.checked = settings.safety.pauseOnUserOverride;
   doubleEscInput.checked = settings.safety.doubleEscKillSwitch;
@@ -367,6 +389,71 @@ function bindEvents(): void {
     settings.safety.maskPasswords = maskPasswordsInput.checked;
     scheduleSave();
   });
+  encryptSensitiveInput.addEventListener('change', () => {
+    settings.safety.encryptSensitiveInputs = encryptSensitiveInput.checked;
+    scheduleSave();
+  });
+  autoPauseLiveSensitiveInput.addEventListener('change', () => {
+    settings.safety.autoPauseLiveOnSensitive = autoPauseLiveSensitiveInput.checked;
+    scheduleSave();
+  });
+  fallbackEnabledInput.addEventListener('change', () => {
+    settings.tuning.fallbackEnabled = fallbackEnabledInput.checked;
+    scheduleSave();
+  });
+  fallbackModelsInput.addEventListener('input', () => {
+    settings.tuning.fallbackModels = fallbackModelsInput.value
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    scheduleSave();
+  });
+  proxyEnabledInput.addEventListener('change', () => {
+    settings.proxyConfig = {
+      enabled: proxyEnabledInput.checked,
+      endpointUrl: proxyUrlInput.value.trim(),
+      authToken: proxyTokenInput.value.trim(),
+      zeroDataRetention: true,
+    };
+    scheduleSave();
+  });
+  proxyUrlInput.addEventListener('input', () => {
+    settings.proxyConfig = {
+      enabled: proxyEnabledInput.checked,
+      endpointUrl: proxyUrlInput.value.trim(),
+      authToken: proxyTokenInput.value.trim(),
+      zeroDataRetention: true,
+    };
+    scheduleSave();
+  });
+  proxyTokenInput.addEventListener('input', () => {
+    settings.proxyConfig = {
+      enabled: proxyEnabledInput.checked,
+      endpointUrl: proxyUrlInput.value.trim(),
+      authToken: proxyTokenInput.value.trim(),
+      zeroDataRetention: true,
+    };
+    scheduleSave();
+  });
+  const syncEnterprise = () => {
+    settings.enterprisePolicy = {
+      enabled: enterpriseEnabledInput.checked,
+      orgName: settings.enterprisePolicy?.orgName ?? '',
+      allowedDomains: enterpriseAllowlistInput.value
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+      blockedDomains: settings.enterprisePolicy?.blockedDomains ?? [],
+      requireConfirmAllWrites: enterpriseConfirmWritesInput.checked,
+      disableCloudAudio: enterpriseDisableCloudAudioInput.checked,
+      enforceZeroKnowledgeVault: true,
+    };
+    scheduleSave();
+  };
+  enterpriseEnabledInput.addEventListener('change', syncEnterprise);
+  enterpriseConfirmWritesInput.addEventListener('change', syncEnterprise);
+  enterpriseDisableCloudAudioInput.addEventListener('change', syncEnterprise);
+  enterpriseAllowlistInput.addEventListener('input', syncEnterprise);
   domOnlyModeInput.addEventListener('change', () => {
     settings.safety.domOnlyMode = domOnlyModeInput.checked;
     scheduleSave();

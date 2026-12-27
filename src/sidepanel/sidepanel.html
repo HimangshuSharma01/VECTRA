@@ -13,19 +13,25 @@
           <div class="orb" id="headerOrb" data-status="idle"></div>
           <div>
             <div class="brand-name">VECTRA</div>
-            <div class="status-text" id="statusText">Ready</div>
+            <div class="status-text" id="statusText">Ready · Auto</div>
           </div>
         </div>
         <div class="header-actions">
+          <button class="mode-dot-btn" id="headerModeBtn" type="button" title="Mode indicator: D = Drive, G = Guide (click to toggle)">D</button>
           <button class="icon-btn" id="ttsToggleBtn" title="Toggle voice replies (chat only when muted)">
-            <svg id="ttsIconOn" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <svg id="ttsIconOn" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
             </svg>
-            <svg id="ttsIconOff" class="hidden" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <svg id="ttsIconOff" class="hidden" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>
             </svg>
           </button>
-          <button class="icon-btn" id="toggleOverlayBtn" title="Show/hide floating page capsule">
+          <button class="icon-btn" id="quietToggleBtn" type="button" title='Quiet mode — stay silent until you say "Hey Vectra"'>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+            </svg>
+          </button>
+          <button class="icon-btn" id="toggleOverlayBtn" title="Switch to floating AssistiveTouch / Notch">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
               <rect x="3" y="4" width="18" height="7" rx="3.5"/><path d="M5 17h14"/>
             </svg>
@@ -49,13 +55,72 @@
       </header>
 
       <div class="toolbar">
-        <div class="mode-switch" role="group" aria-label="Execution mode">
-          <button class="mode-btn active" id="driveModeBtn">Drive</button>
-          <button class="mode-btn guide" id="guideModeBtn">Guide</button>
-        </div>
-        <button class="wake-pill" id="wakeToggleBtn" title='Wake word: say "Hey Vectra" or "Hi Vectra" to open and record one command'>Wake</button>
+        <button
+          class="action-pill"
+          id="actionLiveBtn"
+          type="button"
+          title="Action Live: real-time Camera Lens recognition, Gemini Live voice & translation"
+        >
+          <span class="action-dot"></span>
+          <span>Action</span>
+        </button>
+        <button
+          class="workflows-pill"
+          id="workflowsBtn"
+          type="button"
+          title="Open Workflows, Tokens Saved & Audit Log"
+        >
+          <span>Workflows</span>
+          <span class="wf-count hidden" id="workflowsCount">0</span>
+        </button>
         <select class="provider-select" id="providerSelect" title="Active AI provider"></select>
       </div>
+
+      <!-- Action Live hub: real-time Gemini Live Camera Lens + Live Translation -->
+      <section class="action-live-card hidden" id="actionLiveCard">
+        <div class="action-live-head">
+          <span class="action-live-badge" id="actionLiveBadge">ACTION LIVE · CAMERA + VOICE</span>
+          <button class="text-btn" id="actionEndBtn" type="button">End</button>
+        </div>
+        <div class="action-video-wrap" id="actionVideoWrap">
+          <video id="actionVideo" autoplay playsinline muted></video>
+          <div class="action-video-fallback hidden" id="actionVideoFallback">Camera unavailable — Action voice + screen active</div>
+        </div>
+        <div class="action-live-controls">
+          <button class="mini-pill active" id="actionCamToggleBtn" type="button" title="Switch between real-time camera Lens and webpage screen">Camera</button>
+          <button class="mini-pill" id="actionSnapBtn" type="button" title="Snap current frame and identify in chat">Snap Lens</button>
+          <select class="lang-select" id="translateLangSelect" title="Live translation target language">
+            <option value="off">Translate: Off</option>
+            <option value="English">To English</option>
+            <option value="Hindi">To Hindi</option>
+            <option value="Spanish">To Spanish</option>
+            <option value="French">To French</option>
+            <option value="German">To German</option>
+            <option value="Japanese">To Japanese</option>
+            <option value="Chinese">To Chinese</option>
+            <option value="Korean">To Korean</option>
+            <option value="Arabic">To Arabic</option>
+          </select>
+        </div>
+      </section>
+
+      <!-- Compact modal for taking a Lens photo or shooting a short video (<= 12s) -->
+      <section class="capture-card hidden" id="captureCard">
+        <div class="action-live-head">
+          <span class="action-live-badge" id="captureTitle">Take Photo (Lens)</span>
+          <button class="text-btn" id="captureCloseBtn" type="button">Close</button>
+        </div>
+        <div class="action-video-wrap">
+          <video id="captureVideo" autoplay playsinline muted></video>
+        </div>
+        <div class="action-live-controls">
+          <button class="mini-cta" id="captureShutterBtn" type="button">Capture Photo</button>
+          <span class="capture-timer hidden" id="captureTimer">0s / 12s</span>
+        </div>
+      </section>
+
+      <!-- Prominent Workflows & Tokens Drawer -->
+      <div class="scorecard hidden" id="scorecard"></div>
 
       <div class="key-banner hidden" id="keyBanner">
         <span id="keyBannerText">Add an API key (or pick local Ollama) to start.</span>
@@ -99,24 +164,37 @@
       <main class="timeline" id="timeline">
         <div class="empty-state" id="emptyState">
           <div class="empty-orb"></div>
-          <h2>Talk or type to control this tab</h2>
+          <h2>VECTRA — One Smart Mode</h2>
           <p>
-            <strong>Drive</strong> clicks, types, scrolls, and navigates for you.<br />
-            <strong>Guide</strong> points with arrows, highlights, and notes without clicking.
+            Acts, guides, reads docs, recognizes products live with <strong>Action</strong>, and translates speech in real time.
           </p>
           <div class="chips" id="quickChips">
-            <button class="chip" data-mode="guide" data-prompt="Guide me through the main controls on this page using highlights and step numbers.">Guide me around this page</button>
-            <button class="chip" data-mode="drive" data-prompt="Summarize what is visible on this page and point out the most important button.">Summarize this page</button>
-            <button class="chip" data-mode="drive" data-prompt="Find the search bar and wait for what I want to search.">Find the search bar</button>
-            <button class="chip" data-mode="drive" data-prompt="Scroll down slowly and tell me what sections are on this page.">Scan page sections</button>
+            <button class="chip" data-prompt="Guide me through the main controls on this page using highlights and step numbers.">Guide me around this page</button>
+            <button class="chip" data-prompt="Open YouTube, Gmail, and GitHub simultaneously.">Open 3 tabs at once</button>
+            <button class="chip" data-prompt="Split this tab side-by-side with YouTube.">Split tab side-by-side</button>
+            <button class="chip" data-prompt="Summarize what is visible on this page and point out the most important button.">Summarize this page</button>
           </div>
-          <div class="shortcut-hint">Tap mic: Live voice · Hold mic: Single command · Double-tap <kbd>Esc</kbd> to stop</div>
+          <div class="shortcut-hint">Say "don't talk until I say Hey Vectra" to stay quiet · Double-tap <kbd>Esc</kbd> to stop</div>
         </div>
       </main>
 
       <footer class="composer">
         <div class="interim-bar hidden" id="interimBar"></div>
+        <div class="attach-strip hidden" id="attachStrip"></div>
+        <div class="attach-menu hidden" id="attachMenu">
+          <button type="button" class="attach-item" id="menuUploadBtn">Upload file, PDF, or image</button>
+          <button type="button" class="attach-item" id="menuPhotoBtn">Take photo (Lens)</button>
+          <button type="button" class="attach-item" id="menuVideoBtn">Shoot short video (12s)</button>
+        </div>
+        <input
+          id="attachFileInput"
+          type="file"
+          class="hidden"
+          accept="image/*,.pdf,.txt,.md,.csv,.json,.js,.ts,.py,.java,.html,.css"
+          multiple
+        />
         <form class="composer-row" id="promptForm">
+          <button class="plus-btn" type="button" id="attachPlusBtn" title="Attach file, take photo, or record video">+</button>
           <button class="mic-btn" type="button" id="micBtn" title="Tap: Live voice · Hold: Single command (Alt+Shift+Space)">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
               <rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 17v4"/>
@@ -125,7 +203,7 @@
           <textarea
             id="promptInput"
             rows="1"
-            placeholder="Tell VECTRA what to do or show..."
+            placeholder="Ask, drop a file, or tap Action..."
           ></textarea>
           <button class="stop-btn hidden" type="button" id="stopBtn" title="Stop agent (Esc×2)">Stop</button>
           <button class="send-btn" type="submit" id="sendBtn" title="Send command">
@@ -134,11 +212,10 @@
             </svg>
           </button>
         </form>
-        <div class="scorecard hidden" id="scorecard"></div>
         <div class="footer-meta">
-          <span id="modelMeta">openai · gpt-4o-mini</span>
+          <span id="modelMeta">Gemini · flash-lite</span>
           <button class="text-btn hidden" id="clearAnnBtn">Clear guides</button>
-          <button class="privacy-pill" id="privacyPill" type="button" title="Click to toggle verification scorecard & trace export">Protected</button>
+          <button class="privacy-pill" id="privacyPill" type="button" title="Open Workflows, Tokens & Audit">Tokens &amp; Audit</button>
         </div>
       </footer>
     </div>

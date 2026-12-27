@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { inferAgentModeFromPrompt, inferStepMode } from '../src/shared/mode-router';
+import {
+  inferAgentModeFromPrompt,
+  inferStepMode,
+  resolvePureModeSwitchIntent,
+} from '../src/shared/mode-router';
 import { decomposeGoalIntoSteps, formatPlanForPrompt } from '../src/shared/planner';
 import { validateAction } from '../src/shared/protocol';
 
@@ -116,6 +120,16 @@ test('canvas manipulation and "No you do it" switch Guide -> Drive instead of tr
   assert.equal(inferAgentModeFromPrompt('Drag the top circle below End Goal'), 'drive');
   assert.equal(inferAgentModeFromPrompt('Switch to drive mode'), 'drive');
   assert.equal(inferAgentModeFromPrompt('Switch to guide mode'), 'guide');
+  assert.equal(inferAgentModeFromPrompt('Switch from drive to guide'), 'guide');
+  assert.equal(inferAgentModeFromPrompt('Switch from guide to drive'), 'drive');
+  assert.equal(inferAgentModeFromPrompt('Switch yourself to the guide mode'), 'guide');
+  assert.equal(inferAgentModeFromPrompt('Switch back to drive'), 'drive');
+  assert.equal(inferAgentModeFromPrompt('Change to guide'), 'guide');
+  assert.equal(inferAgentModeFromPrompt('Turn on drive mode'), 'drive');
+  assert.equal(resolvePureModeSwitchIntent('Switch from drive to guide'), 'guide');
+  assert.equal(resolvePureModeSwitchIntent('Switch from guide to drive'), 'drive');
+  assert.equal(resolvePureModeSwitchIntent('Hey Vectra, guide mode please'), 'guide');
+  assert.equal(resolvePureModeSwitchIntent('Switch to drive and open YouTube'), null);
   assert.equal(inferAgentModeFromPrompt('Circle the play button'), 'guide');
   assert.equal(inferAgentModeFromPrompt("Please circle where 'India' is written"), 'guide');
 });
