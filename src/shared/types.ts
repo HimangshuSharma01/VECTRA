@@ -221,7 +221,7 @@ export type AgentAction =
     }
   | {
       type: 'zoom';
-      direction?: 'in' | 'out' | 'reset';
+      direction?: 'in' | 'out' | 'reset' | 'fit' | 'selection';
       factor?: number;
       reason?: string;
     }
@@ -268,6 +268,7 @@ export type AgentAction =
   | { type: 'draw_diagram'; title?: string; svg: string; paste?: boolean }
   | { type: 'copy_image'; id?: number; label?: string; x?: number; y?: number; reason?: string }
   | { type: 'paste_image'; reason?: string }
+  | { type: 'attach_file'; name?: string; reason?: string }
   | { type: 'wait'; ms?: number; reason?: string }
   | {
       type: 'highlight';
@@ -386,6 +387,18 @@ export interface HumanHandoffState {
   targetId?: number;
 }
 
+export interface LiveCaptionState {
+  lang: string;
+  source: string;
+  translated: string;
+  status: 'listening' | 'translating' | 'ready' | 'error';
+  updatedAt: number;
+}
+
+import type { GestureBinding, GestureKind } from './gesture-control';
+import type { PersonalMemory } from './personal-memory';
+import type { VectraSkill } from './skills';
+
 export interface SessionState {
   status: AgentStatus;
   mode: AgentMode;
@@ -401,6 +414,7 @@ export interface SessionState {
   overlayVisible: boolean;
   lastError: string | null;
   isVoiceActive: boolean;
+  liveReconnecting?: boolean;
   isSpeaking: boolean;
   ttsEnabled: boolean;
   annotationsCount: number;
@@ -427,8 +441,26 @@ export interface SessionState {
   dockAnchor?: DockAnchor | null;
   quietMode?: boolean;
   translateLang?: string;
+  liveCaption?: LiveCaptionState | null;
+  pendingActionLiveOpen?: { translateLang?: string; requestedAt: number } | null;
+  actionLiveOpen?: boolean;
   actionLiveActive?: boolean;
   actionCameraActive?: boolean;
+  queuedAttachmentNames?: string[];
+  attachmentsClearedAt?: number;
+  personalMemory?: PersonalMemory;
+  downgradedModelNote?: string | null;
+  controlModeEnabled?: boolean;
+  gestureBindings?: GestureBinding[];
+  lastGestureLabel?: string | null;
+  activeTabTitle?: string;
+  activeTabFaviconUrl?: string;
+  shareTabContext?: boolean;
+  /** Chrome tab IDs shielded from VECTRA automation, screenshots, and voice commands. */
+  restrictedTabIds?: number[];
+  /** True when the tab displaying this state snapshot is currently shielded/protected. */
+  activeTabProtected?: boolean;
+  skills?: VectraSkill[];
 }
 
 export interface MediaAttachment {
@@ -493,10 +525,36 @@ export type ExtMessage =
   | { type: 'VECTRA_RUN_MACRO'; id: string }
   | { type: 'VECTRA_DELETE_MACRO'; id: string }
   | { type: 'VECTRA_VERIFY_AUDIT' }
+  | { type: 'VECTRA_ADD_SPELLING'; wrong: string; right: string }
+  | { type: 'VECTRA_DELETE_SPELLING'; wrong: string }
+  | { type: 'VECTRA_ADD_SITE_NOTE'; host: string; note: string }
+  | { type: 'VECTRA_DELETE_SITE_NOTE'; id: string }
+  | { type: 'VECTRA_SET_CONTROL_MODE'; enabled: boolean }
+  | {
+      type: 'VECTRA_ADD_GESTURE_BINDING';
+      gesture: GestureKind;
+      targetKind: 'action' | 'workflow' | 'task';
+      targetId: string;
+      label: string;
+      taskPrompt?: string;
+    }
+  | { type: 'VECTRA_REMOVE_GESTURE_BINDING'; id: string }
+  | { type: 'VECTRA_TEST_GESTURE'; gesture: GestureKind }
+  | { type: 'VECTRA_SET_SHARE_TAB_CONTEXT'; enabled: boolean }
+  | { type: 'VECTRA_TOGGLE_TAB_SHIELD'; tabId?: number; restricted?: boolean }
+  | { type: 'VECTRA_ADD_SKILL'; rawText: string; filename?: string }
+  | { type: 'VECTRA_TOGGLE_SKILL'; id: string; enabled: boolean }
+  | { type: 'VECTRA_DELETE_SKILL'; id: string }
   | { type: 'VECTRA_SET_QUIET_MODE'; quiet: boolean }
   | { type: 'VECTRA_SET_TRANSLATE_LANG'; lang: string }
   | { type: 'VECTRA_ACTION_CAMERA_ACTIVE'; active: boolean }
   | { type: 'VECTRA_ACTION_CAMERA_FRAME'; jpegBase64: string }
+  | { type: 'VECTRA_SET_ACTION_LIVE_OPEN'; open: boolean; translateLang?: string; startCamera?: boolean }
+  | { type: 'VECTRA_GLOBAL_CAMERA_SET'; active: boolean }
+  | { type: 'VECTRA_GLOBAL_CAMERA_SNAP'; prompt?: string; attachOnly?: boolean }
+  | { type: 'VECTRA_GLOBAL_CAMERA_VIDEO_START' }
+  | { type: 'VECTRA_GLOBAL_CAMERA_VIDEO_STOP' }
+  | { type: 'VECTRA_SYNC_ATTACHMENTS'; attachments: MediaAttachment[] }
   | { type: 'VECTRA_CONFIRM_RESPONSE'; confirmId: string; decision: 'allow' | 'deny' | 'stop' }
   | { type: 'VECTRA_SET_PROVIDER'; provider: ProviderId; model?: string }
   | { type: 'VECTRA_TEST_CONNECTION'; provider: ProviderId; config: ProviderConfig }
@@ -516,15 +574,30 @@ export type ExtMessage =
   | { type: 'CONTENT_STATE_SYNC'; state: SessionState; settings?: Partial<VectraSettings> }
   | { type: 'CONTENT_SET_OVERLAY'; visible: boolean }
   | { type: 'CONTENT_FOCUS_INPUT' }
+  | { type: 'CONTENT_TOGGLE_MINI_CHAT' }
   | { type: 'CONTENT_SNAPSHOT'; showMarks: boolean; maskPasswords: boolean; customSelectors: string[] }
+  | { type: 'CONTENT_EXTRACT_MEDIA_CONTEXT' }
   | { type: 'CONTENT_MASK_SENSITIVE'; maskPasswords: boolean; customSelectors: string[]; showMarks: boolean }
   | { type: 'CONTENT_UNMASK_SENSITIVE' }
   | { type: 'CONTENT_EXEC_ACTION'; action: AgentAction; mode: AgentMode }
   | { type: 'CONTENT_CLEAR_ANNOTATIONS' }
   | { type: 'CONTENT_FIND_IMAGE_URL'; id?: number; label?: string; x?: number; y?: number }
   | { type: 'CONTENT_PASTE_IMAGE'; dataUrl: string; filename: string; svg?: string; copyOnly?: boolean }
+  | { type: 'CONTENT_ATTACH_FILE'; attachments: MediaAttachment[] }
   | { type: 'CONTENT_VOICE_CONTROL'; command: 'start' | 'stop' }
   | { type: 'SIDEPANEL_VOICE_CONTROL'; command: 'start' | 'stop' }
+  | { type: 'SIDEPANEL_ACTION_CONTROL'; command: 'open' | 'close'; translateLang?: string }
+  | { type: 'CONTENT_ACTION_CONTROL'; command: 'open' | 'close'; translateLang?: string }
+  | { type: 'CONTENT_CAMERA_FRAME'; dataUrl: string }
+  | {
+      type: 'CONTENT_CAMERA_CAPTURED';
+      kind: 'image' | 'video';
+      dataUrl?: string;
+      frames?: string[];
+      name: string;
+      mimeType: string;
+      error?: string;
+    }
   | { type: 'CONTENT_TOAST'; text: string; tone?: 'info' | 'warn' | 'error' | 'ok' }
   // Offscreen relay
   | {
@@ -546,6 +619,8 @@ export type ExtMessage =
   | { type: 'OFFSCREEN_STOP_GEMINI_LIVE' }
   | { type: 'OFFSCREEN_SET_GEMINI_LIVE_MUTED'; muted: boolean }
   | { type: 'OFFSCREEN_SET_QUIET_MODE'; quiet: boolean }
+  | { type: 'OFFSCREEN_SET_TRANSLATE_LANG'; lang: string }
+  | { type: 'OFFSCREEN_SET_CONTROL_MODE'; enabled: boolean }
   | { type: 'OFFSCREEN_GEMINI_SEND_TEXT'; text: string }
   | { type: 'OFFSCREEN_GEMINI_SEND_FRAME'; jpegBase64: string }
   | {
@@ -563,6 +638,9 @@ export type ExtMessage =
       voice: string;
     }
   | { type: 'OFFSCREEN_STOP_AUDIO' }
+  | { type: 'OFFSCREEN_START_CAMERA' }
+  | { type: 'OFFSCREEN_STOP_CAMERA' }
+  | { type: 'OFFSCREEN_CAMERA_SNAP'; prompt?: string; attachOnly?: boolean }
   | { type: 'OFFSCREEN_EVENT'; event: OffscreenEvent };
 
 export type OffscreenEvent =
@@ -580,4 +658,11 @@ export type OffscreenEvent =
   | { kind: 'gemini_interrupted' }
   | { kind: 'gemini_action'; raw: string }
   | { kind: 'gemini_tool_call'; id: string; name: string; args: Record<string, unknown> }
-  | { kind: 'gemini_error'; error: string };
+  | { kind: 'gemini_error'; error: string }
+  | { kind: 'camera_started' }
+  | { kind: 'camera_stopped' }
+  | { kind: 'camera_frame'; dataUrl: string }
+  | { kind: 'camera_snap'; dataUrl: string; prompt?: string; attachOnly?: boolean }
+  | { kind: 'camera_error'; error: string; needsPermission?: boolean }
+  | { kind: 'local_gesture'; gesture: GestureKind; confidence: number; latencyMs: number }
+  | { kind: 'local_gesture_status'; available: boolean; reason?: string };

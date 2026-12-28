@@ -6,6 +6,10 @@ export const LIVE_DIRECT_TOOLS = new Set([
   'press_key',
   'split_screen',
   'clear_annotations',
+  'set_action_mode',
+  'set_translate_language',
+  'set_control_mode',
+  'bind_gesture',
 ]);
 
 export type LiveToolRoute =

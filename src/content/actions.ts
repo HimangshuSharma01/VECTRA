@@ -1,3 +1,8 @@
+import {
+  firstMeaningfulCodeSnippet,
+  isCodeSnippetOrIntent,
+  normalizeCodeForVerify,
+} from '../shared/coding';
 import { buildExcalidrawClipboardPayload } from '../shared/excalidraw';
 import {
   detectHostOsFromHint,
@@ -21,7 +26,7 @@ import {
   normalizeTextForMatch,
   scoreVisualTextCandidate,
 } from '../shared/visual-target';
-import type { ActionExecResult, AgentAction, ElementRect } from '../shared/types';
+import type { ActionExecResult, AgentAction, ElementRect, MediaAttachment } from '../shared/types';
 import { visualGuide } from './cursor';
 import { resolveTargetElement } from './dom';
 
@@ -103,14 +108,7 @@ function isSearchInput(el: Element | null): boolean {
 }
 
 function isCodeIntent(text?: string, reason?: string): boolean {
-  if (reason && /\b(code|editor|ide|solution|script|python|java|cpp|c\+\+|javascript|typescript|program|function|class|snippet)\b/i.test(reason)) {
-    return true;
-  }
-  if (!text) return false;
-  if (text.includes('\n') && /(def |class |import |from |return |function |const |let |#include|public\s+static|System\.out|console\.log|print\(|for\s+\w+\s+in|if\s*\(|while\s*\()/.test(text)) {
-    return true;
-  }
-  return /\b(class\s+\w+:|def\s+\w+\(|from\s+\w+\s+import|import\s+\w+|#include\s*<|public\s+class\s+\w+)/.test(text);
+  return isCodeSnippetOrIntent(text, reason, location.href);
 }
 
 function findCodeEditorContainer(hintEl?: Element | null): HTMLElement | null {
@@ -217,7 +215,7 @@ async function insertIntoCodeEditor(
 
   // Ace, Monaco, and CodeMirror handle synthetic paste events cleanly while preserving newlines/indentation
   let inserted = false;
-  const snippet = text.trim().split('\n')[0]?.trim().slice(0, 20) ?? '';
+  const snippet = firstMeaningfulCodeSnippet(text, 22);
   try {
     const dt = new DataTransfer();
     dt.setData('text/plain', text);
@@ -228,8 +226,10 @@ async function insertIntoCodeEditor(
     });
     markAgentAction();
     input.dispatchEvent(pasteEvt);
-    await new Promise((r) => setTimeout(r, 120));
-    const afterText = (container.innerText ?? '') + (input instanceof HTMLTextAreaElement ? input.value : '');
+    await new Promise((r) => setTimeout(r, 140));
+    const afterText = normalizeCodeForVerify(
+      (container.innerText ?? '') + (input instanceof HTMLTextAreaElement ? input.value : '')
+    );
     if (snippet && afterText.includes(snippet)) inserted = true;
   } catch {
     // fall through to execCommand
@@ -240,8 +240,10 @@ async function insertIntoCodeEditor(
       markAgentAction();
       input.focus({ preventScroll: true });
       document.execCommand?.('insertText', false, text);
-      await new Promise((r) => setTimeout(r, 100));
-      const afterText = (container.innerText ?? '') + (input instanceof HTMLTextAreaElement ? input.value : '');
+      await new Promise((r) => setTimeout(r, 120));
+      const afterText = normalizeCodeForVerify(
+        (container.innerText ?? '') + (input instanceof HTMLTextAreaElement ? input.value : '')
+      );
       if (!snippet || afterText.includes(snippet)) inserted = true;
     } catch {
       // ignore
@@ -404,6 +406,96 @@ function summarizeEl(el: Element | null): string {
   return text.slice(0, 60) || el.tagName.toLowerCase();
 }
 
+const VIDEO_FS_STYLE_ID = 'vectra-video-fs-style';
+let videoFsEscWired = false;
+
+function getFullscreenVideoHost(): HTMLElement | null {
+  const yt = document.querySelector<HTMLElement>('#movie_player, .html5-video-player');
+  if (yt) return yt;
+  const videos = Array.from(document.querySelectorAll<HTMLVideoElement>('video'))
+    .filter((v) => {
+      const r = v.getBoundingClientRect();
+      return r.width >= 180 && r.height >= 100;
+    })
+    .sort((a, b) => {
+      const ra = a.getBoundingClientRect();
+      const rb = b.getBoundingClientRect();
+      return rb.width * rb.height - ra.width * ra.height;
+    });
+  const best = videos[0];
+  if (!best) return null;
+  return (best.closest('[data-a-target="video-player"], .video-player, .vp-video-wrapper') as HTMLElement | null) ?? best;
+}
+
+function exitVideoViewportFullscreen(): boolean {
+  const hadStyle = Boolean(document.getElementById(VIDEO_FS_STYLE_ID));
+  document.getElementById(VIDEO_FS_STYLE_ID)?.remove();
+  document.querySelectorAll('[data-vectra-video-fs]').forEach((el) => {
+    el.removeAttribute('data-vectra-video-fs');
+  });
+  return hadStyle;
+}
+
+function setVideoViewportFullscreen(mode: 'enter' | 'exit' | 'toggle'): {
+  ok: boolean;
+  active: boolean;
+  message: string;
+} {
+  const currentlyActive = Boolean(document.getElementById(VIDEO_FS_STYLE_ID));
+  const wantEnter = mode === 'enter' ? true : mode === 'exit' ? false : !currentlyActive;
+  if (!wantEnter) {
+    exitVideoViewportFullscreen();
+    return { ok: true, active: false, message: 'Exited video full screen (vectra-fs:off)' };
+  }
+  const host = getFullscreenVideoHost();
+  if (!host) {
+    return { ok: false, active: false, message: 'No video player found on this page.' };
+  }
+  exitVideoViewportFullscreen();
+  host.setAttribute('data-vectra-video-fs', '1');
+  const style = document.createElement('style');
+  style.id = VIDEO_FS_STYLE_ID;
+  style.textContent = `
+    html, body { overflow: hidden !important; }
+    ytd-masthead, #masthead-container, #secondary, #below, tp-yt-app-drawer, #guide { display: none !important; }
+    [data-vectra-video-fs="1"] {
+      position: fixed !important;
+      inset: 0 !important;
+      width: 100vw !important;
+      height: 100vh !important;
+      max-width: none !important;
+      max-height: none !important;
+      margin: 0 !important;
+      padding: 0 !important;
+      z-index: 2147483640 !important;
+      background: #000000 !important;
+    }
+    [data-vectra-video-fs="1"] .html5-video-container,
+    [data-vectra-video-fs="1"] video,
+    video[data-vectra-video-fs="1"] {
+      width: 100vw !important;
+      height: 100vh !important;
+      left: 0 !important;
+      top: 0 !important;
+      object-fit: contain !important;
+    }
+  `;
+  document.documentElement.appendChild(style);
+  if (!videoFsEscWired) {
+    videoFsEscWired = true;
+    window.addEventListener(
+      'keydown',
+      (ev) => {
+        if (ev.isTrusted && ev.key === 'Escape' && document.getElementById(VIDEO_FS_STYLE_ID)) {
+          exitVideoViewportFullscreen();
+        }
+      },
+      true
+    );
+  }
+  return { ok: true, active: true, message: 'Entered video full screen (vectra-fs:on)' };
+}
+
 export async function executeContentAction(action: AgentAction): Promise<ActionExecResult> {
   markAgentAction();
 
@@ -413,6 +505,11 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
       const target = resolveTargetElement(action);
       if (!target.point) {
         return { ok: false, message: `Could not locate target for ${action.type}` };
+      }
+      // Synthetic clicks on YouTube's fullscreen button are blocked by Chrome's user-gesture rule.
+      if (target.element?.closest('.ytp-fullscreen-button')) {
+        const fsRes = setVideoViewportFullscreen('toggle');
+        return { ok: fsRes.ok, message: fsRes.message };
       }
       if (target.element) {
         const preRect = target.element.getBoundingClientRect();
@@ -684,19 +781,51 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
         );
       }
 
-      let el = (target.element ?? document.activeElement) as HTMLElement | null;
+      const rawTargetEl = (target.element ?? document.activeElement) as HTMLElement | null;
+      let el: HTMLElement | null = rawTargetEl;
       if (!isEditableElement(el)) {
-        // On Excalidraw, if the model clicked Text -> Canvas and then called "type" on <canvas>/<button>,
-        // route the text straight into the open wysiwyg textarea instead of failing!
-        const excaliTa = document.querySelector<HTMLTextAreaElement>('textarea.excalidraw-wysiwyg');
+        // On Excalidraw, route text into the open wysiwyg textarea — OR deterministically select Text tool,
+        // click the canvas, wait for textarea.excalidraw-wysiwyg, type, and commit so "write 'two'" never fails on a <button>!
+        const excaliCanvas = document.querySelector<HTMLCanvasElement>('canvas.excalidraw__canvas');
+        const excaliTa = document.querySelector<HTMLTextAreaElement>(
+          'textarea.excalidraw-wysiwyg, .excalidraw-textEditorContainer textarea'
+        );
         if (excaliTa) {
           el = excaliTa;
-        } else {
-          // Smart recovery: find the matching input, refusing to hijack search bars for code
-          const recovered = findEditableFallback(el, action.reason, action.text);
-          if (recovered) {
-            el = recovered;
+        } else if (
+          excaliCanvas &&
+          !wantsCode &&
+          !rawTargetEl?.closest('.Modal, [role="dialog"]') &&
+          (!rawTargetEl ||
+            rawTargetEl === document.body ||
+            rawTargetEl === document.documentElement ||
+            rawTargetEl.tagName === 'CANVAS' ||
+            (rawTargetEl.tagName === 'BUTTON' &&
+              (/text/i.test(
+                `${rawTargetEl.getAttribute('aria-label') ?? ''} ${rawTargetEl.getAttribute('title') ?? ''} ${rawTargetEl.textContent ?? ''}`
+              ) ||
+                Boolean(rawTargetEl.closest('.App-toolbar, .layer-ui__wrapper')))))
+        ) {
+          const cRect = excaliCanvas.getBoundingClientRect();
+          const cx = Math.round(cRect.left + cRect.width * 0.5);
+          const cy = Math.round(cRect.top + cRect.height * 0.45);
+          await selectCanvasTool('text');
+          let placed = await typeCanvasLabel(excaliCanvas, cx, cy, action.text, true);
+          if (!placed) {
+            await selectCanvasTool('selection');
+            placed = await typeCanvasLabel(excaliCanvas, cx, cy, action.text, false);
           }
+          if (placed) {
+            return {
+              ok: true,
+              message: `Typed "${action.text.slice(0, 60)}" onto Excalidraw canvas`,
+            };
+          }
+        }
+        // Smart recovery: find the matching input, refusing to hijack search bars for code
+        const recovered = findEditableFallback(rawTargetEl, action.reason, action.text);
+        if (recovered) {
+          el = recovered;
         }
       }
       if (!el) {
@@ -790,6 +919,17 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
         }
 
         let enterNote = '';
+        if (el.matches('textarea.excalidraw-wysiwyg, .excalidraw-textEditorContainer textarea')) {
+          await new Promise((r) => setTimeout(r, 60));
+          markAgentAction();
+          dispatchKeyCombo(el, 'Escape');
+          el.blur();
+          return {
+            ok: true,
+            message: `Typed "${action.text.slice(0, 40)}" onto Excalidraw canvas`,
+          };
+        }
+
         if (action.pressEnter) {
           await new Promise((r) => setTimeout(r, 60));
           markAgentAction();
@@ -1228,6 +1368,15 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
       return { ok: false, message: `Could not scroll ${action.direction} — no scrollable region moved.` };
     }
 
+    case 'zoom': {
+      const excaliCanvas = document.querySelector<HTMLCanvasElement>('canvas.excalidraw__canvas');
+      if (!excaliCanvas) {
+        return { ok: false, message: 'No Excalidraw canvas on this page.' };
+      }
+      const dir = action.direction ?? 'fit';
+      return await controlExcalidrawCanvasView(excaliCanvas, dir);
+    }
+
     case 'press': {
       const target = (document.activeElement as Element | null) ?? document.body;
       const hostOs = detectHostOsFromHint(
@@ -1619,10 +1768,27 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
         }
       }
 
+      // Synthetic 'f' cannot invoke Chrome's requestFullscreen() (requires trusted user gesture).
+      // Expand the video player edge-to-edge via fixed CSS and signal background to toggle window fullscreen!
+      if (
+        noMods &&
+        lowerKey === 'f' &&
+        !isEditableElement(target) &&
+        !target.closest('.monaco-editor, .ace_editor, .CodeMirror, .cm-editor')
+      ) {
+        const fsRes = setVideoViewportFullscreen('toggle');
+        if (fsRes.ok) {
+          return { ok: true, message: fsRes.message };
+        }
+      }
+
       // Untrusted synthetic Escape does NOT exit browser fullscreen or navigate back in Chrome.
       // Handle fullscreen exit and visible modal/lightbox dismissal directly, and return honest
       // guidance when nothing closed so the agent uses go_back instead of claiming Escape worked!
       if (noMods && normKey === 'Escape') {
+        if (exitVideoViewportFullscreen()) {
+          return { ok: true, message: 'Exited video full screen (vectra-fs:off)' };
+        }
         const hadFullscreen = Boolean(document.fullscreenElement);
         const visibleCenteredModals = Array.from(
           document.querySelectorAll<HTMLElement>('[aria-modal="true"], [role="dialog"]')
@@ -1722,6 +1888,18 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
     }
 
     case 'highlight': {
+      // 0a. Respect explicit region boxes FIRST (e.g. inside a YouTube livestream/video frame where HUD
+      //     counters like "1" elimination have NO DOM text — never let findVisibleTextRects("1") hijack it!)
+      const hasExplicitRegion =
+        action.id === undefined &&
+        action.x !== undefined &&
+        action.y !== undefined &&
+        (action.width !== undefined || action.height !== undefined);
+      if (hasExplicitRegion) {
+        const rect = normalizedBoxToRect(action.x!, action.y!, action.width, action.height);
+        visualGuide.highlight(rect, action);
+        return { ok: true, message: `Highlighted ${action.label || 'region'}` };
+      }
       // 1. Exact or split-node visible DOM text match (works on headings, footers, metrics, etc.)
       const cleanLabel = (action.label ?? '')
         .replace(/^(?:found|here|target|located)\s*:\s*/i, '')
@@ -1759,17 +1937,6 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
           visualGuide.highlight(exact, action);
           return { ok: true, message: `Highlighted "${cleanLabel}"` };
         }
-      }
-      // 2. Respect explicit region boxes (e.g. inside a YouTube video/maze/canvas)
-      const hasExplicitRegion =
-        action.id === undefined &&
-        action.x !== undefined &&
-        action.y !== undefined &&
-        (action.width !== undefined || action.height !== undefined);
-      if (hasExplicitRegion) {
-        const rect = normalizedBoxToRect(action.x!, action.y!, action.width, action.height);
-        visualGuide.highlight(rect, action);
-        return { ok: true, message: `Highlighted ${action.label || 'region'}` };
       }
       // 3. Resolve interactive element by id / label / coords
       const resolved = resolveTargetElement({
@@ -1825,6 +1992,21 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
     }
 
     case 'arrow': {
+      // 0a. If explicit coordinates fall directly over a <video> frame (e.g. pointing at a game HUD / elimination counter),
+      //     anchor the arrow directly on that video coordinate instead of snapping to DOM text outside the player!
+      if (action.id === undefined && action.x !== undefined && action.y !== undefined) {
+        const px = Math.max(0, Math.min(window.innerWidth - 1, (action.x / 1000) * window.innerWidth));
+        const py = Math.max(0, Math.min(window.innerHeight - 1, (action.y / 1000) * window.innerHeight));
+        const overVideo = Array.from(document.querySelectorAll<HTMLVideoElement>('video')).some((v) => {
+          const r = v.getBoundingClientRect();
+          return r.width >= 180 && r.height >= 100 && px >= r.left && px <= r.right && py >= r.top && py <= r.bottom;
+        });
+        if (overVideo) {
+          const rect = normalizedBoxToRect(action.x, action.y, 44, 44);
+          visualGuide.arrow(rect, action);
+          return { ok: true, message: `Pointed arrow to ${action.label || 'video region'}` };
+        }
+      }
       const cleanLabel = (action.label ?? '')
         .replace(/^(?:found|here|target|located)\s*:\s*/i, '')
         .replace(/^["']|["']$/g, '')
@@ -2197,6 +2379,7 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
       if (isExcalidraw) {
         try {
           await exitCanvasTextEditor();
+          await prepareExcalidrawCanvasCenter(canvas);
           const payload = buildExcalidrawClipboardPayload(
             action.shapes,
             window.innerWidth,
@@ -2213,14 +2396,15 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
             markAgentAction();
             canvas.focus?.({ preventScroll: true });
             canvas.dispatchEvent(pasteEvt);
-            await new Promise((r) => setTimeout(r, 170));
+            await new Promise((r) => setTimeout(r, 200));
             const afterPasteFp = getCanvasFingerprint(canvas);
             if (beforeFp && afterPasteFp && beforeFp !== afterPasteFp) {
               await exitCanvasTextEditor();
               await selectCanvasTool('select');
+              const fitRes = await controlExcalidrawCanvasView(canvas, 'fit');
               return {
                 ok: true,
-                message: `${action.clearCanvas ? 'Cleared canvas & pasted' : 'Placed'} ${payload.elements.length} editable Excalidraw element(s) (verified native scene)`,
+                message: `${action.clearCanvas ? 'Cleared canvas & pasted' : 'Placed'} ${payload.elements.length} editable Excalidraw element(s) (${fitRes.ok ? 'auto-fitted to view' : 'verified native scene'})`,
               };
             }
           }
@@ -2286,10 +2470,11 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
         }
       }
 
-      // Leave Excalidraw cleanly in Selection mode with no stray open text box
+      // Leave Excalidraw cleanly in Selection mode with no stray open text box & fitted to view
       await exitCanvasTextEditor();
       if (canvas.classList.contains('excalidraw__canvas')) {
         await selectCanvasTool('select');
+        await controlExcalidrawCanvasView(canvas, 'fit');
       }
 
       const afterFp = getCanvasFingerprint(canvas);
@@ -2565,6 +2750,209 @@ async function dispatchCanvasWheelPan(
   await new Promise((res) => setTimeout(res, 80));
 }
 
+function findExcalidrawZoomButton(kind: 'in' | 'out' | 'reset'): HTMLButtonElement | null {
+  const selectors: Record<'in' | 'out' | 'reset', string[]> = {
+    in: ['button[aria-label*="Zoom in" i]', '[data-testid="zoom-in-button"]', 'button[title*="Zoom in" i]'],
+    out: ['button[aria-label*="Zoom out" i]', '[data-testid="zoom-out-button"]', 'button[title*="Zoom out" i]'],
+    reset: ['button[aria-label*="Reset zoom" i]', '[data-testid="reset-zoom-button"]', 'button[title*="Reset zoom" i]'],
+  };
+  for (const sel of selectors[kind]) {
+    const btn = document.querySelector<HTMLButtonElement>(sel);
+    if (btn) return btn;
+  }
+  if (kind === 'reset') {
+    const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('button'));
+    const pctBtn = buttons.find((b) => {
+      const r = b.getBoundingClientRect();
+      if (r.width < 20 || r.height < 16 || r.top < window.innerHeight * 0.65) return false;
+      return /^\d{1,3}%$/.test((b.innerText ?? '').trim());
+    });
+    if (pctBtn) return pctBtn;
+  }
+  return null;
+}
+
+function readExcalidrawZoomPct(): number | null {
+  const resetBtn = findExcalidrawZoomButton('reset');
+  const txt = `${resetBtn?.innerText ?? ''} ${resetBtn?.getAttribute('aria-label') ?? ''}`;
+  const m = /(\d{1,4})\s*%/.exec(txt);
+  return m?.[1] ? Number(m[1]) : null;
+}
+
+async function prepareExcalidrawCanvasCenter(canvas: HTMLCanvasElement): Promise<{ cx: number; cy: number }> {
+  const zoomPct = readExcalidrawZoomPct();
+  // Never paste images or diagrams onto a tiny 10% zoomed-out or overly zoomed-in canvas
+  if (zoomPct !== null && (zoomPct < 45 || zoomPct > 180)) {
+    const resetBtn = findExcalidrawZoomButton('reset');
+    if (resetBtn) {
+      markAgentAction();
+      resetBtn.click();
+      await new Promise((r) => setTimeout(r, 110));
+    }
+  }
+  const r = canvas.getBoundingClientRect();
+  const cx = r.left + r.width / 2;
+  const cy = r.top + r.height / 2;
+  // Excalidraw pastes clipboard images & scenes at the last pointermove position (defaults to 0,0!)
+  markAgentAction();
+  canvas.dispatchEvent(new PointerEvent('pointermove', makePointerInit(cx, cy, 0)));
+  canvas.dispatchEvent(new MouseEvent('mousemove', makePointerInit(cx, cy, 0)));
+  await new Promise((r) => setTimeout(r, 30));
+  return { cx, cy };
+}
+
+async function clickExcalidrawContextMenuItem(
+  canvas: HTMLCanvasElement,
+  labelPattern: RegExp
+): Promise<boolean> {
+  const r = canvas.getBoundingClientRect();
+  const cx = r.left + r.width / 2;
+  const cy = r.top + r.height / 2;
+  markAgentAction();
+  canvas.dispatchEvent(
+    new MouseEvent('contextmenu', {
+      bubbles: true,
+      cancelable: true,
+      view: window,
+      clientX: cx,
+      clientY: cy,
+      button: 2,
+    })
+  );
+  await new Promise((res) => setTimeout(res, 110));
+
+  const items = Array.from(
+    document.querySelectorAll<HTMLElement>(
+      '.context-menu button, .context-menu [role="menuitem"], .context-menu-item, [role="menuitem"]'
+    )
+  ).filter((el) => !el.closest('#vectra-overlay-root, #vectra-annotations-root, #vectra-mask-root'));
+  const target = items.find((el) => labelPattern.test((el.innerText ?? el.textContent ?? '').replace(/\s+/g, ' ').trim()));
+  if (target) {
+    markAgentAction();
+    target.click();
+    await new Promise((res) => setTimeout(res, 140));
+    return true;
+  }
+  markAgentAction();
+  dispatchKeyCombo(document.activeElement ?? canvas, 'Escape');
+  await new Promise((res) => setTimeout(res, 60));
+  return false;
+}
+
+function dispatchShiftDigitShortcut(canvas: HTMLCanvasElement, digit: '1' | '2'): void {
+  const key = digit === '1' ? '!' : '@';
+  const keyCode = digit === '1' ? 49 : 50;
+  const init: KeyboardEventInit = {
+    key,
+    code: `Digit${digit}`,
+    keyCode,
+    which: keyCode,
+    shiftKey: true,
+    bubbles: true,
+    cancelable: true,
+  };
+  markAgentAction();
+  canvas.dispatchEvent(new KeyboardEvent('keydown', init));
+  canvas.dispatchEvent(new KeyboardEvent('keyup', init));
+}
+
+async function controlExcalidrawCanvasView(
+  canvas: HTMLCanvasElement,
+  mode: 'in' | 'out' | 'reset' | 'fit' | 'selection'
+): Promise<ActionExecResult> {
+  await exitCanvasTextEditor();
+  const beforePct = readExcalidrawZoomPct();
+  const beforeFp = getCanvasFingerprint(canvas);
+
+  if (mode === 'reset') {
+    const btn = findExcalidrawZoomButton('reset');
+    if (btn) {
+      markAgentAction();
+      btn.click();
+      await new Promise((r) => setTimeout(r, 120));
+      const pct = readExcalidrawZoomPct();
+      return { ok: true, message: `Reset Excalidraw canvas zoom to ${pct ?? 100}%` };
+    }
+    const isMac = /mac/i.test(navigator.platform || navigator.userAgent);
+    markAgentAction();
+    dispatchKeyCombo(canvas, '0', [isMac ? 'meta' : 'ctrl']);
+    await new Promise((r) => setTimeout(r, 120));
+    return { ok: true, message: `Reset Excalidraw canvas zoom (${readExcalidrawZoomPct() ?? 100}%)` };
+  }
+
+  if (mode === 'in' || mode === 'out') {
+    const btn = findExcalidrawZoomButton(mode);
+    if (btn) {
+      markAgentAction();
+      btn.click();
+      await new Promise((r) => setTimeout(r, 100));
+      return {
+        ok: true,
+        message: `Zoomed Excalidraw canvas ${mode} (${readExcalidrawZoomPct() ?? '?'}%)`,
+      };
+    }
+    const r = canvas.getBoundingClientRect();
+    markAgentAction();
+    canvas.dispatchEvent(
+      new WheelEvent('wheel', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        clientX: r.left + r.width / 2,
+        clientY: r.top + r.height / 2,
+        ctrlKey: true,
+        deltaY: mode === 'in' ? -240 : 240,
+        deltaMode: WheelEvent.DOM_DELTA_PIXEL,
+      })
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    return { ok: true, message: `Zoomed Excalidraw canvas ${mode} (${readExcalidrawZoomPct() ?? '?'}%)` };
+  }
+
+  const changedSinceStart = () => {
+    const afterPct = readExcalidrawZoomPct();
+    const afterFp = getCanvasFingerprint(canvas);
+    return (
+      (beforePct !== null && afterPct !== null && afterPct !== beforePct) ||
+      Boolean(beforeFp && afterFp && afterFp !== beforeFp)
+    );
+  };
+
+  if (mode === 'selection') {
+    dispatchShiftDigitShortcut(canvas, '2');
+    await new Promise((r) => setTimeout(r, 140));
+    if (changedSinceStart()) {
+      return {
+        ok: true,
+        message: `Focused selected object on Excalidraw (${readExcalidrawZoomPct() ?? '?'}% zoom)`,
+      };
+    }
+    const clickedSel = await clickExcalidrawContextMenuItem(canvas, /^zoom\s+to\s+selection$/i);
+    if (clickedSel && changedSinceStart()) {
+      return {
+        ok: true,
+        message: `Focused selected object on Excalidraw (${readExcalidrawZoomPct() ?? '?'}% zoom)`,
+      };
+    }
+    // Nothing selected or already centered — fall back automatically to Zoom to Fit so all content is visible!
+  }
+
+  dispatchShiftDigitShortcut(canvas, '1');
+  await new Promise((r) => setTimeout(r, 150));
+  if (!changedSinceStart()) {
+    await clickExcalidrawContextMenuItem(canvas, /^zoom\s+to\s+fit$/i);
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  const finalPct = readExcalidrawZoomPct();
+  return {
+    ok: true,
+    message:
+      mode === 'selection'
+        ? `Centered canvas content in view${finalPct !== null ? ` (${finalPct}% zoom)` : ''}`
+        : `Fitted entire Excalidraw drawing into view${finalPct !== null ? ` (${finalPct}% zoom)` : ''}`,
+  };
+}
+
 async function exitCanvasTextEditor(): Promise<void> {
   const excaliTa = document.querySelector<HTMLTextAreaElement>('textarea.excalidraw-wysiwyg');
   const active = document.activeElement;
@@ -2712,24 +3100,42 @@ async function typeCanvasLabel(
     return null;
   };
 
+  const waitForEditor = async (timeoutMs = 360): Promise<HTMLElement | null> => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const ed = findEditor();
+      if (ed) return ed;
+      await new Promise((r) => setTimeout(r, 45));
+    }
+    return findEditor();
+  };
+
   let editor: HTMLElement | null = null;
   if (isStandaloneText) {
     markAgentAction();
+    canvas.dispatchEvent(new PointerEvent('pointermove', makePointerInit(cx, cy, 0)));
     canvas.dispatchEvent(new PointerEvent('pointerdown', makePointerInit(cx, cy, 1)));
     canvas.dispatchEvent(new MouseEvent('mousedown', makePointerInit(cx, cy, 1)));
     canvas.dispatchEvent(new PointerEvent('pointerup', makePointerInit(cx, cy, 0)));
     canvas.dispatchEvent(new MouseEvent('mouseup', makePointerInit(cx, cy, 0)));
     canvas.dispatchEvent(new MouseEvent('click', makePointerInit(cx, cy, 0)));
-    await new Promise((r) => setTimeout(r, 100));
-    editor = findEditor();
+    editor = await waitForEditor(360);
+    if (!editor) {
+      // Retry once with double-click in case Excalidraw ignored the first single click
+      markAgentAction();
+      canvas.dispatchEvent(new MouseEvent('click', { ...makePointerInit(cx, cy, 0), detail: 1 }));
+      canvas.dispatchEvent(new MouseEvent('click', { ...makePointerInit(cx, cy, 0), detail: 2 }));
+      canvas.dispatchEvent(new MouseEvent('dblclick', { ...makePointerInit(cx, cy, 0), detail: 2 }));
+      editor = await waitForEditor(260);
+    }
   } else {
     // Excalidraw opens bound text inside the just-drawn shape on Enter
     markAgentAction();
     dispatchKeyCombo(document.activeElement ?? canvas, 'Enter');
-    await new Promise((r) => setTimeout(r, 90));
-    editor = findEditor();
+    editor = await waitForEditor(180);
     if (!editor) {
       markAgentAction();
+      canvas.dispatchEvent(new PointerEvent('pointermove', makePointerInit(cx, cy, 0)));
       canvas.dispatchEvent(new PointerEvent('pointerdown', makePointerInit(cx, cy, 1)));
       canvas.dispatchEvent(new MouseEvent('mousedown', makePointerInit(cx, cy, 1)));
       canvas.dispatchEvent(new PointerEvent('pointerup', makePointerInit(cx, cy, 0)));
@@ -2737,8 +3143,7 @@ async function typeCanvasLabel(
       canvas.dispatchEvent(new MouseEvent('click', { ...makePointerInit(cx, cy, 0), detail: 1 }));
       canvas.dispatchEvent(new MouseEvent('click', { ...makePointerInit(cx, cy, 0), detail: 2 }));
       canvas.dispatchEvent(new MouseEvent('dblclick', { ...makePointerInit(cx, cy, 0), detail: 2 }));
-      await new Promise((r) => setTimeout(r, 100));
-      editor = findEditor();
+      editor = await waitForEditor(280);
     }
   }
 
@@ -2893,16 +3298,28 @@ export async function pasteImageIntoPage(opts: {
       targetEl = gmailBody;
       targetLabel = 'Gmail message body';
     } else if (bestCanvas) {
-      const r = bestCanvas.getBoundingClientRect();
-      const cx = r.left + r.width / 2;
-      const cy = r.top + r.height / 2;
+      const isExcaliPaste = bestCanvas.classList.contains('excalidraw__canvas');
+      let cx: number;
+      let cy: number;
+      if (isExcaliPaste) {
+        // Reset tiny zoom (e.g. 10%) and fire pointermove at center so Excalidraw never pastes at (0,0)!
+        const center = await prepareExcalidrawCanvasCenter(bestCanvas);
+        cx = center.cx;
+        cy = center.cy;
+      } else {
+        const r = bestCanvas.getBoundingClientRect();
+        cx = r.left + r.width / 2;
+        cy = r.top + r.height / 2;
+      }
       await visualGuide.moveTo(cx, cy, 'Paste Image');
       markAgentAction();
+      bestCanvas.dispatchEvent(new PointerEvent('pointermove', makePointerInit(cx, cy, 0)));
+      bestCanvas.dispatchEvent(new MouseEvent('mousemove', makePointerInit(cx, cy, 0)));
       bestCanvas.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
       bestCanvas.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
       bestCanvas.focus?.({ preventScroll: true });
       targetEl = bestCanvas;
-      targetLabel = bestCanvas.classList.contains('excalidraw__canvas') ? 'Excalidraw canvas' : 'canvas';
+      targetLabel = isExcaliPaste ? 'Excalidraw canvas' : 'canvas';
     } else if (isEditableElement(document.activeElement) && !isSearchInput(document.activeElement)) {
       targetEl = document.activeElement as HTMLElement;
       targetLabel = summarizeEl(targetEl);
@@ -2938,7 +3355,7 @@ export async function pasteImageIntoPage(opts: {
     });
     markAgentAction();
     targetEl.dispatchEvent(pasteEvt);
-    await new Promise((r) => setTimeout(r, 180));
+    await new Promise((r) => setTimeout(r, targetLabel === 'Excalidraw canvas' ? 280 : 180));
   } catch (err) {
     return {
       ok: false,
@@ -2946,8 +3363,268 @@ export async function pasteImageIntoPage(opts: {
     };
   }
 
+  if (targetLabel === 'Excalidraw canvas' && targetEl instanceof HTMLCanvasElement) {
+    const focusRes = await controlExcalidrawCanvasView(targetEl, 'selection');
+    return {
+      ok: true,
+      message: `Pasted image centered in Excalidraw (${focusRes.message})`,
+    };
+  }
+
   return {
     ok: true,
     message: `Pasted image into ${targetLabel} (also available in Side Panel Copy/Download card)`,
   };
+}
+
+function attachmentToFile(att: MediaAttachment): File | null {
+  const safeName = (att.name || `vectra-${att.kind}`).replace(/[\\/:*?"<>|]+/g, '_');
+  const dataUrl =
+    att.dataUrl ||
+    (att.kind === 'video' && att.frames?.[0] ? att.frames[0] : undefined);
+  if (dataUrl) {
+    const match = /^data:([^;,]+)?(?:;base64)?,(.*)$/i.exec(dataUrl);
+    if (!match) return null;
+    const mime = match[1] || att.mimeType || 'application/octet-stream';
+    const raw = match[2] ?? '';
+    const binary = atob(raw);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const extFallback =
+      mime.includes('png')
+        ? '.png'
+        : mime.includes('jpeg') || mime.includes('jpg')
+          ? '.jpg'
+          : mime.includes('pdf')
+            ? '.pdf'
+            : mime.includes('webm')
+              ? '.webm'
+              : '';
+    const finalName = /\.[a-z0-9]{2,5}$/i.test(safeName) ? safeName : `${safeName}${extFallback}`;
+    return new File([bytes], finalName, { type: mime });
+  }
+  if (att.textContent !== undefined) {
+    const mime = att.mimeType || 'text/plain';
+    const finalName = /\.[a-z0-9]{2,5}$/i.test(safeName) ? safeName : `${safeName}.txt`;
+    return new File([att.textContent], finalName, { type: mime });
+  }
+  return null;
+}
+
+function fileMatchesAccept(file: File, acceptAttr: string): number {
+  const acc = acceptAttr.trim().toLowerCase();
+  if (!acc || acc === '*' || acc === '*/*') return 1;
+  const parts = acc.split(',').map((p) => p.trim()).filter(Boolean);
+  const type = (file.type || '').toLowerCase();
+  const ext = `.${(file.name.split('.').pop() || '').toLowerCase()}`;
+  let best = 0;
+  for (const part of parts) {
+    if (part === type || part === ext) return 4;
+    if (part.endsWith('/*') && type.startsWith(part.slice(0, -1))) best = Math.max(best, 3);
+    if (part === '*' || part === '*/*') best = Math.max(best, 1);
+  }
+  return best;
+}
+
+function assignFilesToInput(input: HTMLInputElement, files: File[]): boolean {
+  try {
+    const dt = new DataTransfer();
+    for (const f of files) dt.items.add(f);
+    input.files = dt.files;
+    markAgentAction();
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Universally attaches, uploads, pastes, or drops user-provided files (images, Lens snaps,
+ * PDFs, text docs, and short video clips) into Gmail, WhatsApp, Excalidraw, Google Docs,
+ * Slack, Discord, Notion, or any page containing an <input type="file"> or dropzone.
+ */
+export async function attachFilesIntoPage(
+  attachments: MediaAttachment[]
+): Promise<ActionExecResult> {
+  if (!attachments.length) {
+    return { ok: false, message: 'No uploaded or captured file is queued to attach.' };
+  }
+
+  const files = attachments
+    .map(attachmentToFile)
+    .filter((f): f is File => f !== null);
+  if (files.length === 0) {
+    return { ok: false, message: 'Could not convert the queued attachment(s) into uploadable files.' };
+  }
+  const namesSummary = files.map((f) => f.name).join(', ');
+  const host = location.hostname.toLowerCase();
+  const allImages = files.every((f) => f.type.startsWith('image/'));
+
+  // 1. Excalidraw: paste images directly centered onto the canvas (with 10% zoom reset + focus!)
+  if (host.includes('excalidraw.com') && allImages && attachments[0]?.dataUrl) {
+    return await pasteImageIntoPage({
+      dataUrl: attachments[0].dataUrl,
+      filename: files[0]!.name,
+    });
+  }
+
+  // 2. Gmail Compose: prefer the real <input type="file"> inside the open compose dialog so ANY
+  //    image, PDF, doc, or video attaches as a genuine Gmail attachment with chip verification!
+  if (host.includes('mail.google.com')) {
+    const composeDialogs = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"], .M9, .AD'))
+      .filter((d) => {
+        const r = d.getBoundingClientRect();
+        return r.width > 200 && r.height > 150;
+      });
+    const composeScope = composeDialogs[composeDialogs.length - 1] ?? document.body;
+    const beforeChipCount = composeScope.querySelectorAll(
+      '[aria-label*="Remove attachment" i], .vI, .dL, .a1'
+    ).length;
+    const firstStem = files[0]!.name.replace(/\.[^.]+$/, '').toLowerCase().slice(0, 14);
+    const beforeBodyText = (composeScope.innerText ?? '').toLowerCase();
+    // Guard against attaching the exact same file twice if already present in compose!
+    if (firstStem && beforeChipCount > 0 && beforeBodyText.includes(firstStem)) {
+      return {
+        ok: true,
+        message: `Already attached "${files[0]!.name}" in Gmail compose — skipping duplicate upload`,
+      };
+    }
+
+    const gmailInputs = Array.from(
+      composeScope.querySelectorAll<HTMLInputElement>('input[type="file"]')
+    );
+    const preferred =
+      gmailInputs.find((i) => /filedata/i.test(i.name)) ??
+      gmailInputs[0] ??
+      document.querySelector<HTMLInputElement>('input[type="file"][name="Filedata"]');
+    if (preferred && assignFilesToInput(preferred, files)) {
+      // Poll up to 2.5s for Gmail's attachment chip/progress bar to appear — NEVER fall back to
+      // pasting inline after assignFilesToInput already fired change, or Gmail attaches it TWICE!
+      const deadline = Date.now() + 2500;
+      let confirmed = false;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 250));
+        const afterChipCount = composeScope.querySelectorAll(
+          '[aria-label*="Remove attachment" i], .vI, .dL, .a1, [role="progressbar"]'
+        ).length;
+        const bodyText = (composeScope.innerText ?? '').toLowerCase();
+        if (afterChipCount > beforeChipCount || (firstStem && bodyText.includes(firstStem))) {
+          confirmed = true;
+          break;
+        }
+      }
+      return {
+        ok: true,
+        message: confirmed
+          ? `Attached ${files.length} file(s) to Gmail email (${namesSummary})`
+          : `Uploaded ${files.length} file(s) to Gmail compose (${namesSummary}) — wait a moment for chip before sending`,
+      };
+    }
+    if (allImages && attachments[0]?.dataUrl) {
+      return await pasteImageIntoPage({
+        dataUrl: attachments[0].dataUrl,
+        filename: files[0]!.name,
+      });
+    }
+  }
+
+  // 3. WhatsApp Web: match the file MIME type to WhatsApp's photo/video vs document file input
+  if (host.includes('web.whatsapp.com')) {
+    const waInputs = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="file"]'));
+    if (waInputs.length > 0) {
+      const scored = waInputs
+        .map((input) => ({
+          input,
+          score: fileMatchesAccept(files[0]!, input.getAttribute('accept') ?? ''),
+        }))
+        .sort((a, b) => b.score - a.score);
+      const chosen = scored[0]?.input;
+      if (chosen && assignFilesToInput(chosen, files)) {
+        await new Promise((r) => setTimeout(r, 600));
+        return {
+          ok: true,
+          message: `Loaded ${namesSummary} into WhatsApp preview — verify before sending`,
+        };
+      }
+    }
+  }
+
+  // 4. Google Docs: paste images directly into the editor iframe
+  if (host.includes('docs.google.com') && allImages && attachments[0]?.dataUrl) {
+    return await pasteImageIntoPage({
+      dataUrl: attachments[0].dataUrl,
+      filename: files[0]!.name,
+    });
+  }
+
+  // 5. Generic <input type="file"> on any website (Slack, Discord, GitHub, Forms, etc.)
+  const allFileInputs = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="file"]'))
+    .filter((el) => !el.disabled);
+  if (allFileInputs.length > 0) {
+    const activeModal = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"], [aria-modal="true"]')).pop();
+    const ranked = allFileInputs
+      .map((input) => {
+        const acceptScore = fileMatchesAccept(files[0]!, input.getAttribute('accept') ?? '');
+        const modalBoost = activeModal?.contains(input) ? 5 : 0;
+        const multiBoost = files.length > 1 && input.multiple ? 2 : 0;
+        return { input, score: acceptScore + modalBoost + multiBoost };
+      })
+      .sort((a, b) => b.score - a.score);
+    const targetInput = ranked[0]?.input;
+    if (targetInput && ranked[0]!.score > 0 && assignFilesToInput(targetInput, files)) {
+      await new Promise((r) => setTimeout(r, 500));
+      return {
+        ok: true,
+        message: `Uploaded ${files.length} file(s) via page file input (${namesSummary})`,
+      };
+    }
+  }
+
+  // 6. Universal paste + drag-and-drop fallback (Discord, Slack, Notion, Excalidraw-likes, dropzones)
+  const dropTarget =
+    findPrimaryCanvas() ??
+    (isEditableElement(document.activeElement) && !isSearchInput(document.activeElement)
+      ? (document.activeElement as HTMLElement)
+      : null) ??
+    Array.from(
+      document.querySelectorAll<HTMLElement>('[contenteditable="true"], textarea, main, [role="main"]')
+    ).find((el) => {
+      if (isSearchInput(el)) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 80 && r.height > 40 && r.bottom > 0 && r.top < window.innerHeight;
+    }) ??
+    document.body;
+
+  try {
+    const dt = new DataTransfer();
+    for (const f of files) dt.items.add(f);
+    dropTarget.focus?.({ preventScroll: true });
+    markAgentAction();
+    dropTarget.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+    await new Promise((r) => setTimeout(r, 120));
+    const r = dropTarget.getBoundingClientRect();
+    const dragInit: DragEventInit = {
+      bubbles: true,
+      cancelable: true,
+      dataTransfer: dt,
+      clientX: r.left + r.width / 2,
+      clientY: r.top + r.height / 2,
+    };
+    markAgentAction();
+    dropTarget.dispatchEvent(new DragEvent('dragenter', dragInit));
+    dropTarget.dispatchEvent(new DragEvent('dragover', dragInit));
+    dropTarget.dispatchEvent(new DragEvent('drop', dragInit));
+    await new Promise((r) => setTimeout(r, 250));
+    return {
+      ok: true,
+      message: `Dropped/pasted ${files.length} file(s) (${namesSummary}) onto ${summarizeEl(dropTarget)}`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: `Could not attach ${namesSummary}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
 }

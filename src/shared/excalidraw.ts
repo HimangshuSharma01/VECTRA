@@ -58,6 +58,53 @@ export interface ExcalidrawClipboardPayload {
 
 export type PresetDiagramKind = 'p-vs-np' | 'ml-types' | 'system-arch';
 
+/**
+ * Detects requests to frame, center, zoom-to-fit, or navigate to existing drawings or images
+ * on an infinite canvas (e.g. Excalidraw):
+ *   - "fit everything", "zoom to fit", "drag it to visible area", "show the whole drawing" -> 'fit'
+ *   - "go to the Mona Lisa painting", "center the image", "focus on the photo" -> 'selection'
+ * Returns null if the prompt is asking to create/draw something new or perform unrelated work.
+ */
+export function isCanvasViewFitIntent(prompt: string): 'fit' | 'selection' | null {
+  const clean = prompt.trim().replace(/\s+/g, ' ');
+  if (!clean) return null;
+  if (
+    /\b(?:draw|create|sketch|make|generate|add|paste|copy|search|open|delete|remove|clear|erase|write)\b/i.test(
+      clean
+    ) &&
+    !/\b(?:zoom\s+to\s+fit|fit\s+(?:it|everything|all|diagram|drawing)|can(?:'t|not)\s+see|not\s+visible|drag\s+(?:it|me)\s+(?:to|into|up))\b/i.test(
+      clean
+    )
+  ) {
+    return null;
+  }
+
+  // Whole-canvas framing requests
+  if (
+    /\b(?:zoom\s+to\s+fit|fit\s+(?:to\s+screen|to\s+view|everything|all|it|the\s+(?:diagram|drawing|canvas|chart|flowchart|scene))|show\s+(?:me\s+)?(?:the\s+)?(?:whole|entire|full|complete)\s+(?:diagram|drawing|canvas|chart|flowchart|scene|output|thing)|center\s+(?:the\s+)?(?:diagram|drawing|canvas|chart|flowchart|everything|all)|(?:can'?t|cannot|don'?t)\s+see\s+(?:it|what\s+you\s+drew|the\s+(?:diagram|drawing|image|picture|painting|output))|drag\s+(?:it|me|the\s+(?:diagram|drawing|canvas|view))\s+(?:up|down|left|right|into|to|back).{0,32}(?:visible|view|screen|center)|bring\s+(?:it|everything|the\s+(?:diagram|drawing|output))\s+(?:into|to)\s+(?:view|the\s+visible\s+area|center)|make\s+(?:it|the\s+(?:diagram|drawing|output))\s+visible)\b/i.test(
+      clean
+    )
+  ) {
+    return 'fit';
+  }
+
+  // Focusing / going to a specific pasted image, painting, or object on the canvas
+  if (
+    /\b(?:go\s+to|focus\s+on|zoom\s+(?:to|in\s+on|on)|center|show\s+me|bring|find|scroll\s+(?:me\s+)?to|move\s+(?:me\s+)?to|pan\s+to|navigate\s+to|where\s+is)\s+(?:the\s+|that\s+|my\s+)?(?:mona\s+lisa|painting|picture|photo|image|pic|drawing|diagram|flowchart|selection)\b/i.test(
+      clean
+    )
+  ) {
+    return 'selection';
+  }
+
+  return null;
+}
+
+export function isExcalidrawUrl(url?: string): boolean {
+  if (!url) return false;
+  return /(?:^|\.)excalidraw\.com(?:\/|$|\?)/i.test(url.replace(/^https?:\/\//i, ''));
+}
+
 function makeSeed(i: number): number {
   return (104729 + i * 7919) >>> 0;
 }

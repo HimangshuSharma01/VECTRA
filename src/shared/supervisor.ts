@@ -16,6 +16,9 @@ export const SUPERVISOR_MODEL = 'gemini-4-hydrogen';
 export const SUPERVISOR_FALLBACK_MODEL = 'gemini-3.5-flash';
 export const SUPERVISOR_TIMEOUT_MS = 4_500;
 export const HYDROGEN_WORKER_TIMEOUT_MS = 7_500;
+export const CODING_WORKER_TIMEOUT_MS = 30_000;
+export const FALLBACK_CODING_TIMEOUT_MS = 18_000;
+export const WORKER_TURN_TIMEOUT_MS = 12_000;
 export const MAX_SUPERVISOR_CALLS_PER_TASK = 2;
 
 export interface SupervisorAdvice {
@@ -30,7 +33,7 @@ export interface SupervisorAuditResult {
 }
 
 const VERY_DIFFICULT_TASK_RE =
-  /\b(debug|refactor|compile|algorithm|full[\s-]?stack|architecture|flowchart|venn|mind\s*map|svg|diagram|split[\s-]?screen|cross[\s-]?tab|spreadsheet\s+formula|regex|sql\s+query|fix\s+(?:the\s+|this\s+)?bug|write\s+(?:a\s+|the\s+)?(?:complete\s+)?(?:script|program|code|function|class|solution)|copy\b.{0,40}\bpaste\b.{0,40}\b(?:send|email|mail|submit|run))\b/i;
+  /\b(leetcode|neetcode|hackerrank|codeforces|geeksforgeeks|codewars|atcoder|codechef|coding\s+problem|dynamic\s+programming|(?:medium|hard)\s+problem|debug|refactor|compile|algorithm|full[\s-]?stack|architecture|flowchart|venn|mind\s*map|svg|diagram|split[\s-]?screen|cross[\s-]?tab|spreadsheet\s+formula|regex|sql\s+query|fix\s+(?:the\s+|this\s+)?bug|write\s+(?:a\s+|the\s+)?(?:complete\s+)?(?:script|program|code|function|class|solution)|copy\b.{0,40}\bpaste\b.{0,40}\b(?:send|email|mail|submit|run))\b/i;
 
 /**
  * Stricter than the old aggregator check: reserves upfront Hydrogen planning strictly for

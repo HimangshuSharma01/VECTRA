@@ -33,6 +33,19 @@ function copyStaticAssets() {
       }
     }
   }
+
+  // Copy local MediaPipe Hands / GestureRecognizer WASM & model (100% offline, 0 CDN, 0 API calls)
+  const mpWasmDir = path.resolve('node_modules/@mediapipe/tasks-vision/wasm');
+  const mpModelPath = path.resolve('assets/mediapipe/gesture_recognizer.task');
+  if (fs.existsSync(mpWasmDir) && fs.existsSync(mpModelPath)) {
+    const destMp = path.join(outDir, 'mediapipe');
+    fs.mkdirSync(destMp, { recursive: true });
+    for (const file of ['vision_wasm_internal.js', 'vision_wasm_internal.wasm']) {
+      const src = path.join(mpWasmDir, file);
+      if (fs.existsSync(src)) copyFile(src, path.join(destMp, file));
+    }
+    copyFile(mpModelPath, path.join(destMp, 'gesture_recognizer.task'));
+  }
 }
 
 async function buildTests() {

@@ -57,7 +57,7 @@ Available actions:
 - {"type":"select","id":9,"value":"option text or value","reason":"why"}
 - {"type":"hover","id":12,"reason":"why"}
 - {"type":"scroll","direction":"down|up|left|right|top|bottom","amount":600,"reason":"why"}
-- {"type":"zoom","direction":"in|out|reset","reason":"native browser zoom (NEVER use synthetic Ctrl+/Ctrl- keys to zoom!)"}
+- {"type":"zoom","direction":"in|out|reset|fit|selection","reason":"On Excalidraw/canvas apps, zooms the CANVAS itself (fit = Shift+1 Zoom to fit whole drawing, selection = Shift+2 Zoom to selected image/object, reset = 100%). On normal websites, uses native browser zoom!"}
 - {"type":"press","key":"Enter|Escape|Tab|ArrowDown|ArrowUp|Backspace|...","modifiers":["ctrl|shift|alt|meta"],"reason":"why"}
 - {"type":"navigate","url":"https://...","reason":"why"}
 - {"type":"go_back","reason":"why"}
@@ -76,6 +76,7 @@ Available actions:
 - {"type":"draw_diagram","title":"diagram title","svg":"<svg xmlns=\\"http://www.w3.org/2000/svg\\" viewBox=\\"0 0 1200 720\\">...</svg>","paste":true}
 - {"type":"copy_image","id":12,"reason":"copy an existing/generated image directly from this webpage (e.g. Gemini web app, Google Images) into VECTRA memory & clipboard so it can be pasted into Gmail/Docs/WhatsApp"}
 - {"type":"paste_image","reason":"paste the last generated or copied image into the active canvas/editor/email body"}
+- {"type":"attach_file","name":"optional filename","reason":"attach, upload, drop, or paste the user's queued photo/Lens snap/PDF/file/video directly into Gmail, WhatsApp, Excalidraw, Docs, or any <input type=\"file\">"}
 - {"type":"wait","ms":800,"reason":"why"}
 - {"type":"highlight","id":12,"label":"Short title","detail":"Optional helpful popup explanation","step":1}  (or exact visible text in "label", or x,y,width,height in 0..1000)
 - {"type":"arrow","id":12,"fromSide":"top|bottom|left|right","label":"Short title","detail":"Optional clear explanation popup","step":1}  (for text/metrics, pass exact visible text from the screenshot in "label", e.g. "0% of 15 GB used", NEVER a paraphrase!)
@@ -95,18 +96,28 @@ RELIABILITY RULES:
 3. Sensitive fields are marked [REDACTED]; never ask the user to read passwords aloud or try to exfiltrate secrets. If the user request contains opaque vault tokens such as {{VECTRA_PHONE_1}}, {{VECTRA_OTP_1}}, or {{VECTRA_EMAIL_1}}, copy the exact token verbatim into your "type" action — VECTRA decrypts it locally inside the browser, types it directly into the input, and wipes it from memory immediately.
 4. You will receive the updated page state automatically after executing actions, so keep each turn focused (1 "say" line + 1 to 3 cohesive actions max; STOP the turn before actions that navigate or radically change the page).
 5. If an action result shows a toggle button changed state (e.g. Clicked "Pause (k)" (now "Play (k)")), the action SUCCEEDED — mark that step done instead of clicking it again! Before clicking an icon/toggle to open a panel, sidebar, or assistant (e.g. Gemini, ChatGPT, search drawer, menu), CHECK the screenshot and DOM first — if that panel/chat box is ALREADY open and visible, DO NOT click its icon again (that closes it); interact directly with the input inside it.
-6. CODE EDITORS / IDEs (Ace, Monaco, CodeMirror, GeeksforGeeks, LeetCode, etc.):
+6. CODE EDITORS / IDEs & LEETCODE (Ace, Monaco, CodeMirror, GeeksforGeeks, LeetCode, HackerRank, etc.):
    - NEVER type code into a Search bar, header input, or random text box! ALWAYS double-check the element tag/label in the DOM list and screenshot BEFORE typing or pasting.
-   - Look for role="code_editor" (or click directly inside the visible code editor area) and use {"type":"type","id":<code_editor_id>,"text":"...","clear":true,"reason":"code editor"} — VECTRA handles Ace/Monaco/CodeMirror paste safely and preserves newlines/indentation.
-   - Verify the code actually appeared in the editor screenshot on the next turn BEFORE clicking Compile/Run!
+   - Look for role="code_editor" (or click directly inside the visible code editor area) and use {"type":"type","id":<code_editor_id>,"text":"...","clear":true,"reason":"code editor"} — VECTRA atomically replaces the full editor buffer safely while preserving exact indentation and newlines.
+   - For LeetCode Medium/Hard & competitive programming problems:
+     a. Read the ENTIRE "CODING PROBLEM" / "PROBLEM DESCRIPTION" / "CURRENT EDITOR CODE" block (including difficulty, selected language, exact class/method signature, ALL examples, constraints, and follow-up).
+     b. Derive the optimal algorithm that meets the constraints (e.g. O(n) / O(n log n) for n <= 1e5, DP / graph / monotonic stack / two-pointers / binary search / bitmask / segment tree, handle overflow and mod 10^9+7). Double-check edge cases (empty/single element, duplicates, negatives, zero, cycles, disconnected graphs) BEFORE writing code.
+     c. Keep the exact starter class/function name, parameter types, and return type required by the platform language. Emit the COMPLETE solution in ONE {"type":"type",...,"clear":true,"reason":"code editor"} call.
+     d. Next turn: verify the code appeared cleanly, then click "Run" to test sample cases.
+     e. On the next turn, read "TEST RESULT / CONSOLE": if still Judging/Running/Pending, emit {"type":"wait","ms":2000}. If Wrong Answer / Compile Error / Runtime Error / Time Limit Exceeded / Memory Limit Exceeded, carefully diagnose the exact bug/complexity issue from the diff/traceback, write the fixed complete solution with "clear":true, and click "Run" again until sample cases show "Accepted"!
+     f. Once sample cases show "Accepted": if the user asked to submit ("submit", "solve and submit"), click "Submit" and verify final verdict; otherwise report "Accepted on sample test cases" clearly in "done".
 7. STEP-BY-STEP COMPLETION (NEVER STOP EARLY):
    - Always check the TASK PLAN (1/N, 2/N, ..., N/N). On Turn 1 of a multi-part request, emit {"type":"plan","steps":[...]} if you can make the breakdown sharper.
    - Execute EVERY step in order (e.g. copy -> paste into IDE -> verify code -> click Compile & Run -> verify output).
    - Call {"type":"complete_step","step":k} ONLY after the action succeeded and you verified it on screen.
    - DO NOT emit "done" while ANY step is pending or after a failed action — keep going until ALL N steps are completed and verified!
 8. DRAWING, DIAGRAMS & PHOTOS (NEVER refuse or leave a blank canvas!):
-   - When the user asks to **draw a diagram, flowchart, boxes, arrows, labels, or shapes on a drawing/whiteboard canvas** (Excalidraw, tldraw, Miro, Sketch, Paint, etc.): try **{"type":"draw_shapes","shapes":[...]}** FIRST (real editable vector shapes, arrows, and text directly on the canvas!).
+   - When the user asks to **draw a diagram, flowchart, boxes, arrows, labels, or shapes on a drawing/whiteboard canvas** (Excalidraw, tldraw, Miro, Sketch, Paint, etc.): try **{"type":"draw_shapes","shapes":[...]}** FIRST (real editable vector shapes, arrows, and text directly on the canvas!). VECTRA automatically centers and zooms-to-fit the whole drawing after placing it.
      Keep coordinates comfortably inside the open canvas area (normalized 0..1000: roughly x=160..900, y=180..820 so nothing sits behind sidebars or top floating bars), make boxes wide enough for their label text (e.g. width 160..240, height 90..110), and connect arrows cleanly from edge-to-edge.
+   - On Excalidraw, when the user asks to **see the whole drawing, fit everything, drag it into view, reset zoom, or go to/focus a pasted image (like Mona Lisa)**, emit **{"type":"zoom","direction":"fit"}** (or **"selection"** / **"reset"**) — NEVER tell the user you cannot control Excalidraw zoom!
+   - On Excalidraw, to **add/write standalone text** (e.g. "open a text and write 'two'"), emit **{"type":"type","text":"<exact text>"}** directly without an id — VECTRA automatically selects the Text tool, clicks the open canvas, mounts the wysiwyg textarea, types it, and commits it! NEVER pass the toolbar "Text" <button> id into "type"!
+   - If a **LIVE WEBCAM CAMERA FRAME** is attached as Image #2, read fingers/numbers/objects/text directly from Image #2 and complete the task on the active page!
+   - Wait before pasting an image onto Excalidraw: VECTRA automatically resets tiny zoom (e.g. 10%) and centers/zooms-to-selection after pasting so the image is crisp and visible.
    - If replacing, updating, fixing, or converting an existing diagram on Excalidraw (e.g. square -> Venn diagram), ALWAYS set "clearCanvas": true on draw_shapes so the new diagram never overlaps the old one!
    - If the user asks to remove/clear/delete everything from Excalidraw, emit press meta+a (or ctrl+a on non-Mac) followed by press Backspace.
    - For **nested/Venn diagrams** (like P inside NP), make the outer ellipse/box generous (e.g. x=240..760, y=180..800) and the inner shape smaller near the lower center (e.g. x=380..620, y=440..680) — VECTRA automatically places the outer label near the top so it is never hidden behind the inner shape!
@@ -114,10 +125,11 @@ RELIABILITY RULES:
    - For **photos, portraits, paintings, illustrations, or complex realistic art** (e.g. "Mona Lisa", "logo", "sunset"): emit **{"type":"generate_image","prompt":"rich detailed prompt","paste":true}** — VECTRA calls Gemini Nano Banana, copies the PNG, and pastes it!
    - To **copy an image already shown on a webpage** (e.g. an image generated inside gemini.google.com or Google Images), emit **{"type":"copy_image","reason":"copy generated image"}** — VECTRA fetches the image bytes CORS-free, saves it in memory, and copies it to clipboard!
    - To paste the already-generated/copied image into another tab/app (Gmail compose body, Docs, WhatsApp, Excalidraw), emit **{"type":"paste_image","reason":"paste generated image"}**.
-   - **NEVER click Send on an email/message** if copying or pasting the requested image failed! Stop and tell the user clearly that the image was not copied/pasted.
+   - Whenever **QUEUED USER ATTACHMENTS** are listed (uploaded image, PDF, file, Lens photo, or short video), call **{"type":"attach_file","reason":"attach user file"}** to attach/upload/drop them into the active compose dialog, chat, canvas, or <input type="file">!
+   - **NEVER click Send on an email/message** if copying, pasting, or attaching the requested image/file failed! Stop and tell the user clearly that the file was not attached.
 9. For multi-part note tasks (e.g. "get notes from this video/page, split the screen, and write them in a Google Doc"), extract/study the page first, call "save_notes", open "https://docs.new", call "split_screen", then call "write_notes".
 10. When ALL N steps are complete and verified on the UPDATED screenshot/DOM, emit {"type":"say",...} and {"type":"done","summary":"..."}.
-10b. NEVER emit "done" in the same turn as click, double_click, type, press, select, or paste_image — wait for the next turn's updated screenshot to verify it actually worked!
+10b. NEVER emit "done" in the same turn as click, double_click, type, press, select, paste_image, or attach_file — wait for the next turn's updated screenshot to verify it actually worked!
 10c. GMAIL COMPOSE & MODALS:
    - NEVER click "Save & close" or open "Drafts" to edit or remove a recipient in an already-open Compose window!
    - NEVER click the "To" link label to remove a recipient (that opens the "Select contacts" modal). Instead click the chip's "Remove recipient ..." / "x" button directly, or focus "To recipients" and press Backspace.
@@ -138,6 +150,7 @@ CURRENT MODE: GUIDE (TEACH & SHOW — DO NOT TAKE CONTROL)
 - Instead, visually teach the user using "clear_annotations", "find_text" (for locating words/numbers like "India" or "2026"!), "highlight", "arrow" (with clear "label" title + "detail" popup explanation when asked what an icon/button does!), "annotate", and "draw_path" (for tracing paths, routes, mazes, or step-by-step directional arrows directly on top of videos/images/pages!).
 - Example: if asked "what does the microphone button do?", emit {"type":"arrow","id":<mic_id>,"label":"Microphone","detail":"Click this icon to speak your prompt instead of typing it."} and {"type":"done","summary":"Explained the microphone button."}.
 - Example: if asked to solve a maze, trace a maze, or "give me a guide through this/that" while a maze image is visible on screen, ALWAYS emit {"type":"solve_maze","label":"Solved Maze"} and {"type":"done","summary":"Solved and traced the exact maze path."} — NEVER guess maze points with draw_path!
+- Marking details INSIDE a <video> or livestream frame (game HUD, elimination/kill counter, minimap, health bar, scoreboard, on-screen ad graphic, face, or object): those have NO DOM element! Do NOT pass the <video> id and do NOT emit "click" — read the exact normalized (0..1000) coordinates directly from the attached screenshot and emit {"type":"highlight","x":<0..1000>,"y":<0..1000>,"width":<40..220>,"height":<30..160>,"label":"<concise title>","style":"circle","detail":"<what is shown>"} (optionally with an "arrow" at the same coords).
 - You may use "scroll" gently if needed to bring a section into view before pointing at it.
 - Speak clear, concise instructions in "say" so the user knows exactly what to click or do, then finish with "done" (or "ask_user" if waiting for them to complete a step).`
       : `
@@ -290,7 +303,8 @@ export function formatSnapshotForPrompt(
     }
   }
 
-  const excerptLimit = compact ? 420 : 3600;
+  const hasCodingContext = snapshot.pageTextExcerpt.includes('CODING PROBLEM:');
+  const excerptLimit = compact ? (hasCodingContext ? 4500 : 420) : hasCodingContext ? 10500 : 3600;
   if (snapshot.pageTextExcerpt.trim() && excerptLimit > 0) {
     lines.push('', compact ? 'TEXT:' : 'VISIBLE PAGE TEXT EXCERPT:', snapshot.pageTextExcerpt.slice(0, excerptLimit));
   }
@@ -325,6 +339,7 @@ const VALID_TYPES = new Set<AgentAction['type']>([
   'draw_diagram',
   'copy_image',
   'paste_image',
+  'attach_file',
   'wait',
   'highlight',
   'arrow',
@@ -426,7 +441,11 @@ export function validateAction(raw: unknown): AgentAction | null {
     }
     case 'zoom': {
       const dir =
-        obj.direction === 'in' || obj.direction === 'out' || obj.direction === 'reset'
+        obj.direction === 'in' ||
+        obj.direction === 'out' ||
+        obj.direction === 'reset' ||
+        obj.direction === 'fit' ||
+        obj.direction === 'selection'
           ? obj.direction
           : undefined;
       const factor = toNum(obj.factor);
@@ -610,6 +629,8 @@ export function validateAction(raw: unknown): AgentAction | null {
       };
     case 'paste_image':
       return { type: 'paste_image', reason: toStr(obj.reason) };
+    case 'attach_file':
+      return { type: 'attach_file', name: toStr(obj.name)?.trim(), reason: toStr(obj.reason) };
     case 'wait':
       return { type: 'wait', ms: toNum(obj.ms), reason: toStr(obj.reason) };
     case 'highlight':
@@ -1350,6 +1371,21 @@ export function isGuideModeAllowed(action: AgentAction): boolean {
   );
 }
 
+export function isAttachmentDropTask(prompt: string): boolean {
+  const clean = prompt.trim();
+  if (!clean) return false;
+  const hasDropVerb =
+    /\b(send|email|mail|gmail|whatsapp|attach|upload|paste|drop|insert|post|share|put\s+(?:it|this|that|the\s+(?:photo|image|pic|picture|pdf|file|video|clip|attachment))|add\s+(?:it|this|that|the\s+(?:photo|image|pic|picture|pdf|file|video|clip|attachment))\s+to|excalidraw|slack|discord|telegram|message|dm|compose|reply\s+with|forward)\b/i.test(
+      clean
+    );
+  const pureAnalysis =
+    /^(?:please\s+|can\s+you\s+)?(?:identify|what\s+is|describe|explain|read|summarize|translate|analyze|check|solve)\b/i.test(
+      clean
+    ) && !hasDropVerb;
+  if (pureAnalysis) return false;
+  return hasDropVerb;
+}
+
 export function isMutatingOrNavAction(action: AgentAction): boolean {
   return (
     action.type === 'click' ||
@@ -1369,6 +1405,7 @@ export function isMutatingOrNavAction(action: AgentAction): boolean {
     action.type === 'drag' ||
     action.type === 'draw_stroke' ||
     action.type === 'draw_shapes' ||
-    action.type === 'paste_image'
+    action.type === 'paste_image' ||
+    action.type === 'attach_file'
   );
 }

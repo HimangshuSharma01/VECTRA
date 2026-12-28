@@ -2,8 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createWorkflowMacro, renameWorkflowMacroInList } from '../src/shared/macros';
 import {
+  isCameraReadTask,
   isEnterQuietModeCommand,
   matchResumeFromQuietPhrase,
+  normalizeTranslateLang,
+  parseActionModeCommand,
+  parseLiveTranslateCommand,
   parseTranslationRequest,
 } from '../src/shared/quiet-mode';
 
@@ -68,6 +72,47 @@ test('parseTranslationRequest handles spoken and typed translation phrases', () 
     sourceText: 'ni hao',
   });
   assert.equal(parseTranslationRequest('open YouTube'), null);
+  assert.equal(parseTranslationRequest('translate to Hindi'), null);
+});
+
+test('parseActionModeCommand matches open/close Action Live and optional language without false positives', () => {
+  assert.deepEqual(parseActionModeCommand('open action mode'), { command: 'open' });
+  assert.deepEqual(parseActionModeCommand('Open up action mode please'), { command: 'open' });
+  assert.deepEqual(parseActionModeCommand('turn on action live'), { command: 'open' });
+  assert.deepEqual(parseActionModeCommand('open camera'), { command: 'open' });
+  assert.deepEqual(parseActionModeCommand('open lens'), { command: 'open' });
+  assert.deepEqual(parseActionModeCommand('open action mode and translate to Hindi'), {
+    command: 'open',
+    translateLang: 'Hindi',
+  });
+  assert.deepEqual(parseActionModeCommand('close action mode'), { command: 'close' });
+  assert.deepEqual(parseActionModeCommand('turn off camera'), { command: 'close' });
+  assert.equal(parseActionModeCommand('open GitHub Actions'), null);
+  assert.equal(parseActionModeCommand('open camera settings'), null);
+  assert.equal(parseActionModeCommand('open lenskart'), null);
+});
+
+test('isCameraReadTask detects compound camera/finger-counting prompts without false positives', () => {
+  assert.equal(
+    isCameraReadTask("open the action camera and get the number I'm showing through my fingers and write it down in a text box"),
+    true
+  );
+  assert.equal(isCameraReadTask('how many fingers am I holding up'), true);
+  assert.equal(isCameraReadTask('read what I am showing on the camera'), true);
+  assert.equal(isCameraReadTask('open Excalidraw and write two in a text box'), false);
+});
+
+test('parseLiveTranslateCommand and normalizeTranslateLang handle live caption toggles', () => {
+  assert.equal(parseLiveTranslateCommand('translate to Hindi'), 'Hindi');
+  assert.equal(parseLiveTranslateCommand('turn on live translation to Spanish'), 'Spanish');
+  assert.equal(parseLiveTranslateCommand('set captions to Japanese'), 'Japanese');
+  assert.equal(parseLiveTranslateCommand('turn on mandarin translation'), 'Chinese');
+  assert.equal(parseLiveTranslateCommand('turn off translation'), 'off');
+  assert.equal(parseLiveTranslateCommand('translate off'), 'off');
+  assert.equal(parseLiveTranslateCommand('translate ni hao to English'), null);
+  assert.equal(parseLiveTranslateCommand('translate to Hindi: good morning'), null);
+  assert.equal(normalizeTranslateLang('mandarin'), 'Chinese');
+  assert.equal(normalizeTranslateLang('OFF'), 'off');
 });
 
 test('renameWorkflowMacroInList renames safely and ignores empty names', () => {

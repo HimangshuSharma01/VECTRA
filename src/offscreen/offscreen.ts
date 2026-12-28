@@ -1,3 +1,8 @@
+import { FilesetResolver, GestureRecognizer } from '@mediapipe/tasks-vision';
+import {
+  GestureStabilityDebouncer,
+  mapMediaPipeGestureToKind,
+} from '../shared/local-gesture';
 import type { ExtMessage, OffscreenEvent } from '../shared/types';
 
 function emit(event: OffscreenEvent): void {
@@ -142,6 +147,7 @@ let liveMicSource: MediaStreamAudioSourceNode | null = null;
 let liveWorkletNode: AudioWorkletNode | null = null;
 let liveMicMutedForPrivacy = false;
 let liveQuietMode = false;
+let liveTranslateLang = 'off';
 let liveSessionSeq = 0;
 let playbackCtx: AudioContext | null = null;
 let nextPlayTime = 0;
@@ -249,11 +255,12 @@ const VECTRA_LIVE_TOOLS = [
   },
   {
     name: 'zoom_page',
-    description: 'Easy direct action: natively zoom the active browser tab in, out, or reset to 100%.',
+    description:
+      'Easy direct action: zoom the active tab or Excalidraw canvas in, out, reset (100%), fit (show entire drawing on Excalidraw), or selection (focus pasted image/selected object on Excalidraw).',
     parameters: {
       type: 'OBJECT',
       properties: {
-        direction: { type: 'STRING', description: 'One of: in, out, reset' },
+        direction: { type: 'STRING', description: 'One of: in, out, reset, fit, selection' },
       },
       required: ['direction'],
     },
@@ -278,6 +285,70 @@ const VECTRA_LIVE_TOOLS = [
     name: 'clear_annotations',
     description: 'Easy direct action: clear all on-screen visual highlights and arrows.',
     parameters: { type: 'OBJECT', properties: {} },
+  },
+  {
+    name: 'set_action_mode',
+    description:
+      'Open or close VECTRA Action Live mode (camera Lens + live voice + live translated captions). Call with action="open" whenever the user says "open action mode", "turn on action mode", "open camera", "open lens", etc. Call with action="close" when they ask to close or exit Action mode.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: { type: 'STRING', description: 'One of: open, close' },
+        translateLang: {
+          type: 'STRING',
+          description:
+            'Optional live translation target language (English, Hindi, Spanish, French, German, Japanese, Chinese, Korean, Arabic, or off).',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'set_translate_language',
+    description:
+      'Turn on, switch, or turn off live translated captions inside Action Live (e.g. Hindi, English, Spanish, French, German, Japanese, Chinese, Korean, Arabic, or off).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        language: {
+          type: 'STRING',
+          description:
+            'Target language name (English, Hindi, Spanish, French, German, Japanese, Chinese, Korean, Arabic) or "off".',
+        },
+      },
+      required: ['language'],
+    },
+  },
+  {
+    name: 'set_control_mode',
+    description:
+      'Turn VECTRA Gesture Control mode inside Action Live ON or OFF. Call with enabled=true when the user says "open control option", "open control mode", "turn on control mode", or "start gesture control".',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        enabled: { type: 'BOOLEAN', description: 'true to turn Control mode on, false to turn it off.' },
+      },
+      required: ['enabled'],
+    },
+  },
+  {
+    name: 'bind_gesture',
+    description:
+      'Save/bind a hand gesture inside VECTRA Gesture Control to a browser action (go_back, go_forward, scroll_up, scroll_down, reload, new_tab, stop) or saved workflow name. VECTRA DOES support custom gesture bindings — call this tool instead of refusing!',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        gesture: {
+          type: 'STRING',
+          description: 'One of: thumbs_up, thumbs_down, victory (two fingers), open_palm, fist, pointing_up, ok_sign',
+        },
+        actionOrWorkflow: {
+          type: 'STRING',
+          description: 'Built-in action (go_back, go_forward, scroll_up, scroll_down, reload, new_tab, stop) or workflow name.',
+        },
+      },
+      required: ['gesture', 'actionOrWorkflow'],
+    },
   },
 ];
 
@@ -431,11 +502,12 @@ async function startGeminiLive(opts: {
       if (sc.inputTranscription?.text) {
         emit({ kind: 'gemini_transcript_in', text: sc.inputTranscription.text });
       }
-      if (!liveQuietMode && sc.outputTranscription?.text) {
+      const suppressVoiceOut = liveQuietMode || (Boolean(liveTranslateLang) && liveTranslateLang !== 'off');
+      if (!suppressVoiceOut && sc.outputTranscription?.text) {
         emit({ kind: 'gemini_transcript_out', text: sc.outputTranscription.text });
       }
       const parts = sc.modelTurn?.parts;
-      if (!liveQuietMode && Array.isArray(parts)) {
+      if (!suppressVoiceOut && Array.isArray(parts)) {
         for (const p of parts) {
           if (p.inlineData?.data && (p.inlineData.mimeType ?? '').includes('audio/pcm')) {
             playPcm24k(p.inlineData.data);
@@ -488,6 +560,7 @@ function cleanupGeminiLive(): void {
   liveWs = null;
   liveMicMutedForPrivacy = false;
   liveQuietMode = false;
+  liveTranslateLang = 'off';
 }
 
 function stopGeminiLive(): void {
@@ -508,8 +581,280 @@ function stopGeminiLive(): void {
   cleanupGeminiLive();
 }
 
+// ── Global Extension-Origin Camera Engine (works on EVERY website!) ──────────
+let camStream: MediaStream | null = null;
+let camVideo: HTMLVideoElement | null = null;
+let camPreviewTimer: ReturnType<typeof setInterval> | null = null;
+let camLiveTimer: ReturnType<typeof setInterval> | null = null;
+let camSeq = 0;
+
+// ── On-Device MediaPipe Hands / GestureRecognizer (0 API calls, <50ms) ───────
+let localControlEnabled = false;
+let localGestureTimer: ReturnType<typeof setInterval> | null = null;
+let localGestureRecognizer: GestureRecognizer | null = null;
+let localGestureInitPromise: Promise<boolean> | null = null;
+let lastVideoTimestampMs = -1;
+const localGestureDebouncer = new GestureStabilityDebouncer(2, 850, 2800);
+
+async function ensureLocalGestureRecognizer(): Promise<boolean> {
+  if (localGestureRecognizer) return true;
+  if (localGestureInitPromise) return localGestureInitPromise;
+  localGestureInitPromise = (async () => {
+    try {
+      const vision = await FilesetResolver.forVisionTasks(chrome.runtime.getURL('mediapipe'));
+      localGestureRecognizer = await GestureRecognizer.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath: chrome.runtime.getURL('mediapipe/gesture_recognizer.task'),
+          delegate: 'CPU',
+        },
+        runningMode: 'VIDEO',
+        numHands: 1,
+      });
+      emit({ kind: 'local_gesture_status', available: true });
+      return true;
+    } catch (err) {
+      localGestureRecognizer = null;
+      emit({
+        kind: 'local_gesture_status',
+        available: false,
+        reason: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    } finally {
+      localGestureInitPromise = null;
+    }
+  })();
+  return localGestureInitPromise;
+}
+
+function stopLocalGestureLoop(): void {
+  if (localGestureTimer) {
+    clearInterval(localGestureTimer);
+    localGestureTimer = null;
+  }
+  localGestureDebouncer.reset();
+}
+
+async function startLocalGestureLoop(): Promise<void> {
+  stopLocalGestureLoop();
+  if (!localControlEnabled || !camVideo) return;
+  const ready = await ensureLocalGestureRecognizer();
+  if (!ready || !localControlEnabled || !camVideo) return;
+  const activeSeq = camSeq;
+  localGestureTimer = setInterval(() => {
+    if (
+      activeSeq !== camSeq ||
+      !localControlEnabled ||
+      !localGestureRecognizer ||
+      !camVideo ||
+      camVideo.readyState < 2
+    ) {
+      return;
+    }
+    const nowMs = Math.max(lastVideoTimestampMs + 1, Math.round(performance.now()));
+    lastVideoTimestampMs = nowMs;
+    try {
+      const t0 = performance.now();
+      const res = localGestureRecognizer.recognizeForVideo(camVideo, nowMs);
+      const latencyMs = Math.max(1, Math.round(performance.now() - t0));
+      const top = res.gestures?.[0]?.[0];
+      const landmarks = res.landmarks?.[0] ?? null;
+      const mapped = mapMediaPipeGestureToKind(
+        top?.categoryName ?? null,
+        top?.score ?? 0,
+        landmarks
+      );
+      const stable = localGestureDebouncer.push(mapped?.gesture ?? null, Date.now());
+      if (stable && mapped) {
+        emit({
+          kind: 'local_gesture',
+          gesture: stable,
+          confidence: mapped.confidence,
+          latencyMs,
+        });
+      }
+    } catch {
+      // ignore transient frame error
+    }
+  }, 120);
+}
+
+function grabCamFrame(maxW: number, quality: number): string | null {
+  if (!camVideo || !camVideo.videoWidth || !camVideo.videoHeight) return null;
+  const scale = Math.min(1, maxW / camVideo.videoWidth);
+  const w = Math.max(1, Math.round(camVideo.videoWidth * scale));
+  const h = Math.max(1, Math.round(camVideo.videoHeight * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.drawImage(camVideo, 0, 0, w, h);
+  return canvas.toDataURL('image/jpeg', quality);
+}
+
+function stopGlobalCamera(): void {
+  camSeq++;
+  stopLocalGestureLoop();
+  if (camPreviewTimer) {
+    clearInterval(camPreviewTimer);
+    camPreviewTimer = null;
+  }
+  if (camLiveTimer) {
+    clearInterval(camLiveTimer);
+    camLiveTimer = null;
+  }
+  if (camStream) {
+    for (const t of camStream.getTracks()) t.stop();
+    camStream = null;
+  }
+  if (camVideo) {
+    camVideo.srcObject = null;
+    camVideo.remove();
+    camVideo = null;
+  }
+  emit({ kind: 'camera_stopped' });
+}
+
+async function startGlobalCamera(): Promise<boolean> {
+  if (camStream && camVideo) {
+    emit({ kind: 'camera_started' });
+    return true;
+  }
+  const seq = ++camSeq;
+  try {
+    const perm = await navigator.permissions?.query({ name: 'camera' as PermissionName });
+    if (perm && (perm.state === 'prompt' || perm.state === 'denied')) {
+      emit({
+        kind: 'camera_error',
+        error: 'Click "Allow Camera" once in the opened tab to enable camera on every website.',
+        needsPermission: true,
+      });
+      return false;
+    }
+  } catch {
+    // permissions API optional
+  }
+
+  let stream: MediaStream;
+  try {
+    // Prefer front-facing user camera at native 4:3 (MacBook FaceTime HD / Center Stage)
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 960 } },
+      audio: false,
+    });
+  } catch (err) {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    } catch (innerErr) {
+      if (seq !== camSeq) return false;
+      const msg = innerErr instanceof Error ? innerErr.message : err instanceof Error ? err.message : String(innerErr);
+      const needsPerm = /not-?allowed|denied|dismissed/i.test(msg);
+      emit({
+        kind: 'camera_error',
+        error: needsPerm
+          ? 'Click "Allow Camera" once in the opened tab to enable camera on every website.'
+          : `Camera unavailable: ${msg}`,
+        needsPermission: needsPerm,
+      });
+      return false;
+    }
+  }
+
+  if (seq !== camSeq) {
+    for (const t of stream.getTracks()) t.stop();
+    return false;
+  }
+
+  const video = document.createElement('video');
+  video.autoplay = true;
+  video.playsInline = true;
+  video.muted = true;
+  video.srcObject = stream;
+  video.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:320px;height:180px;opacity:0;';
+  document.body.appendChild(video);
+
+  try {
+    await video.play();
+  } catch {
+    // keep going — frames may still arrive
+  }
+
+  if (seq !== camSeq) {
+    video.remove();
+    for (const t of stream.getTracks()) t.stop();
+    return false;
+  }
+
+  camStream = stream;
+  camVideo = video;
+  emit({ kind: 'camera_started' });
+
+  // Smooth ~8fps 512px preview frames forwarded to the active tab's floating notch/chat dock
+  // (keeps MacBook clarity without choking the MV3 service worker IPC or Live WebSocket heartbeat).
+  camPreviewTimer = setInterval(() => {
+    if (seq !== camSeq || !camVideo || camVideo.readyState < 2) return;
+    const dataUrl = grabCamFrame(512, 0.72);
+    if (dataUrl) emit({ kind: 'camera_frame', dataUrl });
+  }, 125);
+
+  // Throttled ~0.67fps frames streamed into Gemini Live WebSocket when open (avoids WS frame-rate disconnects)
+  camLiveTimer = setInterval(() => {
+    if (seq !== camSeq || !camVideo || !liveWs || liveWs.readyState !== WebSocket.OPEN) return;
+    const dataUrl = grabCamFrame(512, 0.68);
+    const b64 = dataUrl?.split(',')[1];
+    if (b64) {
+      liveWs.send(
+        JSON.stringify({
+          realtimeInput: {
+            mediaChunks: [{ mimeType: 'image/jpeg', data: b64 }],
+          },
+        })
+      );
+    }
+  }, 1500);
+
+  if (localControlEnabled) {
+    void startLocalGestureLoop();
+  }
+
+  return true;
+}
+
+async function snapGlobalCamera(opts: { prompt?: string; attachOnly?: boolean }): Promise<void> {
+  const wasRunning = Boolean(camStream && camVideo);
+  if (!wasRunning) {
+    const ok = await startGlobalCamera();
+    if (!ok) return;
+    await new Promise((r) => setTimeout(r, 420));
+  }
+  const dataUrl = grabCamFrame(960, 0.85);
+  if (dataUrl) {
+    emit({
+      kind: 'camera_snap',
+      dataUrl,
+      prompt: opts.prompt,
+      attachOnly: opts.attachOnly,
+    });
+  } else {
+    emit({ kind: 'camera_error', error: 'Camera frame not ready yet — try again in a moment.' });
+  }
+  if (!wasRunning) {
+    stopGlobalCamera();
+  }
+}
+
 chrome.runtime.onMessage.addListener((msg: ExtMessage) => {
   switch (msg.type) {
+    case 'OFFSCREEN_START_CAMERA':
+      void startGlobalCamera();
+      break;
+    case 'OFFSCREEN_STOP_CAMERA':
+      stopGlobalCamera();
+      break;
+    case 'OFFSCREEN_CAMERA_SNAP':
+      void snapGlobalCamera({ prompt: msg.prompt, attachOnly: msg.attachOnly });
+      break;
     case 'OFFSCREEN_START_WHISPER':
       void startWhisper(msg);
       break;
@@ -535,6 +880,20 @@ chrome.runtime.onMessage.addListener((msg: ExtMessage) => {
       liveQuietMode = Boolean(msg.quiet);
       if (liveQuietMode) {
         stopGeminiPlaybackQueue();
+      }
+      break;
+    case 'OFFSCREEN_SET_TRANSLATE_LANG':
+      liveTranslateLang = msg.lang || 'off';
+      if (liveTranslateLang !== 'off') {
+        stopGeminiPlaybackQueue();
+      }
+      break;
+    case 'OFFSCREEN_SET_CONTROL_MODE':
+      localControlEnabled = Boolean(msg.enabled);
+      if (localControlEnabled) {
+        void startLocalGestureLoop();
+      } else {
+        stopLocalGestureLoop();
       }
       break;
     case 'OFFSCREEN_GEMINI_SEND_FRAME':

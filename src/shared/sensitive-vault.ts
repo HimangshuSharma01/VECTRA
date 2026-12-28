@@ -203,6 +203,31 @@ export class SensitiveVault {
   }
 
   /**
+   * Returns a map of active EMAIL tokens -> plaintext email address for local workflow saving.
+   * Strictly excludes OTP and PHONE entries so ephemeral auth secrets are never persisted.
+   */
+  async peekEmailMap(): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    const subtle = getSubtleCrypto();
+    if (!this.key || !subtle) return out;
+    for (const [token, entry] of this.entries.entries()) {
+      if (entry.kind !== 'EMAIL') continue;
+      try {
+        const plainBuf = await subtle.decrypt(
+          { name: 'AES-GCM', iv: entry.iv },
+          this.key,
+          entry.ciphertext
+        );
+        const plain = new TextDecoder().decode(plainBuf).trim();
+        if (plain) out[token] = plain;
+      } catch {
+        // skip unreadable entry
+      }
+    }
+    return out;
+  }
+
+  /**
    * Decrypts placeholders transiently in RAM WITHOUT burning them yet, so a failed DOM type
    * (e.g., clicking a non-editable wrapper or pausing mid-step) can safely retry on the right input
    * without ever falling back to typing literal {{VECTRA_...}} text.

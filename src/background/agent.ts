@@ -1,11 +1,28 @@
+import { isConversationalQuery } from '../shared/chat-router';
+import {
+  isTabRestricted,
+  parseTabShieldCommand,
+  toggleTabRestrictedId,
+} from '../shared/tab-shield';
 import { CheckpointManager, isUndoCommand } from '../shared/checkpoints';
+import { ModelCooldownTracker } from '../shared/cooldown';
+import {
+  isCodeSnippetOrIntent,
+  isCodingProblemTask,
+  isCodingProblemUrl,
+} from '../shared/coding';
 import {
   appendAuditEntry,
   evaluateEnterprisePolicy,
   verifyAuditChain,
   type AuditEntry,
 } from '../shared/enterprise';
-import { buildPresetShapes, type PresetDiagramKind } from '../shared/excalidraw';
+import {
+  buildPresetShapes,
+  isCanvasViewFitIntent,
+  isExcalidrawUrl,
+  type PresetDiagramKind,
+} from '../shared/excalidraw';
 import { buildFallbackChain, isRateLimitOrTransientError } from '../shared/fallback';
 import { detectHumanHandoff } from '../shared/handoff';
 import {
@@ -19,14 +36,17 @@ import { runLlmTurn } from '../shared/llm';
 import {
   createWorkflowMacro,
   estimateMacroTokensSaved,
+  hasUnresolvedEmailToken,
   loadWorkflowMacros,
+  prepareMacroStepForReplay,
   renameWorkflowMacroInList,
+  resolveEmailTokens,
   sanitizeActionForMacro,
   saveWorkflowMacros,
   type MacroStep,
   type WorkflowMacro,
 } from '../shared/macros';
-import { parseTranslationRequest } from '../shared/quiet-mode';
+import { isCameraReadTask, parseTranslationRequest } from '../shared/quiet-mode';
 import { solveMazeFromImageData } from '../shared/maze-solver';
 import {
   generateNanoBananaImage,
@@ -41,11 +61,14 @@ import {
 } from '../shared/mode-router';
 import { FAST_GEMINI_MODEL } from '../shared/model-router';
 import {
+  CODING_WORKER_TIMEOUT_MS,
+  FALLBACK_CODING_TIMEOUT_MS,
   HYDROGEN_WORKER_TIMEOUT_MS,
   MAX_SUPERVISOR_CALLS_PER_TASK,
   SUPERVISOR_FALLBACK_MODEL,
   SUPERVISOR_MODEL,
   SUPERVISOR_TIMEOUT_MS,
+  WORKER_TURN_TIMEOUT_MS,
   buildSupervisorAuditMessages,
   buildSupervisorCorrectionMessages,
   buildSupervisorPlanMessages,
@@ -63,6 +86,7 @@ import {
 import {
   buildSystemPrompt,
   formatSnapshotForPrompt,
+  isAttachmentDropTask,
   isGuideModeAllowed,
   isMutatingOrNavAction,
   matchOpenTab,
@@ -71,7 +95,46 @@ import {
   resolveSplitViewIntent,
   resolveTabSwitchIntent,
 } from '../shared/protocol';
-import { classifyActionRisk, isRestrictedBrowserUrl, isUrlBlocked } from '../shared/safety';
+import {
+  DEFAULT_GESTURE_BINDINGS,
+  GESTURE_LABELS,
+  appendGestureBinding,
+  loadGestureBindings,
+  parseGestureClassifierReply,
+  removeGestureBindingFromList,
+  saveGestureBindings,
+  type GestureBinding,
+  type GestureKind,
+} from '../shared/gesture-control';
+import {
+  formatActiveSkillsContext,
+  loadSkills,
+  matchSkillsForPrompt,
+  parseSkillFile,
+  removeSkillFromList,
+  saveSkills,
+  toggleSkillInList,
+  upsertSkillInList,
+  type VectraSkill,
+} from '../shared/skills';
+import {
+  addSiteNoteToMemory,
+  applySpellingCorrections,
+  createEmptyPersonalMemory,
+  formatPersonalMemoryContext,
+  loadPersonalMemory,
+  removeSiteNoteFromMemory,
+  removeSpellingRule,
+  savePersonalMemory,
+  upsertSpellingRule,
+  type PersonalMemory,
+} from '../shared/personal-memory';
+import {
+  classifyActionRisk,
+  isEmailRecipientField,
+  isRestrictedBrowserUrl,
+  isUrlBlocked,
+} from '../shared/safety';
 import {
   buildSelectorFingerprint,
   loadSelectorMemory,
@@ -107,6 +170,7 @@ import {
   sendToTab,
   waitForTabComplete,
 } from './capture';
+import { readMainWorldCodeEditor, writeMainWorldCodeEditor } from './editor-bridge';
 import { clickSubFrameByLabel, inspectSubFrames } from './frame-bridge';
 
 const SESSION_KEY = 'vectra_session_v1';
@@ -118,6 +182,7 @@ function uid(): string {
 
 export type SpeakCallback = (text: string, interrupt?: boolean) => Promise<void>;
 export type StopSpeakCallback = () => Promise<void>;
+export type EnsureCameraCallback = () => Promise<string | null>;
 
 export class AgentOrchestrator {
   private state: SessionState;
@@ -129,6 +194,8 @@ export class AgentOrchestrator {
   private previousTabId: number | null = null;
   private speakCb: SpeakCallback;
   private stopSpeakCb: StopSpeakCallback;
+  private ensureCameraReadyCb?: EnsureCameraCallback;
+  private latestCameraFrameUrl: string | null = null;
   private pausedFlag = false;
   private syncedTabIds = new Set<number>();
   private hostOs: HostOs = 'other';
@@ -138,13 +205,31 @@ export class AgentOrchestrator {
   private lastRunMacroSteps: MacroStep[] = [];
   private lastRunStartUrl = '';
   private lastRunGoal = '';
+  private lastRunEmailMap: Record<string, string> = {};
   private selectorMemory: SelectorFingerprint[] = [];
+  private personalMemory: PersonalMemory = createEmptyPersonalMemory();
+  private skills: VectraSkill[] = [];
+  private shareTabContext = true;
+  private restrictedTabIds: number[] = [];
+  private lastUnrestrictedTabId: number | null = null;
+  private gestureBindings: GestureBinding[] = [...DEFAULT_GESTURE_BINDINGS];
+  private modelCooldowns = new ModelCooldownTracker();
+  private lastGestureTriggerAt = 0;
+  private lastClassifiedFrameSig = '';
+  private gestureClassifyInFlight = false;
   private auditChain: AuditEntry[] = [];
   private liveAudioMutedForPrivacy = false;
+  private userAttachments: MediaAttachment[] = [];
+  private lastAttachment: MediaAttachment | null = null;
 
-  constructor(speakCb: SpeakCallback, stopSpeakCb: StopSpeakCallback) {
+  constructor(
+    speakCb: SpeakCallback,
+    stopSpeakCb: StopSpeakCallback,
+    ensureCameraReadyCb?: EnsureCameraCallback
+  ) {
     this.speakCb = speakCb;
     this.stopSpeakCb = stopSpeakCb;
+    this.ensureCameraReadyCb = ensureCameraReadyCb;
     this.state = {
       status: 'idle',
       mode: 'drive',
@@ -196,6 +281,9 @@ export class AgentOrchestrator {
         if (Array.isArray(data.transcript)) this.state.transcript = data.transcript.slice(-80);
         if (typeof data.overlayVisible === 'boolean') this.state.overlayVisible = data.overlayVisible;
         if (typeof data.activeTabId === 'number') this.state.activeTabId = data.activeTabId;
+        if (Array.isArray(data.restrictedTabIds)) {
+          this.restrictedTabIds = data.restrictedTabIds.filter((id): id is number => typeof id === 'number');
+        }
       }
       const savedDock = saved[DOCK_ANCHOR_KEY] as DockAnchor | undefined;
       if (savedDock && typeof savedDock.zone === 'string' && typeof savedDock.orientation === 'string') {
@@ -209,9 +297,14 @@ export class AgentOrchestrator {
     if (tab?.id !== undefined) {
       this.state.activeTabId = tab.id;
       this.state.activeUrl = tab.url ?? '';
+      this.state.activeTabTitle = tab.title ?? '';
+      this.state.activeTabFaviconUrl = tab.favIconUrl ?? '';
     }
     this.macros = await loadWorkflowMacros();
     this.selectorMemory = await loadSelectorMemory();
+    this.personalMemory = await loadPersonalMemory();
+    this.skills = await loadSkills();
+    this.gestureBindings = await loadGestureBindings();
     this.syncAuxStateFields();
   }
 
@@ -220,6 +313,12 @@ export class AgentOrchestrator {
     this.state.lastRunRecordableSteps = this.lastRunMacroSteps.length;
     this.state.liveAudioMutedForPrivacy = this.liveAudioMutedForPrivacy;
     this.state.auditChainCount = this.auditChain.length;
+    this.state.personalMemory = this.personalMemory;
+    this.state.shareTabContext = this.shareTabContext;
+    this.state.restrictedTabIds = [...this.restrictedTabIds];
+    this.state.activeTabProtected = isTabRestricted(this.state.activeTabId, this.restrictedTabIds);
+    this.state.skills = this.skills;
+    this.state.gestureBindings = this.gestureBindings;
     this.state.macros = this.macros.map((m) => ({
       id: m.id,
       name: m.name,
@@ -230,6 +329,375 @@ export class AgentOrchestrator {
     }));
   }
 
+  getPersonalMemory(): PersonalMemory {
+    return this.personalMemory;
+  }
+
+  applySpellings(text: string): string {
+    return applySpellingCorrections(text, this.personalMemory);
+  }
+
+  async addSpellingRule(wrong: string, right: string): Promise<void> {
+    this.personalMemory = upsertSpellingRule(this.personalMemory, wrong, right);
+    await savePersonalMemory(this.personalMemory);
+    this.syncAuxStateFields();
+    this.addEntry({
+      role: 'system',
+      text: `Memory saved: "${wrong.trim()}" -> "${right.trim()}"`,
+      status: 'ok',
+    });
+    await this.broadcast();
+  }
+
+  async deleteSpellingRule(wrong: string): Promise<void> {
+    this.personalMemory = removeSpellingRule(this.personalMemory, wrong);
+    await savePersonalMemory(this.personalMemory);
+    this.syncAuxStateFields();
+    await this.broadcast();
+  }
+
+  async addSiteNote(host: string, note: string): Promise<void> {
+    this.personalMemory = addSiteNoteToMemory(this.personalMemory, host, note);
+    await savePersonalMemory(this.personalMemory);
+    this.syncAuxStateFields();
+    const label = host === '*' ? 'Global' : host;
+    this.addEntry({
+      role: 'system',
+      text: `Memory saved (${label}): ${note.trim()}`,
+      status: 'ok',
+    });
+    await this.broadcast();
+  }
+
+  async deleteSiteNote(id: string): Promise<void> {
+    this.personalMemory = removeSiteNoteFromMemory(this.personalMemory, id);
+    await savePersonalMemory(this.personalMemory);
+    this.syncAuxStateFields();
+    await this.broadcast();
+  }
+
+  async setShareTabContext(enabled: boolean): Promise<void> {
+    this.shareTabContext = enabled;
+    this.state.shareTabContext = enabled;
+    await this.broadcast();
+  }
+
+  isTabProtected(tabId: number | null | undefined): boolean {
+    return isTabRestricted(tabId, this.restrictedTabIds);
+  }
+
+  onTabClosed(tabId: number): void {
+    if (this.restrictedTabIds.includes(tabId)) {
+      this.restrictedTabIds = this.restrictedTabIds.filter((id) => id !== tabId);
+      this.syncAuxStateFields();
+      void this.persist();
+    }
+    if (this.lastUnrestrictedTabId === tabId) {
+      this.lastUnrestrictedTabId = null;
+    }
+  }
+
+  async toggleTabProtected(tabId: number, forceRestricted?: boolean): Promise<boolean> {
+    const res =
+      typeof forceRestricted === 'boolean'
+        ? {
+            restricted: forceRestricted,
+            next: forceRestricted
+              ? Array.from(new Set([...this.restrictedTabIds, tabId]))
+              : this.restrictedTabIds.filter((id) => id !== tabId),
+          }
+        : toggleTabRestrictedId(tabId, this.restrictedTabIds);
+    this.restrictedTabIds = res.next;
+    if (res.restricted && this.lastUnrestrictedTabId === tabId) {
+      this.lastUnrestrictedTabId = null;
+    }
+    this.syncAuxStateFields();
+    this.addEntry({
+      role: 'system',
+      text: res.restricted
+        ? 'Tab protected — VECTRA will not read, screenshot, or act on this tab.'
+        : 'Tab unlocked — VECTRA can interact with this tab again.',
+      status: 'info',
+    });
+    await this.persist();
+    await this.broadcast();
+    return res.restricted;
+  }
+
+  async addSkill(rawText: string, filename?: string): Promise<{ ok: boolean; message: string }> {
+    const parsed = parseSkillFile(rawText, filename);
+    if (!parsed) {
+      return {
+        ok: false,
+        message: 'Could not parse skill file. Use a Markdown SKILL.md (optional YAML frontmatter) or JSON skill file.',
+      };
+    }
+    this.skills = upsertSkillInList(this.skills, parsed);
+    await saveSkills(this.skills);
+    this.syncAuxStateFields();
+    this.addEntry({
+      role: 'system',
+      text: `Skill installed: @${parsed.name} — ${parsed.description}`,
+      status: 'ok',
+    });
+    await this.broadcast();
+    return { ok: true, message: `Installed skill @${parsed.name}` };
+  }
+
+  async toggleSkill(id: string, enabled: boolean): Promise<void> {
+    this.skills = toggleSkillInList(this.skills, id, enabled);
+    await saveSkills(this.skills);
+    this.syncAuxStateFields();
+    await this.broadcast();
+  }
+
+  async deleteSkill(id: string): Promise<void> {
+    this.skills = removeSkillFromList(this.skills, id);
+    await saveSkills(this.skills);
+    this.syncAuxStateFields();
+    await this.broadcast();
+  }
+
+  getMacrosSummary(): Array<{ id: string; name: string }> {
+    return this.macros.map((m) => ({ id: m.id, name: m.name }));
+  }
+
+  async rememberWhatUserDid(): Promise<{ ok: boolean; message: string }> {
+    if (this.lastRunMacroSteps.length > 0) {
+      return await this.saveLastRunAsMacro(this.lastRunGoal || 'Remembered workflow');
+    }
+    const lastAction = [...this.state.transcript]
+      .reverse()
+      .find((t) => t.role === 'action' && t.status === 'ok');
+    if (lastAction) {
+      const host = (() => {
+        try {
+          return new URL(lastAction.tabUrl || this.state.activeUrl).hostname.replace(/^www\./i, '').toLowerCase() || '*';
+        } catch {
+          return '*';
+        }
+      })();
+      await this.addSiteNote(host, `Prefer repeating: ${lastAction.text.slice(0, 180)}`);
+      return { ok: true, message: `Saved site memory for ${host}` };
+    }
+    return {
+      ok: false,
+      message: 'Nothing recent to remember yet — run one action or task first, then say "Remember what I did right now".',
+    };
+  }
+
+  async setControlMode(enabled: boolean): Promise<void> {
+    this.state.controlModeEnabled = enabled;
+    if (!enabled) {
+      this.state.lastGestureLabel = null;
+      this.lastClassifiedFrameSig = '';
+    }
+    this.addEntry({
+      role: 'system',
+      text: enabled
+        ? 'Gesture Control ON — show thumbs up, victory (2 fingers), or your bound gestures.'
+        : 'Gesture Control OFF.',
+      status: 'info',
+    });
+    await this.broadcast();
+  }
+
+  async addGestureBinding(spec: Omit<GestureBinding, 'id'>): Promise<void> {
+    this.gestureBindings = appendGestureBinding(this.gestureBindings, spec);
+    await saveGestureBindings(this.gestureBindings);
+    this.syncAuxStateFields();
+    this.addEntry({
+      role: 'system',
+      text: `Bound ${GESTURE_LABELS[spec.gesture]} -> ${spec.label}`,
+      status: 'ok',
+    });
+    await this.broadcast();
+  }
+
+  async removeGestureBinding(id: string): Promise<void> {
+    this.gestureBindings = removeGestureBindingFromList(this.gestureBindings, id);
+    await saveGestureBindings(this.gestureBindings);
+    this.syncAuxStateFields();
+    await this.broadcast();
+  }
+
+  async triggerGesture(gesture: GestureKind): Promise<{ ok: boolean; message: string }> {
+    const matches = this.gestureBindings.filter((b) => b.gesture === gesture);
+    if (matches.length === 0) {
+      return { ok: false, message: `No workflow/action bound to ${GESTURE_LABELS[gesture]}.` };
+    }
+    const labels = matches.map((b) => b.label).join(' + ');
+    this.state.lastGestureLabel = `${GESTURE_LABELS[gesture]} -> ${labels}`;
+    this.addEntry({
+      role: 'system',
+      text: `Gesture: ${GESTURE_LABELS[gesture]} -> ${labels}`,
+      status: 'ok',
+    });
+    await this.broadcast();
+
+    const tab = await getActiveTab();
+    for (const binding of matches) {
+      if (binding.targetKind === 'workflow') {
+        void this.runMacro(binding.targetId);
+        continue;
+      }
+      if (binding.targetKind === 'task' && binding.taskPrompt?.trim()) {
+        if (
+          this.state.status === 'thinking' ||
+          this.state.status === 'acting' ||
+          this.state.status === 'awaiting_confirm'
+        ) {
+          this.addEntry({
+            role: 'system',
+            text: `Skipped gesture task "${binding.label}" because another task is already running.`,
+            status: 'info',
+          });
+          continue;
+        }
+        void this.startPrompt(binding.taskPrompt.trim(), 'drive');
+        continue;
+      }
+      if (binding.targetId === 'stop') {
+        await this.stop('Stopped by gesture.');
+      } else if (binding.targetId === 'go_back' && tab?.id !== undefined) {
+        await chrome.tabs.goBack(tab.id).catch(() => {});
+      } else if (binding.targetId === 'go_forward' && tab?.id !== undefined) {
+        await chrome.tabs.goForward(tab.id).catch(() => {});
+      } else if (binding.targetId === 'reload' && tab?.id !== undefined) {
+        await chrome.tabs.reload(tab.id).catch(() => {});
+      } else if (binding.targetId === 'new_tab') {
+        await chrome.tabs.create({ active: true }).catch(() => {});
+      } else if (binding.targetId === 'scroll_up' && tab?.id !== undefined) {
+        await sendToTab(tab.id, {
+          type: 'CONTENT_EXEC_ACTION',
+          mode: 'drive',
+          action: { type: 'scroll', direction: 'up' },
+        });
+      } else if (binding.targetId === 'scroll_down' && tab?.id !== undefined) {
+        await sendToTab(tab.id, {
+          type: 'CONTENT_EXEC_ACTION',
+          mode: 'drive',
+          action: { type: 'scroll', direction: 'down' },
+        });
+      }
+    }
+    return { ok: true, message: this.state.lastGestureLabel };
+  }
+
+  async handleLocalGesture(
+    gesture: GestureKind,
+    confidence: number,
+    latencyMs: number
+  ): Promise<void> {
+    if (
+      !this.state.controlModeEnabled ||
+      !this.state.actionCameraActive ||
+      this.state.quietMode ||
+      this.state.status === 'thinking' ||
+      this.state.status === 'acting' ||
+      this.state.status === 'awaiting_confirm'
+    ) {
+      return;
+    }
+    const now = Date.now();
+    if (now - this.lastGestureTriggerAt < 2800) return;
+    const hasBinding = this.gestureBindings.some((b) => b.gesture === gesture);
+    const pct = Math.round(confidence * 100);
+    if (hasBinding) {
+      this.lastGestureTriggerAt = now;
+      await this.triggerGesture(gesture);
+      if (this.state.lastGestureLabel) {
+        this.state.lastGestureLabel = `${this.state.lastGestureLabel} (local ${latencyMs}ms)`;
+        await this.broadcast();
+      }
+    } else {
+      this.state.lastGestureLabel = `Seen: ${GESTURE_LABELS[gesture]} (${pct}% · local ${latencyMs}ms, unbound)`;
+      await this.broadcast();
+    }
+  }
+
+  async classifyLatestCameraGesture(): Promise<void> {
+    if (
+      this.gestureClassifyInFlight ||
+      !this.state.controlModeEnabled ||
+      !this.state.actionCameraActive ||
+      !this.latestCameraFrameUrl ||
+      this.state.quietMode ||
+      this.state.status === 'thinking' ||
+      this.state.status === 'acting' ||
+      this.state.status === 'awaiting_confirm'
+    ) {
+      return;
+    }
+    if (Date.now() - this.lastGestureTriggerAt < 2800) return;
+
+    const frame = this.latestCameraFrameUrl;
+    const frameSig = `${frame.length}:${frame.slice(-48)}`;
+    if (frameSig === this.lastClassifiedFrameSig) return;
+
+    const settings = await loadSettings();
+    const apiKey = settings.providers.gemini?.apiKey?.trim();
+    if (!apiKey && !settings.proxyConfig?.enabled) return;
+
+    const model = FAST_GEMINI_MODEL;
+    const coolKey = `gemini:${model}`;
+    if (this.modelCooldowns.isCoolingDown(coolKey)) return;
+
+    this.gestureClassifyInFlight = true;
+    this.lastClassifiedFrameSig = frameSig;
+    const callAbort = new AbortController();
+    const timer = setTimeout(() => callAbort.abort(), 3500);
+    try {
+      const res = await runLlmTurn({
+        provider: 'gemini',
+        config: {
+          ...settings.providers.gemini,
+          model,
+          supportsVision: true,
+        },
+        messages: [
+          {
+            role: 'system',
+            text: 'Classify the single clearest hand gesture shown by the user into strict JSON only: {"gesture":"thumbs_up|thumbs_down|victory|open_palm|fist|pointing_up|ok_sign|none","confidence":0.0-1.0}. Note: "victory" means two fingers raised in a V/peace sign; "thumbs_up" means thumb raised clearly upward. If no clear hand gesture is held up, return {"gesture":"none","confidence":0.0}.',
+          },
+          {
+            role: 'user',
+            text: 'What clear hand gesture is shown? JSON only.',
+            imageDataUrl: frame,
+          },
+        ],
+        stream: false,
+        temperature: 0,
+        maxTokens: 60,
+        proxyConfig: settings.proxyConfig,
+        signal: callAbort.signal,
+        onAction: async () => {},
+      });
+      this.modelCooldowns.clear(coolKey);
+      const parsed = parseGestureClassifierReply(res.rawText);
+      if (parsed.gesture !== 'none' && parsed.confidence >= 0.72) {
+        const hasBinding = this.gestureBindings.some((b) => b.gesture === parsed.gesture);
+        if (hasBinding) {
+          this.lastGestureTriggerAt = Date.now();
+          await this.triggerGesture(parsed.gesture);
+        } else {
+          this.state.lastGestureLabel = `Seen: ${GESTURE_LABELS[parsed.gesture]} (unbound)`;
+          await this.broadcast();
+        }
+      }
+    } catch (err) {
+      if (isRateLimitOrTransientError(err)) {
+        this.modelCooldowns.markRateLimited(
+          coolKey,
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    } finally {
+      clearTimeout(timer);
+      this.gestureClassifyInFlight = false;
+    }
+  }
+
   private async setLiveAudioPrivacyMute(muted: boolean, reason?: string): Promise<void> {
     if (this.liveAudioMutedForPrivacy === muted) return;
     this.liveAudioMutedForPrivacy = muted;
@@ -238,6 +706,10 @@ export class AgentOrchestrator {
     if (muted && reason) {
       this.addEntry({ role: 'system', text: reason, status: 'info' });
     }
+  }
+
+  setLatestCameraFrame(dataUrl: string | null): void {
+    this.latestCameraFrameUrl = dataUrl;
   }
 
   getAuditChain(): AuditEntry[] {
@@ -258,9 +730,12 @@ export class AgentOrchestrator {
 
   async saveLastRunAsMacro(customName?: string): Promise<{ ok: boolean; message: string }> {
     const macro = createWorkflowMacro({
-      name: customName?.trim() || this.lastRunGoal.slice(0, 48) || 'Saved workflow',
+      // Do NOT slice before createWorkflowMacro — slicing early truncates {{VECTRA_EMAIL_1}} into "{{"!
+      name: customName?.trim() || this.lastRunGoal || 'Saved workflow',
       startUrl: this.lastRunStartUrl || this.state.activeUrl,
+      originalGoal: this.lastRunGoal,
       steps: this.lastRunMacroSteps,
+      emailMap: this.lastRunEmailMap,
     });
     if (!macro) {
       return { ok: false, message: 'No recordable non-sensitive Drive steps from the last run yet.' };
@@ -280,6 +755,18 @@ export class AgentOrchestrator {
   async renameMacro(id: string, name: string): Promise<void> {
     this.macros = renameWorkflowMacroInList(this.macros, id, name);
     await saveWorkflowMacros(this.macros);
+    const updated = this.macros.find((m) => m.id === id);
+    if (updated) {
+      let changedBindings = false;
+      this.gestureBindings = this.gestureBindings.map((b) => {
+        if (b.targetKind === 'workflow' && b.targetId === id && b.label !== updated.name) {
+          changedBindings = true;
+          return { ...b, label: updated.name };
+        }
+        return b;
+      });
+      if (changedBindings) await saveGestureBindings(this.gestureBindings);
+    }
     this.syncAuxStateFields();
     await this.broadcast();
   }
@@ -287,6 +774,13 @@ export class AgentOrchestrator {
   async deleteMacro(id: string): Promise<void> {
     this.macros = this.macros.filter((m) => m.id !== id);
     await saveWorkflowMacros(this.macros);
+    const nextBindings = this.gestureBindings.filter(
+      (b) => !(b.targetKind === 'workflow' && b.targetId === id)
+    );
+    if (nextBindings.length !== this.gestureBindings.length) {
+      this.gestureBindings = nextBindings;
+      await saveGestureBindings(this.gestureBindings);
+    }
     this.syncAuxStateFields();
     await this.broadcast();
   }
@@ -297,9 +791,29 @@ export class AgentOrchestrator {
       this.fail('Workflow not found.');
       return;
     }
+    if (hasUnresolvedEmailToken(macro)) {
+      const msg =
+        'This older workflow saved an expired email placeholder ({{VECTRA_EMAIL_...}}). Delete it, compose once with the email, and click Save Workflow again so VECTRA stores the email locally.';
+      this.addEntry({ role: 'system', text: msg, status: 'error' });
+      this.state.status = 'idle';
+      this.state.caption = 'Re-save workflow once to store the recipient email locally.';
+      await this.broadcast();
+      return;
+    }
     const tab = await getActiveTab();
     if (!tab?.id) {
       this.fail('No active browser tab found.');
+      return;
+    }
+    if (this.isTabProtected(tab.id)) {
+      this.addEntry({
+        role: 'system',
+        text: `Skipped workflow "${macro.name}" — this tab is protected (shielded). Unlock it or switch tabs first.`,
+        status: 'info',
+      });
+      this.state.status = 'idle';
+      this.state.caption = 'This tab is protected — unlock it or switch tabs to run a workflow.';
+      await this.broadcast();
       return;
     }
     this.state.activeTabId = tab.id;
@@ -313,16 +827,71 @@ export class AgentOrchestrator {
     this.abortController = controller;
     let passed = 0;
     try {
+      // If triggered from New Tab or a different site (e.g. Open palm gesture while on Google),
+      // navigate to the workflow's saved startUrl first so steps execute on the right site!
+      if (macro.startUrl && macro.hostPattern && macro.hostPattern !== '*') {
+        let curHost = '';
+        try {
+          curHost = new URL(this.state.activeUrl).hostname.toLowerCase();
+        } catch {
+          curHost = '';
+        }
+        if (!curHost || !curHost.includes(macro.hostPattern.replace(/^www\./, ''))) {
+          await chrome.tabs.update(tab.id, { url: macro.startUrl }).catch(() => {});
+          this.state.activeUrl = macro.startUrl;
+          const startedAt = Date.now();
+          while (Date.now() - startedAt < 5000 && !controller.signal.aborted) {
+            const t = await chrome.tabs.get(tab.id).catch(() => null);
+            if (t?.status === 'complete') break;
+            await new Promise((r) => setTimeout(r, 200));
+          }
+          await ensureContentScript(tab.id, macro.startUrl);
+        }
+      }
+
       for (let i = 0; i < macro.steps.length; i++) {
         if (controller.signal.aborted) break;
         const step = macro.steps[i]!;
+        const replayAction = prepareMacroStepForReplay(step);
         const t0 = performance.now();
-        const res = await this.executeAction(step.action, 'drive', controller.signal);
+
+        // Skip redundant full reload when already on the exact target URL (e.g. Gmail SPA already open)
+        if (
+          replayAction.type === 'navigate' &&
+          this.state.activeUrl &&
+          this.state.activeUrl.replace(/\/$/, '') === replayAction.url.replace(/\/$/, '')
+        ) {
+          this.addEntry({
+            role: 'action',
+            text: `[0-tok ${i + 1}/${macro.steps.length}] Already on ${replayAction.url}`,
+            status: 'ok',
+            actionType: 'navigate',
+            tabUrl: this.state.activeUrl,
+          });
+          passed++;
+          continue;
+        }
+
+        let res = await this.executeAction(replayAction, 'drive', controller.signal);
+        // Retry briefly for heavy SPAs (e.g. Gmail Compose button or To input hydrating after navigate)
+        const isTargetAction =
+          replayAction.type === 'click' ||
+          replayAction.type === 'double_click' ||
+          replayAction.type === 'type' ||
+          replayAction.type === 'select' ||
+          replayAction.type === 'hover';
+        if (isTargetAction) {
+          for (let attempt = 0; attempt < 6 && !res.ok && !controller.signal.aborted; attempt++) {
+            if (!/could not locate|no matching input|not editable|did not respond/i.test(res.message)) break;
+            await new Promise((r) => setTimeout(r, 500));
+            res = await this.executeAction(replayAction, 'drive', controller.signal);
+          }
+        }
         const ms = Math.max(1, Math.round(performance.now() - t0));
         this.state.lastStepMs = ms;
         this.state.metrics = recordActionMetric(
           this.state.metrics ?? createEmptyMetrics(),
-          step.action.type,
+          replayAction.type,
           res.ok,
           ms
         );
@@ -330,22 +899,40 @@ export class AgentOrchestrator {
           role: 'action',
           text: `[0-tok ${i + 1}/${macro.steps.length}] ${res.message}`,
           status: res.ok ? 'ok' : 'error',
-          actionType: step.action.type,
+          actionType: replayAction.type,
           tabUrl: this.state.activeUrl,
         });
         if (!res.ok) {
-          this.state.caption = `Step ${i + 1} failed — falling back to AI self-heal...`;
-          await this.broadcast();
+          // Stop cleanly instead of launching an AI self-heal loop that can spin
+          // processing -> acting -> processing or wander onto the wrong site.
+          const hasLabel = 'label' in replayAction && Boolean(replayAction.label);
+          const hint = !hasLabel && isTargetAction
+            ? `Step "${step.label}" only saved an old numeric element ID with no label — delete and re-save this workflow once.`
+            : macro.startUrl
+              ? 'Page layout may have changed — run it manually once or re-save this workflow.'
+              : `Open ${macro.hostPattern || 'the target page'} first, or re-save this workflow from that site.`;
+          const msg = `Workflow "${macro.name}" stopped at step ${i + 1}/${macro.steps.length}: ${res.message} (${step.label}). ${hint}`;
+          this.addEntry({ role: 'system', text: msg, status: 'error' });
+          this.state.status = 'idle';
+          this.state.caption = `Stopped at step ${i + 1}/${macro.steps.length}.`;
           if (this.abortController === controller) this.abortController = null;
-          await this.startPrompt(
-            `Continue workflow "${macro.name}" from step ${i + 1}: ${step.label}. Previous error: ${res.message}`,
-            'drive',
-            'text'
-          );
+          await this.persist();
+          await this.broadcast();
           return;
         }
         passed++;
-        await new Promise((r) => setTimeout(r, 180));
+        if (replayAction.type === 'navigate') {
+          const startedAt = Date.now();
+          while (Date.now() - startedAt < 6000 && !controller.signal.aborted) {
+            const t = await chrome.tabs.get(tab.id).catch(() => null);
+            if (t?.status === 'complete') break;
+            await new Promise((r) => setTimeout(r, 200));
+          }
+          await new Promise((r) => setTimeout(r, 600));
+          await ensureContentScript(tab.id, this.state.activeUrl);
+        } else {
+          await new Promise((r) => setTimeout(r, 240));
+        }
       }
       const savedTokens = estimateMacroTokensSaved(passed);
       macro.runCount += 1;
@@ -459,27 +1046,180 @@ export class AgentOrchestrator {
     await this.broadcast();
   }
 
+  private lastLiveAssistantAt = 0;
+
   addLiveAssistantEntry(text: string): void {
     const clean = text.trim();
     if (!clean) return;
-    this.addEntry({ role: 'assistant', text: clean, status: 'ok' });
-    this.conversationHistory.push({ role: 'assistant', text: clean });
-    if (this.conversationHistory.length > 16) {
-      this.conversationHistory = this.conversationHistory.slice(-16);
+    const now = Date.now();
+    const last = this.state.transcript[this.state.transcript.length - 1];
+    if (last && last.role === 'assistant' && now - this.lastLiveAssistantAt < 4500) {
+      last.text = `${last.text} ${clean}`.replace(/\s+/g, ' ').trim();
+      last.timestamp = now;
+      const lastHist = this.conversationHistory[this.conversationHistory.length - 1];
+      if (lastHist && lastHist.role === 'assistant') {
+        lastHist.text = last.text;
+      }
+    } else {
+      this.addEntry({ role: 'assistant', text: clean, status: 'ok' });
+      this.conversationHistory.push({ role: 'assistant', text: clean });
+      if (this.conversationHistory.length > 16) {
+        this.conversationHistory = this.conversationHistory.slice(-16);
+      }
     }
+    this.lastLiveAssistantAt = now;
     void this.persist();
     void this.broadcast();
   }
 
   async setTranslateLang(lang: string): Promise<void> {
-    this.state.translateLang = lang;
+    const clean = lang && lang !== 'off' ? lang : 'off';
+    this.state.translateLang = clean;
+    this.state.liveCaption =
+      clean === 'off'
+        ? null
+        : {
+            lang: clean,
+            source: '',
+            translated: '',
+            status: 'listening',
+            updatedAt: Date.now(),
+          };
     await this.broadcast();
+  }
+
+  setPendingActionLiveOpen(req: { translateLang?: string; requestedAt: number } | null): void {
+    this.state.pendingActionLiveOpen = req;
+    void this.broadcast();
+  }
+
+  setLiveCaptionSource(sourceText: string): void {
+    const lang = this.state.translateLang;
+    if (!lang || lang === 'off') return;
+    const clean = sourceText.trim();
+    if (!clean) return;
+    const prev = this.state.liveCaption;
+    this.state.liveCaption = {
+      lang,
+      source: clean.slice(-260),
+      translated: prev?.lang === lang ? prev.translated : '',
+      status: 'translating',
+      updatedAt: Date.now(),
+    };
+    void this.broadcast();
+  }
+
+  async translateForLiveCaption(
+    sourceText: string,
+    targetLang: string,
+    signal: AbortSignal
+  ): Promise<void> {
+    const clean = sourceText.trim();
+    if (!clean || !targetLang || targetLang === 'off') return;
+    if (this.state.translateLang !== targetLang || signal.aborted) return;
+    const settings = await loadSettings();
+    const activeProvider = settings.activeProvider;
+    const model =
+      activeProvider === 'gemini'
+        ? FAST_GEMINI_MODEL
+        : settings.providers[activeProvider].model;
+    try {
+      const res = await runLlmTurn({
+        provider: activeProvider,
+        config: {
+          ...settings.providers[activeProvider],
+          model,
+          supportsVision: false,
+        },
+        messages: [
+          {
+            role: 'system',
+            text: `You are VECTRA's real-time live caption translator. Translate the user's spoken transcript faithfully into ${targetLang} using its natural script (e.g. Devanagari for Hindi, kanji/kana for Japanese, Hanzi for Chinese, Arabic script for Arabic). Output ONLY the translated ${targetLang} text. No quotes, no explanations, no markdown, no JSON.`,
+          },
+          { role: 'user', text: clean.slice(-320) },
+        ],
+        stream: false,
+        temperature: 0.1,
+        maxTokens: 220,
+        thinkingLevelOverride: 'low',
+        proxyConfig: settings.proxyConfig,
+        signal,
+        onAction: async () => {},
+      });
+      if (signal.aborted || this.state.translateLang !== targetLang) return;
+      const translated = res.rawText.trim();
+      this.state.liveCaption = {
+        lang: targetLang,
+        source: clean.slice(-260),
+        translated: translated || clean,
+        status: translated ? 'ready' : 'listening',
+        updatedAt: Date.now(),
+      };
+      await this.broadcast();
+    } catch (err) {
+      if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) return;
+      if (this.state.translateLang !== targetLang) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.state.liveCaption = {
+        lang: targetLang,
+        source: clean.slice(-260),
+        translated: `Translation error: ${msg.slice(0, 120)}`,
+        status: 'error',
+        updatedAt: Date.now(),
+      };
+      await this.broadcast();
+    }
   }
 
   async setActionCameraActive(active: boolean): Promise<void> {
     this.state.actionCameraActive = active;
-    this.state.actionLiveActive = active || this.state.isVoiceActive;
+    this.state.actionLiveActive = active || Boolean(this.state.actionLiveOpen) || this.state.isVoiceActive;
     await this.broadcast();
+  }
+
+  async setActionLiveOpen(open: boolean): Promise<void> {
+    this.state.actionLiveOpen = open;
+    this.state.actionLiveActive = open || Boolean(this.state.actionCameraActive) || this.state.isVoiceActive;
+    await this.broadcast();
+  }
+
+  setUserAttachments(attachments: MediaAttachment[]): void {
+    this.userAttachments = attachments.slice(0, 6);
+    if (this.userAttachments.length > 0) {
+      this.lastAttachment = this.userAttachments[this.userAttachments.length - 1]!;
+      const latestImg = [...this.userAttachments].reverse().find((a) => a.kind === 'image' && a.dataUrl);
+      if (latestImg?.dataUrl) {
+        this.state.lastGeneratedMedia = {
+          dataUrl: latestImg.dataUrl,
+          prompt: latestImg.name,
+          kind: 'nano-banana',
+          createdAt: Date.now(),
+        };
+      }
+    }
+    this.state.queuedAttachmentNames = this.userAttachments.map((a) => a.name);
+    void this.broadcast();
+  }
+
+  addUserAttachment(att: MediaAttachment): void {
+    this.userAttachments = [...this.userAttachments.filter((a) => a.id !== att.id), att].slice(-6);
+    this.lastAttachment = att;
+    if (att.kind === 'image' && att.dataUrl) {
+      this.state.lastGeneratedMedia = {
+        dataUrl: att.dataUrl,
+        prompt: att.name,
+        kind: 'nano-banana',
+        createdAt: Date.now(),
+      };
+    }
+    this.state.queuedAttachmentNames = this.userAttachments.map((a) => a.name);
+    void this.broadcast();
+  }
+
+  private clearUserAttachments(): void {
+    this.userAttachments = [];
+    this.state.queuedAttachmentNames = [];
+    this.state.attachmentsClearedAt = Date.now();
   }
 
   async setMode(mode: AgentMode): Promise<void> {
@@ -524,8 +1264,14 @@ export class AgentOrchestrator {
     await this.broadcast();
   }
 
-  async updateVoiceState(isVoiceActive: boolean, isSpeaking?: boolean, error?: string): Promise<void> {
+  async updateVoiceState(
+    isVoiceActive: boolean,
+    isSpeaking?: boolean,
+    error?: string,
+    liveReconnecting?: boolean
+  ): Promise<void> {
     this.state.isVoiceActive = isVoiceActive;
+    if (liveReconnecting !== undefined) this.state.liveReconnecting = liveReconnecting;
     if (isSpeaking !== undefined) this.state.isSpeaking = isSpeaking;
     if (error) {
       this.state.lastError = error;
@@ -561,6 +1307,7 @@ export class AgentOrchestrator {
 
   async clearHistory(): Promise<void> {
     this.sensitiveVault.wipe();
+    this.lastRunEmailMap = {};
     this.state.transcript = [];
     this.conversationHistory = [];
     this.savedNotes = '';
@@ -658,6 +1405,14 @@ export class AgentOrchestrator {
   }
 
   async stop(reason = 'Stopped.'): Promise<void> {
+    const hadActiveTask = Boolean(
+      this.abortController ||
+        this.confirmResolver ||
+        this.state.status === 'thinking' ||
+        this.state.status === 'acting' ||
+        this.state.status === 'guiding' ||
+        this.state.status === 'awaiting_confirm'
+    );
     this.pausedFlag = false;
     if (this.abortController) {
       this.abortController.abort();
@@ -670,17 +1425,28 @@ export class AgentOrchestrator {
     }
     this.sensitiveVault.wipe();
     this.state.pendingConfirm = null;
-    this.state.status = 'stopped';
     this.state.interimTranscript = '';
-    this.state.caption = reason;
     await this.stopSpeakCb();
+
+    if (!hadActiveTask) {
+      // Avoid spamming "Stopped by user." when nothing was running; keep Live listening intact if mic is on.
+      this.state.status = this.state.isVoiceActive ? 'listening' : 'idle';
+      this.state.caption = this.state.isVoiceActive
+        ? 'Listening — mic is live.'
+        : 'Ready — press the mic or type a command.';
+      await this.broadcast();
+      return;
+    }
+
+    this.state.status = 'stopped';
+    this.state.caption = reason;
     this.addEntry({ role: 'system', text: reason, status: 'info' });
     await this.broadcast();
 
-    // Return smoothly to idle after brief status indication
+    // Return smoothly to listening (if mic is live) or idle after brief status indication
     setTimeout(() => {
       if (this.state.status === 'stopped') {
-        this.state.status = 'idle';
+        this.state.status = this.state.isVoiceActive ? 'listening' : 'idle';
         void this.broadcast();
       }
     }, 1500);
@@ -749,7 +1515,18 @@ export class AgentOrchestrator {
     source: 'text' | 'voice' = 'text',
     attachments?: MediaAttachment[]
   ): Promise<void> {
-    const hasAttachments = Boolean(attachments && attachments.length > 0);
+    // Allow voice commands & Gemini Live delegate_task to seamlessly use files/photos/PDFs/videos
+    // already attached in the Side Panel or floating notch dock!
+    if (attachments && attachments.length > 0) {
+      this.setUserAttachments(attachments);
+    }
+    const effectiveAttachments =
+      attachments && attachments.length > 0
+        ? attachments
+        : this.userAttachments.length > 0
+          ? [...this.userAttachments]
+          : undefined;
+    const hasAttachments = Boolean(effectiveAttachments && effectiveAttachments.length > 0);
     const prompt = text.trim() || (hasAttachments ? 'Identify and explain what is attached.' : '');
     if (!prompt) return;
 
@@ -812,7 +1589,121 @@ export class AgentOrchestrator {
       return;
     }
 
-    const inferredMode = modeOverride === undefined ? inferAgentModeFromPrompt(prompt) : null;
+    // Instant 0-token YouTube / video fullscreen toggle (bypasses Chrome's untrusted-key Fullscreen API block)
+    const wantEnterFs =
+      /^(?:(?:hey|hi|ok|okay|please|can\s+you|could\s+you|just|now|vectra)\s+)*(?:open|put|make|play|watch|switch|go|enter|turn\s+on|view)\s+(?:this\s+|the\s+|my\s+)?(?:youtube\s+|yt\s+)?(?:video|stream|player|it)?\s*(?:in(?:to)?|to|on)?\s*(?:a\s+)?full\s*screen(?:\s+mode)?[.!?]*$|^full\s*screen(?:\s+(?:mode|please|this\s+video|video|it))?[.!?]*$/i.test(
+        prompt
+      );
+    const wantExitFs =
+      /^(?:(?:hey|hi|ok|okay|please|can\s+you|could\s+you|just|now|vectra)\s+)*(?:exit|leave|close|turn\s+off|stop|quit)\s+(?:the\s+)?full\s*screen(?:\s+mode)?[.!?]*$|^un[\s-]?full\s*screen[.!?]*$/i.test(
+        prompt
+      );
+    if (wantEnterFs || wantExitFs) {
+      const fsTab = await getActiveTab();
+      if (fsTab?.id && !isRestrictedBrowserUrl(fsTab.url) && !this.isTabProtected(fsTab.id)) {
+        await ensureContentScript(fsTab.id, fsTab.url);
+        const fsAction: AgentAction = wantExitFs
+          ? { type: 'press', key: 'Escape' }
+          : { type: 'press', key: 'f' };
+        const prevTabId = this.state.activeTabId;
+        this.state.activeTabId = fsTab.id;
+        const fsCtrl = new AbortController();
+        const fsRes = await this.executeAction(fsAction, 'drive', fsCtrl.signal);
+        if (prevTabId !== null && !this.isTabProtected(fsTab.id)) {
+          this.state.activeTabId = fsTab.id;
+        }
+        this.addEntry({
+          role: 'action',
+          text: fsRes.message,
+          status: fsRes.ok ? 'ok' : 'error',
+          actionType: 'press',
+          tabUrl: fsTab.url ?? this.state.activeUrl,
+        });
+        this.abortController = null;
+        this.state.status = 'idle';
+        this.state.caption = fsRes.message;
+        await this.persist();
+        await this.broadcast(settings);
+        return;
+      }
+    }
+
+    const visibleTab = await getActiveTab();
+    if (!visibleTab?.id) {
+      this.fail('No active browser tab found.');
+      return;
+    }
+
+    // Instant 0-token voice/text toggle for per-tab Shield ("restrict this tab" / "unlock this tab")
+    const shieldCmd = parseTabShieldCommand(prompt);
+    if (shieldCmd) {
+      const restricted = await this.toggleTabProtected(visibleTab.id, shieldCmd === 'restrict');
+      this.abortController = null;
+      this.state.status = 'idle';
+      this.state.caption = restricted
+        ? 'Tab protected — voice & actions will leave this tab untouched.'
+        : 'Tab unlocked.';
+      await this.broadcast(settings);
+      return;
+    }
+
+    const visibleProtected = this.isTabProtected(visibleTab.id);
+    if (!visibleProtected && !isRestrictedBrowserUrl(visibleTab.url)) {
+      this.lastUnrestrictedTabId = visibleTab.id;
+    }
+
+    const matchedSkillsEarly = matchSkillsForPrompt(prompt, this.state.activeUrl, this.skills);
+    const forcedChatEarly = matchedSkillsEarly.some((s) => s.mode === 'chat');
+    const forcedActionEarly = matchedSkillsEarly.some((s) => s.mode === 'drive' || s.mode === 'guide');
+    const isChatEarly =
+      !isCameraReadTask(prompt) &&
+      !forcedActionEarly &&
+      (forcedChatEarly ||
+        isConversationalQuery(prompt, {
+          hasAttachments: Boolean(attachments?.length || this.userAttachments.length),
+        }));
+
+    // Never touch, click, type, scroll, or read a shielded/protected tab!
+    let tab: chrome.tabs.Tab & { id: number } = { ...visibleTab, id: visibleTab.id };
+    if (visibleProtected && !isChatEarly) {
+      const fallbackTabId =
+        this.state.activeTabId !== null &&
+        this.state.activeTabId !== visibleTab.id &&
+        !this.isTabProtected(this.state.activeTabId)
+          ? this.state.activeTabId
+          : this.lastUnrestrictedTabId !== null &&
+              this.lastUnrestrictedTabId !== visibleTab.id &&
+              !this.isTabProtected(this.lastUnrestrictedTabId)
+            ? this.lastUnrestrictedTabId
+            : null;
+      const fallbackTab =
+        fallbackTabId !== null ? await chrome.tabs.get(fallbackTabId).catch(() => null) : null;
+      if (!fallbackTab?.id || isRestrictedBrowserUrl(fallbackTab.url)) {
+        this.abortController = null;
+        this.state.status = 'idle';
+        this.state.caption = 'This tab is protected — unlock it or switch tabs to act on a page.';
+        this.addEntry({
+          role: 'system',
+          text: 'Skipped action: this tab is protected (shielded). Unlock it or switch to another tab first.',
+          status: 'info',
+        });
+        await this.persist();
+        await this.broadcast(settings);
+        return;
+      }
+      tab = { ...fallbackTab, id: fallbackTab.id };
+      this.addEntry({
+        role: 'system',
+        text: `Protected tab untouched — routing action to "${tab.title || tab.url || 'other tab'}".`,
+        status: 'info',
+      });
+    }
+
+    this.state.activeTabId = tab.id;
+    this.state.activeUrl = tab.url ?? '';
+
+    const inferredMode =
+      modeOverride === undefined ? inferAgentModeFromPrompt(prompt, tab.url) : null;
     const prevMode = this.state.mode;
     const mode = modeOverride ?? inferredMode ?? this.state.mode ?? settings.mode;
     this.state.mode = mode;
@@ -843,14 +1734,6 @@ export class AgentOrchestrator {
     this.state.step = 0;
     this.pausedFlag = false;
 
-    const tab = await getActiveTab();
-    if (!tab?.id) {
-      this.fail('No active browser tab found.');
-      return;
-    }
-    this.state.activeTabId = tab.id;
-    this.state.activeUrl = tab.url ?? '';
-
     const blocked = tab.url ? isUrlBlocked(tab.url, settings.safety.domainBlocklist) : null;
     if (blocked && !isRestrictedBrowserUrl(tab.url)) {
       this.fail(`${blocked}. Edit your domain blocklist in Settings if you want to allow this site.`);
@@ -861,14 +1744,17 @@ export class AgentOrchestrator {
     // adding to transcript, conversation history, session storage, or calling any LLM API.
     let promptForLlm = prompt;
     let promptForUi = prompt;
+    this.lastRunEmailMap = {};
     if (settings.safety.encryptSensitiveInputs) {
       const protectedRes = await this.sensitiveVault.protectText(prompt);
       promptForLlm = protectedRes.llmText;
       promptForUi = protectedRes.displayText;
+      // Preserve EMAIL entries only in RAM for local Save Workflow (never OTP/PHONE, never sent to LLM)
+      this.lastRunEmailMap = await this.sensitiveVault.peekEmailMap();
     }
 
     const attachLabel = hasAttachments
-      ? ` [${attachments!.map((a) => `${a.kind}: ${a.name}`).join(', ')}]`
+      ? ` [${effectiveAttachments!.map((a) => `${a.kind}: ${a.name}`).join(', ')}]`
       : '';
     this.addEntry({
       role: 'user',
@@ -895,9 +1781,11 @@ export class AgentOrchestrator {
     const controller = new AbortController();
     this.abortController = controller;
 
-    // VECTRA 2.0 Multimodal Lens / Document / Short-Video Analysis (no unwanted browser clicks!)
-    if (hasAttachments && attachments) {
-      this.runLoopPromise = this.runMediaAnalysisTurn(promptForLlm, attachments, settings, controller);
+    // VECTRA Multimodal Lens / Document / Short-Video Analysis — ONLY when the user wants to
+    // inspect/identify/summarize it! If the user asks to send/email/attach/upload/paste/drop it
+    // (Gmail, WhatsApp, Excalidraw, Docs, etc.), run the Drive execution loop with queued attachments!
+    if (hasAttachments && effectiveAttachments && !isAttachmentDropTask(prompt)) {
+      this.runLoopPromise = this.runMediaAnalysisTurn(promptForLlm, effectiveAttachments, settings, controller);
       await this.runLoopPromise;
       return;
     }
@@ -922,11 +1810,75 @@ export class AgentOrchestrator {
       return;
     }
 
-    // Pure conversational questions (e.g. "why did you click sourav joshi vlogs") should reply in chat, never click buttons.
-    const isPureQuestion =
-      /^(why|how come|what did you|what happened|explain why|tell me why)\b/i.test(prompt);
-    if (isPureQuestion) {
-      this.runLoopPromise = this.answerQuestionOnly(prompt, settings, controller);
+    // Instant Excalidraw canvas framing / "go to the Mona Lisa" / "drag into visible area"
+    const canvasFitDir =
+      isExcalidrawUrl(this.state.activeUrl) ? isCanvasViewFitIntent(prompt) : null;
+    if (canvasFitDir) {
+      this.state.status = 'acting';
+      this.state.caption =
+        canvasFitDir === 'selection'
+          ? 'Centering object on Excalidraw...'
+          : 'Fitting drawing into view...';
+      await this.broadcast(settings);
+      const fitRes = await this.executeAction(
+        { type: 'zoom', direction: canvasFitDir },
+        'drive',
+        controller.signal
+      );
+      this.addEntry({
+        role: 'action',
+        text: fitRes.message,
+        status: fitRes.ok ? 'ok' : 'error',
+        actionType: 'zoom',
+        tabUrl: this.state.activeUrl,
+      });
+      this.state.status = fitRes.ok ? 'idle' : 'error';
+      this.state.caption = fitRes.message;
+      this.abortController = null;
+      await this.persist();
+      await this.broadcast(settings);
+      return;
+    }
+
+    // If the user asked to read something from their Action Camera (e.g. count fingers & write it down),
+    // automatically open the MacBook camera and wait briefly for the first crisp live frame before planning!
+    if (isCameraReadTask(prompt) && !this.latestCameraFrameUrl && this.ensureCameraReadyCb) {
+      this.state.status = 'thinking';
+      this.state.caption = 'Opening Action Camera to see what you are showing...';
+      await this.broadcast(settings);
+      const frame = await this.ensureCameraReadyCb();
+      if (frame) {
+        this.latestCameraFrameUrl = frame;
+      }
+    }
+
+    // Smart routing: general chatbot questions & shared-tab Q&A (e.g. "does this playlist cover my syllabus?",
+    // "what is backpropagation?", "explain this PDF") reply directly in rich Markdown without clicking buttons!
+    const matchedSkills = matchSkillsForPrompt(prompt, this.state.activeUrl, this.skills);
+    const forcedChatBySkill = matchedSkills.some((s) => s.mode === 'chat');
+    const forcedActionBySkill = matchedSkills.some((s) => s.mode === 'drive' || s.mode === 'guide');
+    const isChatQuestion =
+      !isCameraReadTask(prompt) &&
+      !forcedActionBySkill &&
+      (forcedChatBySkill ||
+        isConversationalQuery(prompt, {
+          hasAttachments: Boolean(attachments?.length || this.userAttachments.length),
+        }));
+    if (isChatQuestion) {
+      if (matchedSkills.length > 0) {
+        this.addEntry({
+          role: 'system',
+          text: `Using skill: ${matchedSkills.map((s) => `@${s.name}`).join(', ')}`,
+          status: 'info',
+        });
+      }
+      this.runLoopPromise = this.answerQuestionOnly(
+        prompt,
+        settings,
+        controller,
+        matchedSkills,
+        attachments
+      );
       await this.runLoopPromise;
       return;
     }
@@ -1301,6 +2253,11 @@ export class AgentOrchestrator {
     const candidates = [SUPERVISOR_MODEL, SUPERVISOR_FALLBACK_MODEL];
     let lastErr: unknown = null;
     for (const model of candidates) {
+      const coolKey = `gemini:${model}`;
+      if (this.modelCooldowns.isCoolingDown(coolKey)) {
+        lastErr = new Error(`${model} cooling down (${this.modelCooldowns.remainingSec(coolKey)}s left)`);
+        continue;
+      }
       const callAbort = new AbortController();
       const onParentAbort = () => callAbort.abort();
       opts.signal.addEventListener('abort', onParentAbort, { once: true });
@@ -1322,9 +2279,21 @@ export class AgentOrchestrator {
           signal: callAbort.signal,
           onAction: async () => {},
         });
+        this.modelCooldowns.clear(coolKey);
+        this.state.downgradedModelNote = null;
         return { rawText: res.rawText, modelUsed: model };
       } catch (err) {
         if (opts.signal.aborted) throw err;
+        if (isRateLimitOrTransientError(err)) {
+          const entry = this.modelCooldowns.markRateLimited(
+            coolKey,
+            err instanceof Error ? err.message : String(err)
+          );
+          if (model === SUPERVISOR_MODEL) {
+            const rem = Math.max(1, Math.ceil((entry.untilMs - Date.now()) / 1000));
+            this.state.downgradedModelNote = `Hydrogen cooling (${rem}s) — using Flash`;
+          }
+        }
         lastErr = err;
       } finally {
         clearTimeout(timer);
@@ -1418,6 +2387,13 @@ export class AgentOrchestrator {
         settings.activeProvider === 'gemini'
           ? 'gemini-3.5-flash'
           : settings.providers[settings.activeProvider].model;
+      const activeTranslate =
+        this.state.translateLang && this.state.translateLang !== 'off'
+          ? this.state.translateLang
+          : null;
+      const translateNote = activeTranslate
+        ? ` If visible text appears or translation is requested, translate key content clearly into ${activeTranslate}.`
+        : '';
       const res = await runLlmTurn({
         provider: settings.activeProvider,
         config: {
@@ -1428,7 +2404,7 @@ export class AgentOrchestrator {
         messages: [
           {
             role: 'system',
-            text: 'You are VECTRA 2.0 Lens & Document Analyst (like Google Lens built into Chrome). Identify products, objects, brands, text, PDFs, or short video clips clearly and concisely in plain text. If the user shows a product (e.g. an iPhone, shoe, gadget), name the exact model/brand, key specs/features, and typical use or approximate price range clearly. No JSON.',
+            text: `You are VECTRA Lens & Document Analyst (like Google Lens built into Chrome). Identify products, objects, brands, text, PDFs, or short video clips clearly and concisely in clean plain text without markdown markers like ### or **.${translateNote} If the user shows a product (e.g. an iPhone, shoe, gadget), name the exact model/brand, key specs/features, and typical use or approximate price range clearly. No JSON.`,
           },
           ...this.conversationHistory.slice(-6).map((h) => ({ role: h.role, text: h.text })),
           {
@@ -1551,9 +2527,10 @@ export class AgentOrchestrator {
       });
       this.syncAuxStateFields();
     }
-    // Guardrail: never send an email/message if the user asked to paste/attach an image that wasn't pasted yet!
+    // Guardrail: never send an email/message if the user asked to paste/attach an image/file (or has one queued) that wasn't attached yet!
     const requiresImageBeforeSend =
-      /\b(paste|attach|include|insert)\b.{0,35}\b(image|photo|picture|pic|anime|drawing|screenshot|diagram|file|pdf)\b|\b(image|photo|picture|pic|anime)\b.{0,25}\b(email|mail|gmail|message|body)\b/i.test(
+      this.userAttachments.length > 0 ||
+      /\b(paste|attach|include|insert|upload|drop)\b.{0,35}\b(image|photo|picture|pic|anime|drawing|screenshot|diagram|file|pdf|video|clip|attachment)\b|\b(image|photo|picture|pic|anime|pdf|video|clip|attachment)\b.{0,25}\b(email|mail|gmail|message|body|whatsapp)\b/i.test(
         userGoal
       );
     let imagePastedSuccessfully = false;
@@ -1567,7 +2544,7 @@ export class AgentOrchestrator {
       const progress = getPlanProgress(this.state.planSteps);
       const currentPending = progress.pending[0];
       if (!currentPending) return;
-      const neededMode = inferStepMode(currentPending.text);
+      const neededMode = inferStepMode(currentPending.text, this.state.activeUrl);
       if (!neededMode || neededMode === activeMode) return;
       const prevActive = activeMode;
       activeMode = neededMode;
@@ -1602,7 +2579,12 @@ export class AgentOrchestrator {
         await syncModeForCurrentStep(true);
         this.state.step = step;
         this.state.status = 'thinking';
-        this.state.caption = step === 1 ? 'Looking at the page...' : 'Checking updated page...';
+        this.state.caption =
+          step === 1
+            ? this.userAttachments.length > 0
+              ? `Reading page & locating upload target for ${this.userAttachments[0]!.name}...`
+              : 'Analyzing page layout & planning next step...'
+            : 'Verifying updated page & choosing next action...';
         await this.broadcast(settings);
 
         const tabId = this.state.activeTabId;
@@ -1634,6 +2616,20 @@ export class AgentOrchestrator {
           const captured = await captureTabPerception(tab, settings, useVision);
           snapshot = captured.snapshot;
           screenshotDataUrl = captured.screenshotDataUrl;
+          // On coding platforms (LeetCode / HackerRank / GeeksforGeeks), read the complete
+          // untruncated editor buffer directly from MAIN world (Monaco virtualizes off-screen lines!).
+          if (isCodingProblemUrl(tab.url)) {
+            const editorBuf = await readMainWorldCodeEditor(tabId);
+            if (editorBuf.found && editorBuf.code?.trim()) {
+              const langTag = editorBuf.language ? ` [${editorBuf.kind} · ${editorBuf.language}]` : ` [${editorBuf.kind ?? 'editor'}]`;
+              const bufBlock = `FULL EDITOR BUFFER${langTag}:\n${editorBuf.code.slice(0, 4000)}`;
+              if (!snapshot.pageTextExcerpt.includes(editorBuf.code.trim().slice(0, 40))) {
+                snapshot.pageTextExcerpt = `${snapshot.pageTextExcerpt}\n\n${bufBlock}`.slice(0, 11500);
+              } else if (editorBuf.code.length > 1800) {
+                snapshot.pageTextExcerpt = `${snapshot.pageTextExcerpt}\n\n${bufBlock}`.slice(0, 11500);
+              }
+            }
+          }
         }
         if (controller.signal.aborted) break;
 
@@ -1705,24 +2701,31 @@ export class AgentOrchestrator {
 
         const isLocalModel =
           settings.activeProvider === 'ollama' || settings.activeProvider === 'lmstudio';
+        const turnIsCoding = isCodingProblemTask(userGoal, this.state.activeUrl);
+        const turnWorkerModel = isGeminiAggregatorActive
+          ? (turnIsCoding ? SUPERVISOR_MODEL : workerModel)
+          : geminiCfgModel;
 
         // Dual-System Supervisor: gemini-4-hydrogen acts ONLY as a lightweight, text-only Brain
-        // (Turn 1 planning for complex tasks, or mid-task coaching when flash-lite stumbles).
-        // gemini-3.5-flash-lite executes EVERY browser action turn quickly.
+        // (Turn 1 planning for complex non-coding tasks, or mid-task coaching when flash-lite stumbles).
+        // For LeetCode / hard coding tasks, Hydrogen itself runs the action turn directly with high thinking!
         const hasGeminiCreds =
           Boolean(settings.providers.gemini.apiKey.trim()) || Boolean(settings.proxyConfig?.enabled);
-        const supMode = shouldCallSupervisor({
-          enabled: isGeminiAggregatorActive && hasGeminiCreds,
-          isGeminiActive: settings.activeProvider === 'gemini',
-          step,
-          callsUsed: supervisorCallsUsed,
-          userGoal,
-          planStepCount: this.state.planSteps.length,
-          lastTurnFailed: lastTurnFailedForRouter,
-          noActionStreak,
-          doneRejectCount,
-          repeatSkipStreak,
-        });
+        const supMode =
+          turnIsCoding && isGeminiAggregatorActive
+            ? null
+            : shouldCallSupervisor({
+                enabled: isGeminiAggregatorActive && hasGeminiCreds,
+                isGeminiActive: settings.activeProvider === 'gemini',
+                step,
+                callsUsed: supervisorCallsUsed,
+                userGoal,
+                planStepCount: this.state.planSteps.length,
+                lastTurnFailed: lastTurnFailedForRouter,
+                noActionStreak,
+                doneRejectCount,
+                repeatSkipStreak,
+              });
         if (supMode) {
           supervisorCallsUsed++;
           try {
@@ -1777,17 +2780,22 @@ export class AgentOrchestrator {
             }
           } catch (err) {
             if (controller.signal.aborted) throw err;
-            const reason =
-              err instanceof Error && err.name === 'AbortError'
-                ? 'timed out'
-                : err instanceof Error
-                  ? err.message.slice(0, 80)
-                  : 'unavailable';
-            this.addEntry({
-              role: 'system',
-              text: `Brain skipped (${reason}); ${workerModel} continuing.`,
-              status: 'info',
-            });
+            const supCoolKey = `gemini:${SUPERVISOR_MODEL}`;
+            const isCooling = this.modelCooldowns.isCoolingDown(supCoolKey);
+            if (!isCooling || this.modelCooldowns.consumeLogOnce(supCoolKey)) {
+              const reason = isCooling
+                ? `rate-limit cooldown (~${this.modelCooldowns.remainingSec(supCoolKey)}s)`
+                : err instanceof Error && err.name === 'AbortError'
+                  ? 'timed out'
+                  : err instanceof Error
+                    ? err.message.slice(0, 80)
+                    : 'unavailable';
+              this.addEntry({
+                role: 'system',
+                text: `Brain skipped (${reason}); ${workerModel} continuing.`,
+                status: 'info',
+              });
+            }
           } finally {
             if (supMode === 'correct') {
               lastTurnFailedForRouter = false;
@@ -1828,15 +2836,24 @@ export class AgentOrchestrator {
         const shouldStream = settings.tuning.streamActions;
         let preferredModel: string | undefined;
         if (settings.activeProvider === 'gemini') {
-          preferredModel = workerModel;
-          this.state.activeModel = workerModel;
+          preferredModel = turnWorkerModel;
+          this.state.activeModel = turnWorkerModel;
+          if (turnIsCoding && step === 1) {
+            this.state.caption = 'Solving with Hydrogen (deep thinking)...';
+            await this.broadcast(settings);
+          }
         }
         const fallbackChain = buildFallbackChain(settings, preferredModel);
         let result: { rawText: string; actions: AgentAction[] } | null = null;
         let lastTurnErr: unknown = null;
 
+        let prevCandidateTimedOut = false;
         for (let ci = 0; ci < fallbackChain.length; ci++) {
           const candidate = fallbackChain[ci]!;
+          const candCoolKey = `${candidate.provider}:${candidate.model}`;
+          if (this.modelCooldowns.isCoolingDown(candCoolKey) && ci < fallbackChain.length - 1) {
+            continue;
+          }
           const candidateCfg = {
             ...settings.providers[candidate.provider],
             model: candidate.model,
@@ -1851,25 +2868,35 @@ export class AgentOrchestrator {
             this.state.activeModel = candidate.model;
             this.addEntry({
               role: 'system',
-              text: `Rate-limit fallback: switching to ${candidate.label}`,
+              text: `${prevCandidateTimedOut ? 'Timeout' : 'Rate-limit'} fallback: switching to ${candidate.label}`,
               status: 'info',
             });
+            prevCandidateTimedOut = false;
             await this.broadcast(settings);
           }
 
           const isHydrogenCandidate =
             candidate.provider === 'gemini' && /^gemini-4-hydrogen$/i.test(candidate.model);
+          const hasMoreCandidates = ci < fallbackChain.length - 1;
+          // Enforce hard timeouts on EVERY candidate (not only Hydrogen) so a slow/stalled
+          // fallback model like gemini-3.5-flash can never hang silently for 40-60s+!
+          const candidateTimeoutMs = turnIsCoding
+            ? (hasMoreCandidates
+                ? (isHydrogenCandidate ? CODING_WORKER_TIMEOUT_MS : FALLBACK_CODING_TIMEOUT_MS)
+                : CODING_WORKER_TIMEOUT_MS)
+            : isHydrogenCandidate
+              ? HYDROGEN_WORKER_TIMEOUT_MS
+              : (hasMoreCandidates ? WORKER_TURN_TIMEOUT_MS : 20_000);
           const candidateAbort = new AbortController();
           const onCandParentAbort = () => candidateAbort.abort();
           controller.signal.addEventListener('abort', onCandParentAbort, { once: true });
           let candTimedOut = false;
-          const candTimer =
-            isHydrogenCandidate && ci < fallbackChain.length - 1
-              ? setTimeout(() => {
-                  candTimedOut = true;
-                  candidateAbort.abort();
-                }, HYDROGEN_WORKER_TIMEOUT_MS)
-              : null;
+          const candTimer = setTimeout(() => {
+            if (!executedAnyAction) {
+              candTimedOut = true;
+              candidateAbort.abort();
+            }
+          }, candidateTimeoutMs);
 
           try {
             result = await runLlmTurn({
@@ -1877,8 +2904,11 @@ export class AgentOrchestrator {
               config: candidateCfg,
               messages,
               stream: shouldStream,
-              temperature: settings.tuning.temperature,
-              thinkingLevelOverride: isHydrogenCandidate ? 'low' : undefined,
+              temperature: turnIsCoding ? Math.min(settings.tuning.temperature, 0.15) : settings.tuning.temperature,
+              maxTokens: turnIsCoding ? (isHydrogenCandidate ? 8192 : 4096) : undefined,
+              thinkingLevelOverride: isHydrogenCandidate
+                ? (turnIsCoding ? 'high' : 'low')
+                : undefined,
               proxyConfig: settings.proxyConfig,
               signal: candidateAbort.signal,
               onAction: async (action) => {
@@ -2405,7 +3435,8 @@ export class AgentOrchestrator {
               preparedAction.type === 'type' ||
               preparedAction.type === 'press' ||
               preparedAction.type === 'select' ||
-              preparedAction.type === 'paste_image'
+              preparedAction.type === 'paste_image' ||
+              preparedAction.type === 'attach_file'
             ) {
               mutatedOnTurn = true;
             }
@@ -2417,14 +3448,21 @@ export class AgentOrchestrator {
               if (activeMode === 'drive') {
                 const isVaulted =
                   preparedAction.type === 'type' && this.sensitiveVault.hasToken(preparedAction.text);
+                const durableLabel =
+                  targetEl?.ariaLabel || targetEl?.text || targetEl?.placeholder || undefined;
                 const macroAction = sanitizeActionForMacro(preparedAction, {
                   hadVaultSecret: isVaulted,
                   isSensitiveTarget: Boolean(targetEl?.sensitive),
+                  emailMap: this.lastRunEmailMap,
+                  targetLabel: durableLabel,
                 });
                 if (macroAction) {
                   recordedRunSteps.push({
                     action: macroAction,
-                    label: this.describeAction(macroAction, targetEl),
+                    label: resolveEmailTokens(
+                      this.describeAction(macroAction, targetEl),
+                      this.lastRunEmailMap
+                    ),
                     recordedUrl: this.state.activeUrl,
                   });
                 }
@@ -2444,11 +3482,15 @@ export class AgentOrchestrator {
               });
               this.syncAuxStateFields();
               if (
+                action.type === 'attach_file' ||
                 action.type === 'paste_image' ||
                 (action.type === 'generate_image' && action.paste !== false && /pasted/i.test(execResult.message)) ||
                 (action.type === 'draw_diagram' && action.paste !== false && /pasted/i.test(execResult.message))
               ) {
                 imagePastedSuccessfully = true;
+                if (action.type === 'attach_file' || action.type === 'paste_image') {
+                  this.clearUserAttachments();
+                }
               }
               repeatSkipStreak = 0;
               if (action.type === 'new_tab') tabsOpenedInRun++;
@@ -2491,6 +3533,48 @@ export class AgentOrchestrator {
               tabUrl: this.state.activeUrl,
             });
             turnLog.push(`${action.type}: ${execResult.ok ? 'OK' : 'FAIL'} — ${execResult.message}`);
+
+            // After entering a recipient in webmail (Gmail, Outlook, etc.), explicitly ask "Did it go well?"
+            // and wait for user approval before beginning the next step.
+            if (
+              execResult.ok &&
+              activeMode === 'drive' &&
+              preparedAction.type === 'type' &&
+              isEmailRecipientField(this.state.activeUrl, targetEl)
+            ) {
+              const recipCheck = await this.requestConfirmation(
+                preparedAction,
+                'submit_message',
+                'Did it go well?',
+                'Confirm the email recipient looks right before I begin the next step',
+                controller.signal,
+                'Did it go well? Say allow to continue to the next step, or don\'t allow to stop.'
+              );
+              if (recipCheck === 'stop' || controller.signal.aborted) {
+                throw new DOMException('Aborted by user', 'AbortError');
+              }
+              if (recipCheck === 'deny') {
+                this.addEntry({
+                  role: 'confirm',
+                  text: 'Paused after recipient entry — adjust it and let me know when ready.',
+                  status: 'denied',
+                  riskCategory: 'submit_message',
+                  actionType: preparedAction.type,
+                });
+                taskDone = true;
+                this.state.status = 'idle';
+                this.state.caption = 'Stopped after recipient check — update the recipient and retry.';
+                await this.broadcast(settings);
+                return;
+              }
+              this.addEntry({
+                role: 'confirm',
+                text: 'Recipient confirmed — proceeding to the next step.',
+                status: 'ok',
+                riskCategory: 'submit_message',
+                actionType: preparedAction.type,
+              });
+            }
             if (!execResult.ok && action.type === 'type') {
               turnLog.push(
                 'Check the DOM list carefully: for code/IDE tasks pick role="code_editor" (NEVER a Search bar). For regular fields pick the exact TEXT_INPUT/MESSAGE_BOX/SEARCH_BOX id.'
@@ -2504,21 +3588,38 @@ export class AgentOrchestrator {
           },
         });
             lastTurnErr = null;
+            this.modelCooldowns.clear(candCoolKey);
+            if (this.state.downgradedModelNote && ci === 0) {
+              this.state.downgradedModelNote = null;
+            }
             break;
           } catch (err) {
             if (controller.signal.aborted) {
               throw err;
             }
-            if (candTimedOut && !executedAnyAction && ci < fallbackChain.length - 1) {
-              lastTurnErr = new Error(`${candidate.model} timed out after ${HYDROGEN_WORKER_TIMEOUT_MS}ms`);
-              continue;
+            if (candTimedOut && !executedAnyAction) {
+              const timeoutMsg = `${candidate.model} timed out after ${Math.round(candidateTimeoutMs / 1000)}s`;
+              lastTurnErr = new Error(timeoutMsg);
+              if (ci < fallbackChain.length - 1) {
+                prevCandidateTimedOut = true;
+                continue;
+              }
+              throw new Error(`${timeoutMsg} — retry or switch to a faster model.`);
             }
             if (err instanceof Error && err.name === 'AbortError') {
               throw err;
             }
             lastTurnErr = err;
-            if (!executedAnyAction && isRateLimitOrTransientError(err) && ci < fallbackChain.length - 1) {
-              continue;
+            if (!executedAnyAction && isRateLimitOrTransientError(err)) {
+              const entry = this.modelCooldowns.markRateLimited(
+                candCoolKey,
+                err instanceof Error ? err.message : String(err)
+              );
+              const rem = Math.max(1, Math.ceil((entry.untilMs - Date.now()) / 1000));
+              this.state.downgradedModelNote = `${candidate.model} cooling (${rem}s)`;
+              if (ci < fallbackChain.length - 1) {
+                continue;
+              }
             }
             throw err;
           } finally {
@@ -2663,16 +3764,51 @@ export class AgentOrchestrator {
       ? `\n\nSAVED NOTES IN MEMORY (${this.savedNotes.length} chars):\n${this.savedNotes.slice(0, 1600)}`
       : '';
 
+    const queuedAtts =
+      this.userAttachments.length > 0
+        ? this.userAttachments
+        : this.lastAttachment &&
+            /\b(attached|uploaded|that\s+(?:photo|image|pic|picture|pdf|file|video|clip)|paste\s+it|send\s+it|attach\s+it)\b/i.test(
+              opts.userGoal
+            )
+          ? [this.lastAttachment]
+          : [];
+    const attachBlock =
+      queuedAtts.length > 0
+        ? `\n\nQUEUED USER ATTACHMENTS (${queuedAtts.length}):\n${queuedAtts
+            .map((a, idx) => `  ${idx + 1}. ${a.kind} "${a.name}" (${a.mimeType})`)
+            .join('\n')}\n-> Emit {"type":"attach_file","reason":"attach user file"} to upload/attach/drop these directly into Gmail compose, WhatsApp, Excalidraw, Docs, or any <input type="file">! Do NOT click Send until attach_file succeeds.`
+        : '';
+
     const planBlock =
       this.state.planSteps.length > 0
-        ? `\n\n${formatPlanForPrompt(this.state.planSteps, inferStepMode)}`
+        ? `\n\n${formatPlanForPrompt(this.state.planSteps, (s) => inferStepMode(s, this.state.activeUrl))}`
         : '';
+
+    const memContext = formatPersonalMemoryContext(this.state.activeUrl, this.personalMemory);
+    const memBlock = memContext ? `\n\n${memContext}` : '';
+    const activeSkills = matchSkillsForPrompt(opts.userGoal, this.state.activeUrl, this.skills);
+    const skillContext = formatActiveSkillsContext(activeSkills);
+    const skillBlock = skillContext ? `\n\n${skillContext}` : '';
+
+    // Do NOT attach the live webcam frame during Gesture Control mode or workflow self-healing
+    // (otherwise an "Open palm" gesture used to trigger a workflow hijacks the task into "count 5 fingers"!).
+    const includeCamFrame = Boolean(
+      this.latestCameraFrameUrl &&
+        (isCameraReadTask(opts.userGoal) ||
+          (this.state.actionCameraActive &&
+            !this.state.controlModeEnabled &&
+            !opts.userGoal.startsWith('Continue workflow "')))
+    );
+    const camBlock = includeCamFrame
+      ? `\n\nLIVE WEBCAM CAMERA FRAME ATTACHED (Image #2 — user's real MacBook camera right now):\nInspect Image #2 carefully whenever the user asks about fingers, gestures, numbers, objects, or text shown to the camera. Read the exact count/value from Image #2 and complete the task directly on the page (e.g. on Excalidraw emit {"type":"type","text":"<exact answer>"} without a toolbar button id!).`
+      : '';
 
     // Internal turn counter helps the model keep sequence; planBlock shows real dynamic k/N progress
     const userText = opts.compact
-      ? `GOAL: ${opts.userGoal}\nTURN: ${opts.step}${planBlock}${obsBlock}${notesBlock}\n\n${opts.snapshotText}\n\nReply with JSON action line(s) only:`
+      ? `GOAL: ${opts.userGoal}\nTURN: ${opts.step}${planBlock}${skillBlock}${memBlock}${camBlock}${attachBlock}${obsBlock}${notesBlock}\n\n${opts.snapshotText}\n\nReply with JSON action line(s) only:`
       : `USER REQUEST: ${opts.userGoal}
-TURN: ${opts.step}${planBlock}${obsBlock}${notesBlock}
+TURN: ${opts.step}${planBlock}${skillBlock}${memBlock}${camBlock}${attachBlock}${obsBlock}${notesBlock}
 
 CURRENT PAGE STATE:
 ${opts.snapshotText}
@@ -2683,6 +3819,9 @@ Respond with strict NDJSON action line(s).`;
       role: 'user',
       text: userText,
       imageDataUrl: opts.screenshotDataUrl,
+      ...(includeCamFrame && this.latestCameraFrameUrl
+        ? { extraMediaDataUrls: [this.latestCameraFrameUrl] }
+        : {}),
     });
 
     return messages;
@@ -2693,7 +3832,8 @@ Respond with strict NDJSON action line(s).`;
     category: ConfirmRequest['category'],
     reason: string,
     targetSummary: string,
-    signal: AbortSignal
+    signal: AbortSignal,
+    spokenPrompt?: string
   ): Promise<'allow' | 'deny' | 'stop'> {
     const req: ConfirmRequest = {
       id: uid(),
@@ -2706,9 +3846,16 @@ Respond with strict NDJSON action line(s).`;
     };
     this.state.pendingConfirm = req;
     this.state.status = 'awaiting_confirm';
-    this.state.caption = `Confirm required: ${reason} — say "Allow this", "Deny", or "Stop"`;
+    this.state.caption =
+      reason === 'Did it go well?'
+        ? 'Did it go well? Say "Allow" / "Yes" for the next step or "Don\'t allow" to stop'
+        : `Confirm required: ${reason} — say "Allow" to continue or "Don't allow" to stop`;
     await this.broadcast();
-    void this.speakCb(`Please confirm before I ${targetSummary}. Say allow this, deny, or stop.`, false);
+    void this.speakCb(
+      spokenPrompt ??
+        `Please confirm before I ${targetSummary}. Say allow to continue, or don't allow to stop.`,
+      false
+    );
 
     return new Promise<'allow' | 'deny' | 'stop'>((resolve) => {
       const onAbort = () => {
@@ -2929,6 +4076,22 @@ Respond with strict NDJSON action line(s).`;
 
     if (action.type === 'zoom') {
       if (tabId === null) return { ok: false, message: 'No active tab' };
+      // On Excalidraw, zoom/fit the CANVAS itself instead of shrinking Chrome's UI toolbars!
+      if (
+        isExcalidrawUrl(this.state.activeUrl) ||
+        action.direction === 'fit' ||
+        action.direction === 'selection'
+      ) {
+        await ensureContentScript(tabId, this.state.activeUrl);
+        const canvasRes = await sendToTab<ActionExecResult>(tabId, {
+          type: 'CONTENT_EXEC_ACTION',
+          action,
+          mode,
+        });
+        if (canvasRes?.ok || action.direction === 'fit' || action.direction === 'selection') {
+          return canvasRes ?? { ok: false, message: 'Could not adjust Excalidraw canvas view.' };
+        }
+      }
       const ladder = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3];
       const current = await chrome.tabs.getZoom(tabId).catch(() => 1);
       let targetZoom = 1;
@@ -3156,7 +4319,47 @@ Respond with strict NDJSON action line(s).`;
       }
     }
 
+    if (action.type === 'attach_file') {
+      if (tabId === null) return { ok: false, message: 'No active tab' };
+      const list =
+        this.userAttachments.length > 0
+          ? this.userAttachments
+          : this.lastAttachment
+            ? [this.lastAttachment]
+            : [];
+      if (list.length === 0) {
+        return {
+          ok: false,
+          message: 'No uploaded photo, PDF, file, or video is queued to attach. Upload or snap one first.',
+        };
+      }
+      const ready = await ensureContentScript(tabId, this.state.activeUrl);
+      if (!ready) {
+        return { ok: false, message: 'Could not attach to the active tab. Refresh and try again.' };
+      }
+      const res = await sendToTab<ActionExecResult>(tabId, {
+        type: 'CONTENT_ATTACH_FILE',
+        attachments: list,
+      });
+      return res ?? { ok: false, message: 'Active tab did not respond to file attachment.' };
+    }
+
     if (action.type === 'paste_image') {
+      if (!this.state.lastGeneratedMedia?.dataUrl) {
+        const imgAtt =
+          [...this.userAttachments].reverse().find((a) => a.kind === 'image' && a.dataUrl) ??
+          (this.lastAttachment?.kind === 'image' && this.lastAttachment.dataUrl ? this.lastAttachment : null);
+        if (imgAtt?.dataUrl) {
+          this.state.lastGeneratedMedia = {
+            dataUrl: imgAtt.dataUrl,
+            prompt: imgAtt.name,
+            kind: 'nano-banana',
+            createdAt: Date.now(),
+          };
+        } else if (this.userAttachments.length > 0 || this.lastAttachment) {
+          return await this.executeAction({ type: 'attach_file' }, mode, signal);
+        }
+      }
       return await this.pasteLastGeneratedImage();
     }
 
@@ -3191,6 +4394,29 @@ Respond with strict NDJSON action line(s).`;
         effectiveAction = { ...effectiveAction, text: dec.text };
       }
     }
+    // Atomic MAIN-world editor write for Monaco (LeetCode), Ace, and CodeMirror 5/6
+    // so untrusted Ctrl+A/Backspace never drops pasted solutions inside existing starter code.
+    if (
+      effectiveAction.type === 'type' &&
+      isCodeSnippetOrIntent(effectiveAction.text, effectiveAction.reason, this.state.activeUrl)
+    ) {
+      const mwRes = await writeMainWorldCodeEditor(
+        tabId,
+        effectiveAction.text,
+        effectiveAction.clear !== false
+      );
+      if (mwRes.ok) {
+        if (consumedSecrets.hadSecrets) {
+          this.sensitiveVault.burnTokens(consumedSecrets.tokensFound);
+          consumedSecrets.rawSecretsForScrub.length = 0;
+        }
+        return {
+          ok: true,
+          message: mwRes.message || `Replaced code cleanly in ${mwRes.kind ?? 'code'} editor`,
+        };
+      }
+    }
+
     const result = await sendToTab<ActionExecResult>(tabId, {
       type: 'CONTENT_EXEC_ACTION',
       action: effectiveAction,
@@ -3216,6 +4442,18 @@ Respond with strict NDJSON action line(s).`;
         );
       }
       consumedSecrets.rawSecretsForScrub.length = 0;
+    }
+
+    // Sync real OS/Chrome window fullscreen when content script enters/exits edge-to-edge video fullscreen
+    if (result.ok && result.message.includes('(vectra-fs:')) {
+      const entering = result.message.includes('(vectra-fs:on)');
+      result.message = result.message.replace(/\s*\(vectra-fs:(?:on|off)\)/g, '').trim();
+      const tabInfo = await chrome.tabs.get(tabId).catch(() => null);
+      if (tabInfo?.windowId !== undefined) {
+        await chrome.windows
+          .update(tabInfo.windowId, { state: entering ? 'fullscreen' : 'normal' })
+          .catch(() => {});
+      }
     }
 
     // On-demand sub-frame bridge: if a click hits a cross-origin iframe (e.g. embedded picker/dialog),
@@ -3245,9 +4483,16 @@ Respond with strict NDJSON action line(s).`;
       }
     }
 
-    // If a click or Enter submit triggered navigation or SPA route update, wait briefly for new content to settle
+    // If a click or Enter submit triggered navigation or SPA route update, wait briefly for new content to settle.
+    // On coding platforms (LeetCode), give Run/Submit extra time so the Judge result renders immediately.
     if (action.type === 'click' || action.type === 'double_click' || (action.type === 'type' && action.pressEnter)) {
-      await new Promise((r) => setTimeout(r, action.type === 'type' && action.pressEnter ? 1500 : 400));
+      const isCodingJudgeClick =
+        action.type === 'click' &&
+        isCodingProblemUrl(this.state.activeUrl) &&
+        /\b(run|submit)\b/i.test(`${result.targetText ?? ''} ${action.label ?? ''} ${action.reason ?? ''}`);
+      await new Promise((r) =>
+        setTimeout(r, isCodingJudgeClick ? 2400 : action.type === 'type' && action.pressEnter ? 1500 : 400)
+      );
       const updated = await chrome.tabs.get(tabId).catch(() => null);
       if (updated && updated.status === 'loading') {
         await waitForTabComplete(tabId);
@@ -3268,37 +4513,141 @@ Respond with strict NDJSON action line(s).`;
   private async answerQuestionOnly(
     question: string,
     settings: VectraSettings,
-    controller: AbortController
+    controller: AbortController,
+    matchedSkills: VectraSkill[] = [],
+    attachments?: MediaAttachment[]
   ): Promise<void> {
     this.state.status = 'thinking';
-    this.state.caption = 'Thinking...';
+    this.state.caption = this.shareTabContext
+      ? 'Reading shared tab & thinking...'
+      : 'Thinking...';
     await this.broadcast(settings);
     try {
       const recentLog = this.state.transcript
-        .slice(-12)
+        .slice(-10)
         .map((e) => `${e.role.toUpperCase()}: ${e.text}`)
         .join('\n');
-      const result = await runLlmTurn({
-        provider: settings.activeProvider,
-        config: settings.providers[settings.activeProvider],
-        messages: [
-          {
-            role: 'system',
-            text: 'You are VECTRA. Answer the user question honestly and concisely in 1-2 plain sentences using the recent action log. Do NOT output JSON actions or click anything.',
-          },
-          {
-            role: 'user',
-            text: `RECENT LOG:\n${recentLog}\n\nQUESTION: ${question}`,
-          },
-        ],
-        stream: false,
-        temperature: 0.3,
-        signal: controller.signal,
-        onAction: () => {},
-      });
-      const reply = result.rawText.trim() || 'I likely picked the wrong link from the sidebar before the search results finished loading.';
+
+      // When "Share tab" is enabled, extract live screenshot + real YouTube transcript/playlist + page DOM text!
+      // NEVER read, capture, or screenshot a shielded/protected tab.
+      let tabContext = '';
+      let tabScreenshotUrl: string | undefined;
+      if (this.shareTabContext) {
+        const tab = await getActiveTab();
+        if (tab?.id && !isRestrictedBrowserUrl(tab.url) && !this.isTabProtected(tab.id)) {
+          this.state.activeTabTitle = tab.title || this.state.activeTabTitle;
+          this.state.activeTabFaviconUrl = tab.favIconUrl || this.state.activeTabFaviconUrl;
+          try {
+            const [{ snapshot, screenshotDataUrl }, mediaRes] = await Promise.all([
+              captureTabPerception(tab, settings, !settings.safety.domOnlyMode),
+              sendToTab<{ ok?: boolean; text?: string }>(tab.id, {
+                type: 'CONTENT_EXTRACT_MEDIA_CONTEXT',
+              }).catch(() => null),
+            ]);
+            if (screenshotDataUrl) {
+              tabScreenshotUrl = screenshotDataUrl;
+            }
+            const richMedia = mediaRes?.text?.trim() ?? '';
+            const linksList = snapshot.elements
+              .filter((el) => el.href && el.text.trim().length >= 3)
+              .slice(0, 65)
+              .map((el) => `- [${el.text.trim().slice(0, 90)}](${el.href})`)
+              .join('\n');
+            const pageText = (snapshot.pageTextExcerpt || '').slice(0, 6500);
+            tabContext = `\n\nSHARED TAB CONTEXT:\nTitle: ${snapshot.title}\nURL: ${snapshot.url}${
+              richMedia ? `\n\n${richMedia}` : ''
+            }\n\nVisible Page Content:\n${pageText}${
+              linksList ? `\n\nKey Links / Videos on Tab:\n${linksList}` : ''
+            }`;
+          } catch {
+            tabContext = `\n\nSHARED TAB CONTEXT:\nTitle: ${tab.title ?? ''}\nURL: ${tab.url ?? ''}`;
+          }
+        }
+      }
+
+      const memContext = formatPersonalMemoryContext(this.state.activeUrl, this.personalMemory);
+      const skillContext = formatActiveSkillsContext(matchedSkills);
+      const activeAtts = attachments?.length ? attachments : this.userAttachments;
+      const mediaUrls: string[] = [];
+      if (tabScreenshotUrl) mediaUrls.push(tabScreenshotUrl);
+      let textAttsBlock = '';
+      for (const att of activeAtts.slice(0, 4)) {
+        if (att.dataUrl) mediaUrls.push(att.dataUrl);
+        else if (att.frames?.length) mediaUrls.push(...att.frames.slice(0, 2));
+        else if (att.textContent) {
+          textAttsBlock += `\n\nATTACHED FILE (${att.name}):\n${att.textContent.slice(0, 6000)}`;
+        }
+      }
+
+      const promptBody = [
+        recentLog ? `RECENT CHAT CONTEXT:\n${recentLog}` : '',
+        tabContext.trim(),
+        textAttsBlock.trim(),
+        `USER QUESTION: ${question}`,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const qnaMessages: LlmMessage[] = [
+        {
+          role: 'system',
+          text: [
+            'You are VECTRA, a sharp, grounded AI assistant inside Chrome (matching the helpfulness and directness of the Gemini side panel).',
+            'Answer clearly and directly in clean Markdown (use concise headings, bullet points, bold emphasis, **Markdown tables** for module-by-module coverage/comparisons, and clickable `[Title](URL)` links when URLs are present in the shared tab context).',
+            'EXTERNAL REFERENCE KNOWLEDGE (e.g. university syllabi such as MAKAUT/VTU/AKTU/CBSE/GATE, textbook chapters, exam blueprints, documentation, official specs, general facts): ANSWER DIRECTLY right away using Google Search grounding results and your trained knowledge. Do NOT refuse or tell the user to upload a syllabus/topic list first when it is a publicly known curriculum or topic. Immediately build the complete module-by-module comparison/table with realistic percentage estimates, map matching playlist/tab videos with exact clickable links, and point out the exact video(s) for any specific concept asked about. Add only one brief note at the end if the breakdown uses standard public syllabus info (so they can share a PDF only if their institution revised it).',
+            'PAGE & VIDEO GROUNDING: Ground claims about THIS tab/video strictly in the attached live screenshot frame, verbatim video transcript/captions, description, comments, playlist items, or attached files. NEVER fabricate spoken quotes or timestamps from an unseen video without captions — if matching a topic to a playlist video without transcripts, state briefly that the mapping is based on the video title/description and link the exact video.',
+            'Do NOT output JSON actions or pretend to click anything. This is a conversational Q&A reply.',
+            memContext,
+            skillContext,
+          ]
+            .filter(Boolean)
+            .join('\n\n'),
+        },
+        {
+          role: 'user',
+          text: promptBody,
+          ...(mediaUrls[0] ? { imageDataUrl: mediaUrls[0] } : {}),
+          ...(mediaUrls.length > 1 ? { extraMediaDataUrls: mediaUrls.slice(1, 5) } : {}),
+        },
+      ];
+
+      const useGoogleSearch = settings.activeProvider === 'gemini';
+      let result: Awaited<ReturnType<typeof runLlmTurn>>;
+      try {
+        result = await runLlmTurn({
+          provider: settings.activeProvider,
+          config: settings.providers[settings.activeProvider],
+          messages: qnaMessages,
+          stream: false,
+          temperature: 0.35,
+          maxTokens: 3072,
+          googleSearch: useGoogleSearch,
+          proxyConfig: settings.proxyConfig,
+          signal: controller.signal,
+          onAction: () => {},
+        });
+      } catch (searchErr) {
+        if (!useGoogleSearch || controller.signal.aborted) throw searchErr;
+        // Fallback seamlessly if the model/key/proxy rejects google_search grounding
+        result = await runLlmTurn({
+          provider: settings.activeProvider,
+          config: settings.providers[settings.activeProvider],
+          messages: qnaMessages,
+          stream: false,
+          temperature: 0.35,
+          maxTokens: 3072,
+          googleSearch: false,
+          proxyConfig: settings.proxyConfig,
+          signal: controller.signal,
+          onAction: () => {},
+        });
+      }
+      const sourcesFooter = result.groundingSources?.length
+        ? `\n\n**Sources:** ${result.groundingSources.map((s) => `[${s.title}](${s.uri})`).join(' · ')}`
+        : '';
+      const reply = (result.rawText.trim() || 'I could not generate an answer just now — try again.') + sourcesFooter;
       this.state.status = 'idle';
-      this.state.caption = reply;
+      this.state.caption = 'Ready';
       this.addEntry({ role: 'assistant', text: reply, tabUrl: this.state.activeUrl });
     } catch (err) {
       if (!controller.signal.aborted) {
@@ -3368,6 +4717,8 @@ Respond with strict NDJSON action line(s).`;
     if (tab?.id !== undefined) {
       this.state.activeTabId = tab.id;
       this.state.activeUrl = tab.url ?? '';
+      this.state.activeTabTitle = tab.title ?? '';
+      this.state.activeTabFaviconUrl = tab.favIconUrl ?? '';
     }
 
     const route = resolveLiveToolRoute(name, args);
@@ -3430,7 +4781,13 @@ Respond with strict NDJSON action line(s).`;
       }
       case 'zoom_page': {
         const dir = typeof args.direction === 'string' ? args.direction.toLowerCase() : 'in';
-        if (dir === 'in' || dir === 'out' || dir === 'reset') {
+        if (
+          dir === 'in' ||
+          dir === 'out' ||
+          dir === 'reset' ||
+          dir === 'fit' ||
+          dir === 'selection'
+        ) {
           action = { type: 'zoom', direction: dir };
         }
         break;
@@ -3584,7 +4941,9 @@ Respond with strict NDJSON action line(s).`;
       case 'copy_image':
         return 'Copying image from page...';
       case 'paste_image':
-        return 'Pasting generated image...';
+        return 'Pasting image onto page...';
+      case 'attach_file':
+        return `Attaching ${this.userAttachments[0]?.name || action.name || 'file'}...`;
       default:
         return action.type;
     }
@@ -3616,6 +4975,7 @@ Respond with strict NDJSON action line(s).`;
           transcript: this.state.transcript.slice(-80),
           overlayVisible: this.state.overlayVisible,
           activeTabId: this.state.activeTabId,
+          restrictedTabIds: [...this.restrictedTabIds],
         },
       });
     } catch {
@@ -3646,7 +5006,10 @@ Respond with strict NDJSON action line(s).`;
       this.syncedTabIds.add(this.state.activeTabId);
       void sendToTab(this.state.activeTabId, {
         type: 'CONTENT_STATE_SYNC',
-        state: snapshotState,
+        state: {
+          ...snapshotState,
+          activeTabProtected: this.isTabProtected(this.state.activeTabId),
+        },
         settings: partialSettings,
       });
     }
@@ -3801,10 +5164,25 @@ Respond with strict NDJSON action line(s).`;
     await this.broadcast();
   }
 
-  /** Keeps activeTabId/activeUrl current when switching tabs so Side Panel suggestions match the live page. */
-  syncActiveTabMeta(tabId: number, url?: string): void {
+  /** Keeps activeTabId/activeUrl/title/favicon current when switching tabs so the "Sharing '<Tab>'" pill stays live. */
+  syncActiveTabMeta(
+    tabId: number,
+    url?: string,
+    silent = false,
+    title?: string,
+    favIconUrl?: string
+  ): void {
     const nextUrl = url ?? '';
-    if (this.state.activeTabId === tabId && this.state.activeUrl === nextUrl) return;
+    const nextTitle = title ?? (this.state.activeTabId === tabId ? this.state.activeTabTitle : '');
+    const nextFav = favIconUrl ?? (this.state.activeTabId === tabId ? this.state.activeTabFaviconUrl : '');
+    if (
+      this.state.activeTabId === tabId &&
+      this.state.activeUrl === nextUrl &&
+      this.state.activeTabTitle === nextTitle &&
+      this.state.activeTabFaviconUrl === nextFav
+    ) {
+      return;
+    }
     // Never overwrite the tracked tab mid-execution of a background Drive task
     if (
       this.state.status === 'acting' ||
@@ -3813,8 +5191,16 @@ Respond with strict NDJSON action line(s).`;
     ) {
       return;
     }
+    if (tabId !== undefined && !this.isTabProtected(tabId) && !isRestrictedBrowserUrl(nextUrl)) {
+      this.lastUnrestrictedTabId = tabId;
+    }
     this.state.activeTabId = tabId;
     this.state.activeUrl = nextUrl;
-    void this.broadcast();
+    this.state.activeTabTitle = nextTitle;
+    this.state.activeTabFaviconUrl = nextFav;
+    this.state.activeTabProtected = this.isTabProtected(tabId);
+    if (!silent) {
+      void this.broadcast();
+    }
   }
 }

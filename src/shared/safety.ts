@@ -94,12 +94,54 @@ export function isUrlBlocked(urlStr: string, blocklist: string[]): string | null
   }
 }
 
+export function isBlankOrNewTabUrl(urlStr?: string): boolean {
+  if (!urlStr) return true;
+  const lower = urlStr.toLowerCase();
+  return (
+    lower === 'about:blank' ||
+    lower.startsWith('chrome://newtab') ||
+    lower.startsWith('chrome://new-tab-page') ||
+    lower.startsWith('chrome-search://') ||
+    lower.startsWith('edge://newtab') ||
+    lower.startsWith('brave://newtab')
+  );
+}
+
+const EMAIL_WEBMAIL_HOST_RE =
+  /(?:^|\.)(mail\.google\.com|outlook\.live\.com|outlook\.office\.com|outlook\.office365\.com|mail\.yahoo\.com|mail\.proton\.me|mail\.zoho\.[a-z.]+)$/i;
+
+/**
+ * Identifies To/Cc/Bcc recipient inputs on webmail compose dialogs so VECTRA pauses
+ * right after entering a recipient and asks "Did it go well?" before proceeding.
+ */
+export function isEmailRecipientField(urlStr?: string, target?: DomElementInfo): boolean {
+  if (!urlStr || !target) return false;
+  let host = '';
+  try {
+    host = new URL(urlStr).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (!EMAIL_WEBMAIL_HOST_RE.test(host)) return false;
+  const combined = `${target.ariaLabel || ''} ${target.placeholder || ''} ${target.name || ''} ${target.text || ''}`
+    .trim()
+    .toLowerCase();
+  if (!combined) return false;
+  if (/\b(subject|search mail|message body|compose body|filter)\b/.test(combined)) return false;
+  return (
+    /\b(to\s*recipients?|cc\s*recipients?|bcc\s*recipients?|recipients?|add\s*recipient|enter\s*email)\b/.test(
+      combined
+    ) || /^(to|cc|bcc)$/.test(combined)
+  );
+}
+
 export function isRestrictedBrowserUrl(urlStr?: string): boolean {
   if (!urlStr) return true;
   const lower = urlStr.toLowerCase();
   return (
     lower.startsWith('chrome://') ||
     lower.startsWith('chrome-extension://') ||
+    lower.startsWith('chrome-search://') ||
     lower.startsWith('edge://') ||
     lower.startsWith('brave://') ||
     lower.startsWith('about:') ||
@@ -139,6 +181,7 @@ export function classifyActionRisk(
     action.type === 'draw_diagram' ||
     action.type === 'copy_image' ||
     action.type === 'paste_image' ||
+    action.type === 'attach_file' ||
     action.type === 'plan' ||
     action.type === 'complete_step' ||
     action.type === 'ask_user' ||
@@ -293,15 +336,22 @@ export function matchVoiceConfirmDecision(text: string): 'allow' | 'deny' | 'sto
   const clean = text
     .trim()
     .toLowerCase()
+    .replace(/[’‘]/g, "'")
     .replace(/[.!?,;:'"]/g, '')
     .replace(/\s+/g, ' ');
   if (!clean) return null;
 
-  if (/\b(stop task|stop it|stop now|cancel task|cancel|abort|halt)\b/.test(clean) || clean === 'stop') {
+  // Check STOP / "don't allow" FIRST so "don't allow" / "don't hello" never matches "allow".
+  if (
+    /\b(stop task|stop it|stop now|cancel task|cancel|abort|halt|dont allow|do not allow|dont alow|do not alow|dont a low|dont hello|do not hello|dont halo|dont aloe|not allow|not allowed|no allow|dont approve|do not approve|dont confirm|do not confirm|dont proceed|do not proceed)\b/.test(
+      clean
+    ) ||
+    clean === 'stop'
+  ) {
     return 'stop';
   }
   if (
-    /\b(deny|deny this|deny it|skip|skip it|do not send|dont send|don't send|do not allow|dont allow|reject|no skip|no deny|never mind|nevermind)\b/.test(
+    /\b(deny|deny this|deny it|skip|skip it|do not send|dont send|reject|no skip|no deny|never mind|nevermind)\b/.test(
       clean
     ) ||
     clean === 'no' ||
@@ -310,7 +360,7 @@ export function matchVoiceConfirmDecision(text: string): 'allow' | 'deny' | 'sto
     return 'deny';
   }
   if (
-    /\b(allow this|allow once|allow it|yes allow|allow|alow|a low|allowed|approve|confirm|go ahead|proceed|send it|yes send|yes please|yes go ahead|okay allow|ok allow|do it)\b/.test(
+    /\b(allow this|allow once|allow it|yes allow|allow|alow|a low|allowed|alaw|alau|elau|elao|approve|confirm|go ahead|proceed|send it|yes send|yes please|yes go ahead|okay allow|ok allow|do it|looks good|all good|it went well|went well|thats right|that's right|correct|yes continue|continue)\b/.test(
       clean
     ) ||
     clean === 'yes' ||
@@ -319,7 +369,25 @@ export function matchVoiceConfirmDecision(text: string): 'allow' | 'deny' | 'sto
     clean === 'ok' ||
     clean === 'okay' ||
     clean === 'sure' ||
+    clean === 'good' ||
+    clean === 'fine' ||
     clean === 'send'
+  ) {
+    return 'allow';
+  }
+  // Common STT phonetic mishearings of "allow" (e.g. "hello", "allo", "aloe", "a loud", "all out")
+  // — matched when spoken briefly as a confirmation reply so casual sentences never false-trigger.
+  const wordCount = clean.split(' ').length;
+  if (
+    wordCount <= 4 &&
+    /\b(hello|helo|hallo|hullo|halo|allo|alloo|aloe|hollow|jello|yellow|a loud|all out|a lot|low)\b/.test(
+      clean
+    )
+  ) {
+    return 'allow';
+  }
+  if (
+    /\b(hello|helo|hallo|allo|aloe|halo)\s+(this|once|it|please|now)\b/.test(clean)
   ) {
     return 'allow';
   }

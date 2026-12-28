@@ -1,3 +1,4 @@
+import { formatCodingProblemContext, isCodingProblemUrl } from '../shared/coding';
 import { distanceToRect, scoreLabelMatch } from '../shared/matching';
 import { isSensitiveFieldHint, redactSecrets } from '../shared/safety';
 import { isMetricOrStatusText } from '../shared/visual-target';
@@ -567,7 +568,7 @@ function collectRoots(root: Document | ShadowRoot, out: Array<{ root: Document |
   }
 }
 
-function scoreElementPriority(el: DomElementInfo): number {
+function scoreElementPriority(el: DomElementInfo, rawEl?: Element): number {
   const hint = `${el.tag} ${el.type ?? ''} ${el.role ?? ''} ${el.ariaLabel ?? ''} ${el.placeholder ?? ''} ${el.name ?? ''}`.toLowerCase();
   const textLower = el.text.toLowerCase();
   const hrefLower = (el.href ?? '').toLowerCase();
@@ -595,6 +596,15 @@ function scoreElementPriority(el: DomElementInfo): number {
 
   if (el.tag === 'button' || el.role === 'button') {
     if (/remove recipient/i.test(hint)) return 118;
+    const locator = (rawEl?.getAttribute('data-e2e-locator') ?? '').toLowerCase();
+    if (
+      locator.includes('console-run') ||
+      locator.includes('console-submit') ||
+      (/\b(run|submit|test result|testcase)\b/i.test(textLower) &&
+        isCodingProblemUrl(location.href))
+    ) {
+      return 116;
+    }
     if (/(search|submit|play|watch|open|apply|next|continue|remove)/.test(hint) && !/voice/.test(hint)) return 68;
     if (el.text || el.ariaLabel) return 45;
     return 20;
@@ -805,7 +815,7 @@ export function buildDomSnapshot(opts: {
   rawEntries.sort((a, b) => {
     const modA = openModal ? (openModal.contains(a.el) ? 200 : -200) : 0;
     const modB = openModal ? (openModal.contains(b.el) ? 200 : -200) : 0;
-    return scoreElementPriority(b.info) + modB - (scoreElementPriority(a.info) + modA);
+    return scoreElementPriority(b.info, b.el) + modB - (scoreElementPriority(a.info, a.el) + modA);
   });
 
   // Cap repetitive list/table rows so unique buttons, footers, metrics, and progress bars
@@ -875,12 +885,75 @@ export function buildDomSnapshot(opts: {
       extraNotes.push(`TRANSCRIPT: ${segs.join(' ').slice(0, 1800)}`);
     }
   }
+  // Enrich excerpt with full Coding / LeetCode problem statement, language, starter code, and test results
+  if (isCodingProblemUrl(location.href)) {
+    const titleEl = document.querySelector(
+      '[data-cy="question-title"], a[href*="/problems/"].no-underline, .text-title-large, h1, h3[class*="title"]'
+    );
+    const diffEl = document.querySelector(
+      '[diff], [class*="text-difficulty-"], [class*="difficulty"], .text-olive, .text-yellow, .text-pink'
+    );
+    const descEl = document.querySelector(
+      '[data-track-load="description_content"], .elfjS, [data-key="description-content"], [class*="question-content"], [class*="problem-statement"]'
+    );
+    const langBtn = Array.from(document.querySelectorAll('button')).find((b) => {
+      const r = b.getBoundingClientRect();
+      if (r.width < 28 || r.height < 16 || r.bottom <= 0 || r.top >= window.innerHeight) return false;
+      const t = (b.innerText ?? '').replace(/\s+/g, ' ').trim();
+      return /^(C\+\+|Java|Python3|Python|JavaScript|TypeScript|C#|C|Go|Rust|Kotlin|Swift|Ruby|PHP|Scala|Dart|MySQL|MS SQL Server|Oracle|PostgreSQL|Pandas)$/i.test(
+        t
+      );
+    });
+    const lineNodes = Array.from(
+      document.querySelectorAll('.monaco-editor .view-line, .ace_editor .ace_line, .cm-editor .cm-line')
+    ).slice(0, 120);
+    const starterCode = lineNodes
+      .map((n) => (n.textContent ?? '').replace(/\u00a0/g, ' '))
+      .join('\n')
+      .trim();
+    const consoleEl = document.querySelector(
+      '[data-e2e-locator="console-result"], [data-track-load="testcase_panel"], [data-layout-path*="console"], .console-content'
+    );
+    let testResult = '';
+    if (consoleEl) {
+      const rawRes = (consoleEl as HTMLElement).innerText ?? '';
+      if (rawRes.trim()) testResult = rawRes.trim();
+    } else {
+      const resultNode = Array.from(document.querySelectorAll('div, span')).find((n) => {
+        const t = (n as HTMLElement).innerText?.trim() ?? '';
+        return /^(Accepted|Wrong Answer|Runtime Error|Compile Error|Time Limit Exceeded|Memory Limit Exceeded|Pending|Judging)$/i.test(
+          t
+        );
+      });
+      if (resultNode?.parentElement) {
+        testResult = ((resultNode.parentElement.parentElement as HTMLElement | null)?.innerText ??
+          (resultNode.parentElement as HTMLElement).innerText ??
+          '')
+          .trim()
+          .slice(0, 2400);
+      }
+    }
+    const codingBlock = formatCodingProblemContext({
+      title: titleEl?.textContent?.replace(/\s+/g, ' ').trim() || document.title,
+      difficulty: diffEl?.textContent?.replace(/\s+/g, ' ').trim(),
+      language: langBtn?.innerText?.replace(/\s+/g, ' ').trim(),
+      description: (descEl as HTMLElement | null)?.innerText ?? descEl?.textContent ?? '',
+      starterCode,
+      testResult,
+    });
+    if (codingBlock) {
+      extraNotes.push(codingBlock);
+    }
+  }
   const modalNote = modalIframe
     ? 'CROSS-ORIGIN MODAL OPEN (e.g. Select contacts dialog inside an iframe) — its internal buttons cannot be clicked via DOM. Press {"type":"press","key":"Escape"} to close it; NEVER click inbox/draft rows behind it.'
     : openModal
       ? 'MODAL DIALOG OPEN — interact ONLY with controls inside the open dialog (or press Escape to close it); do NOT click background rows.'
       : '';
-  const combinedExcerpt = [modalNote, ...extraNotes, textParts.join(' ')].filter(Boolean).join('\n\n');
+  const isCodingPage = isCodingProblemUrl(location.href);
+  const combinedExcerpt = [modalNote, ...extraNotes, isCodingPage ? '' : textParts.join(' ')]
+    .filter(Boolean)
+    .join('\n\n');
 
   return {
     url: location.href,
@@ -895,7 +968,7 @@ export function buildDomSnapshot(opts: {
       scrollWidth: Math.round(document.documentElement.scrollWidth),
     },
     elements,
-    pageTextExcerpt: redactSecrets(combinedExcerpt.slice(0, 3600)),
+    pageTextExcerpt: redactSecrets(combinedExcerpt.slice(0, isCodingPage ? 10500 : 3600)),
     maskedCount,
     timestamp: Date.now(),
   };

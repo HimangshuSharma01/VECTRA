@@ -1,7 +1,15 @@
 import { ContentVoiceEngine } from '../content/voice';
 import { WakeWordEngine } from '../content/wakeword';
+import {
+  BUILTIN_ACTION_LABELS,
+  GESTURE_LABELS,
+  type GestureBuiltinAction,
+  type GestureKind,
+} from '../shared/gesture-control';
 import { PROVIDER_ORDER, PROVIDER_PRESETS } from '../shared/providers';
 import { isVoiceStopCommand, matchVoiceConfirmDecision } from '../shared/safety';
+import { renderMarkdownInto } from '../shared/markdown';
+import { exportSkillTemplate } from '../shared/skills';
 import { getProactiveSuggestion } from '../shared/suggestions';
 import {
   createEmptyMetrics,
@@ -21,6 +29,7 @@ const headerOrb = document.getElementById('headerOrb') as HTMLDivElement;
 const statusText = document.getElementById('statusText') as HTMLDivElement;
 const headerModeBtn = document.getElementById('headerModeBtn') as HTMLButtonElement;
 const quietToggleBtn = document.getElementById('quietToggleBtn') as HTMLButtonElement;
+const tabShieldBtn = document.getElementById('tabShieldBtn') as HTMLButtonElement;
 const ttsToggleBtn = document.getElementById('ttsToggleBtn') as HTMLButtonElement;
 const ttsIconOn = document.getElementById('ttsIconOn') as HTMLElement;
 const ttsIconOff = document.getElementById('ttsIconOff') as HTMLElement;
@@ -38,7 +47,15 @@ const actionVideo = document.getElementById('actionVideo') as HTMLVideoElement;
 const actionVideoFallback = document.getElementById('actionVideoFallback') as HTMLDivElement;
 const actionCamToggleBtn = document.getElementById('actionCamToggleBtn') as HTMLButtonElement;
 const actionSnapBtn = document.getElementById('actionSnapBtn') as HTMLButtonElement;
+const actionControlBtn = document.getElementById('actionControlBtn') as HTMLButtonElement;
+const spControlBox = document.getElementById('spControlBox') as HTMLDivElement;
 const translateLangSelect = document.getElementById('translateLangSelect') as HTMLSelectElement;
+let lastSpControlSig = '';
+const liveCaptionBox = document.getElementById('liveCaptionBox') as HTMLDivElement;
+const liveCaptionLabel = document.getElementById('liveCaptionLabel') as HTMLSpanElement;
+const liveCaptionStatus = document.getElementById('liveCaptionStatus') as HTMLSpanElement;
+const liveCaptionSource = document.getElementById('liveCaptionSource') as HTMLDivElement;
+const liveCaptionText = document.getElementById('liveCaptionText') as HTMLDivElement;
 const captureCard = document.getElementById('captureCard') as HTMLElement;
 const captureTitle = document.getElementById('captureTitle') as HTMLSpanElement;
 const captureCloseBtn = document.getElementById('captureCloseBtn') as HTMLButtonElement;
@@ -49,7 +66,10 @@ const attachPlusBtn = document.getElementById('attachPlusBtn') as HTMLButtonElem
 const attachMenu = document.getElementById('attachMenu') as HTMLDivElement;
 const attachStrip = document.getElementById('attachStrip') as HTMLDivElement;
 const attachFileInput = document.getElementById('attachFileInput') as HTMLInputElement;
+const skillFileInput = document.getElementById('skillFileInput') as HTMLInputElement;
+const shareTabSlot = document.getElementById('shareTabSlot') as HTMLDivElement;
 const menuUploadBtn = document.getElementById('menuUploadBtn') as HTMLButtonElement;
+const menuSkillBtn = document.getElementById('menuSkillBtn') as HTMLButtonElement;
 const menuPhotoBtn = document.getElementById('menuPhotoBtn') as HTMLButtonElement;
 const menuVideoBtn = document.getElementById('menuVideoBtn') as HTMLButtonElement;
 const providerSelect = document.getElementById('providerSelect') as HTMLSelectElement;
@@ -75,6 +95,11 @@ const pasteMediaBtn = document.getElementById('pasteMediaBtn') as HTMLButtonElem
 const downloadMediaBtn = document.getElementById('downloadMediaBtn') as HTMLButtonElement;
 const timeline = document.getElementById('timeline') as HTMLElement;
 const emptyState = document.getElementById('emptyState') as HTMLDivElement;
+const activityCard = document.getElementById('activityCard') as HTMLDivElement;
+const activityPhase = document.getElementById('activityPhase') as HTMLSpanElement;
+const activityModel = document.getElementById('activityModel') as HTMLSpanElement;
+const activityElapsed = document.getElementById('activityElapsed') as HTMLSpanElement;
+const activityDetail = document.getElementById('activityDetail') as HTMLDivElement;
 const interimBar = document.getElementById('interimBar') as HTMLDivElement;
 const promptForm = document.getElementById('promptForm') as HTMLFormElement;
 const promptInput = document.getElementById('promptInput') as HTMLTextAreaElement;
@@ -88,12 +113,81 @@ const privacyPill = document.getElementById('privacyPill') as HTMLButtonElement;
 let scorecardOpen = false;
 let renamingMacroId: string | null = null;
 let pendingAttachments: MediaAttachment[] = [];
+let lastClearedAttachmentsAt = 0;
+let activityStartedAt = 0;
+let lastActivityStatus = '';
+let activityTimer: ReturnType<typeof setInterval> | null = null;
+
+function syncAttachmentsToBg(): void {
+  void chrome.runtime
+    .sendMessage({ type: 'VECTRA_SYNC_ATTACHMENTS', attachments: pendingAttachments })
+    .catch(() => {});
+}
+
+function updateActivityUI(state: SessionState): void {
+  const show =
+    state.status === 'thinking' ||
+    state.status === 'acting' ||
+    state.status === 'guiding' ||
+    state.status === 'awaiting_confirm' ||
+    Boolean(state.liveReconnecting);
+  if (!show) {
+    activityCard.classList.add('hidden');
+    if (activityTimer) {
+      clearInterval(activityTimer);
+      activityTimer = null;
+    }
+    lastActivityStatus = '';
+    activityStartedAt = 0;
+    return;
+  }
+  const phaseKey = state.liveReconnecting ? 'reconnecting' : state.status;
+  if (phaseKey !== lastActivityStatus || activityStartedAt === 0) {
+    lastActivityStatus = phaseKey;
+    activityStartedAt = Date.now();
+  }
+  const shortModel = /hydrogen/i.test(state.activeModel)
+    ? 'hydrogen'
+    : /flash-lite/i.test(state.activeModel)
+      ? 'flash-lite'
+      : /flash/i.test(state.activeModel)
+        ? 'flash'
+        : state.activeModel.split('/').pop()?.slice(0, 12) || 'auto';
+  const phaseLabel = state.liveReconnecting
+    ? 'RECONNECTING'
+    : state.status === 'thinking'
+      ? 'PROCESSING'
+      : state.status === 'acting'
+        ? 'ACTING'
+        : state.status === 'guiding'
+          ? 'GUIDING'
+          : 'CONFIRM NEEDED';
+  activityCard.classList.remove('hidden');
+  activityPhase.textContent = phaseLabel;
+  activityModel.textContent = state.step > 0 && state.status !== 'awaiting_confirm'
+    ? `Step ${state.step} · ${shortModel}`
+    : shortModel;
+  activityDetail.textContent =
+    state.caption?.trim() ||
+    (state.status === 'awaiting_confirm'
+      ? 'Say "Allow" to continue or "Don\'t allow" to stop.'
+      : 'Analyzing page & planning next step...');
+  const tick = () => {
+    if (!activityStartedAt) return;
+    activityElapsed.textContent = `${((Date.now() - activityStartedAt) / 1000).toFixed(1)}s`;
+  };
+  tick();
+  if (!activityTimer) {
+    activityTimer = setInterval(tick, 200);
+  }
+}
 
 // Action Live Camera state
 let actionLiveOpen = false;
 let actionCamStream: MediaStream | null = null;
 let actionCamTimer: ReturnType<typeof setInterval> | null = null;
 let actionCamEnabled = true;
+let lastHandledActionLiveReqAt = 0;
 
 // Photo / 12s Short Video capture modal state
 let captureMode: 'photo' | 'video' | null = null;
@@ -222,37 +316,29 @@ const wakeWord = new WakeWordEngine({
   },
   onWake: (trailingCommand) => {
     const cmd = trailingCommand.trim();
-    // Always open the floating capsule so the user sees VECTRA respond to Hey/Hi Vectra
-    void chrome.runtime.sendMessage({ type: 'VECTRA_TOGGLE_OVERLAY', visible: true });
+    // "Hey Vectra" always switches into continuous Live mode (stays ON until the user clicks Mic off;
+    // saying "turn on quiet mode" keeps the mic ON silently until "Hey Vectra" is said again).
+    wakeWord.pause();
+    if (wakeCaptureTimer) {
+      clearTimeout(wakeCaptureTimer);
+      wakeCaptureTimer = null;
+    }
+    if (currentState?.quietMode) {
+      void chrome.runtime.sendMessage({ type: 'VECTRA_SET_QUIET_MODE', quiet: false });
+    }
+    if (!currentState?.isVoiceActive && !liveVoicePending) {
+      liveVoicePending = true;
+      micBtn.classList.add('active');
+      micBtn.setAttribute('aria-pressed', 'true');
+      void chrome.runtime.sendMessage({ type: 'VECTRA_VOICE_START', preferLive: true });
+    }
     if (cmd) {
-      // One-shot: "Hey Vectra, open YouTube" / "Hi Vectra, ..." runs immediately then resumes wake listening
       if (isVoiceStopCommand(cmd)) {
         void chrome.runtime.sendMessage({ type: 'VECTRA_STOP', reason: 'Stopped — marked done by you.' });
       } else {
         void chrome.runtime.sendMessage({ type: 'VECTRA_RUN_PROMPT', text: cmd, source: 'voice' });
       }
-      wakeWord.resume();
-      return;
     }
-    // Two-step: "Hey Vectra" / "Hi Vectra" -> chime -> open capsule -> record ONE single command
-    if (currentState?.isVoiceActive || liveVoicePending) {
-      liveVoicePending = false;
-      void chrome.runtime.sendMessage({ type: 'VECTRA_VOICE_STOP' });
-    }
-    if (wakeCaptureTimer) clearTimeout(wakeCaptureTimer);
-    statusText.textContent = 'Listening for command...';
-    wakeCaptureTimer = setTimeout(() => {
-      wakeCaptureTimer = null;
-      if (currentSettings?.voice) {
-        sidePanelVoice.configure({
-          lang: currentSettings.voice.speechLang,
-          ttsRate: currentSettings.voice.ttsRate,
-          ttsVoice: currentSettings.voice.ttsVoice,
-          bargeIn: currentSettings.voice.bargeInEnabled,
-        });
-      }
-      sidePanelVoice.start();
-    }, 140);
   },
   onStatus: (listening, error) => {
     wakeListeningActive = listening;
@@ -365,8 +451,21 @@ function render(state: SessionState, settings?: VectraSettings | null): void {
   quietToggleBtn.title = state.quietMode
     ? 'Quiet mode ON — click or say "Hey Vectra" to resume'
     : 'Quiet mode — stay silent until you say "Hey Vectra"';
+  tabShieldBtn.classList.toggle('active', Boolean(state.activeTabProtected));
+  tabShieldBtn.title = state.activeTabProtected
+    ? 'Tab protected — click to allow VECTRA on this tab again'
+    : 'Protect / restrict this tab so VECTRA never touches or reads it';
   if (state.translateLang && translateLangSelect.value !== state.translateLang) {
     translateLangSelect.value = state.translateLang;
+  }
+  renderLiveCaption(state);
+  if (
+    state.pendingActionLiveOpen &&
+    state.pendingActionLiveOpen.requestedAt > lastHandledActionLiveReqAt &&
+    Date.now() - state.pendingActionLiveOpen.requestedAt < 15000
+  ) {
+    lastHandledActionLiveReqAt = state.pendingActionLiveOpen.requestedAt;
+    void startActionLive(state.pendingActionLiveOpen.translateLang);
   }
   const wfLen = state.macros?.length ?? 0;
   workflowsCount.textContent = String(wfLen);
@@ -374,25 +473,26 @@ function render(state: SessionState, settings?: VectraSettings | null): void {
   workflowsBtn.classList.toggle('active', scorecardOpen);
   providerSelect.value = state.activeProvider;
   modelMeta.textContent = `${PROVIDER_PRESETS[state.activeProvider].name} · ${state.activeModel}`;
-  micBtn.classList.toggle('active', state.isVoiceActive || liveVoicePending);
+  const micVisualOn = Boolean(state.isVoiceActive || state.liveReconnecting || liveVoicePending);
+  micBtn.classList.toggle('active', micVisualOn);
   micBtn.title = micHolding
     ? 'Recording single command — release to send'
     : state.isVoiceActive
       ? 'Live voice ON — tap to stop, or hold for single command'
-      : liveVoicePending
-        ? 'Connecting live voice — tap to cancel'
+      : state.liveReconnecting || liveVoicePending
+        ? 'Reconnecting live voice — tap to turn off'
         : 'Tap: Live voice · Hold: Single command (Alt+Shift+Space)';
-  micBtn.setAttribute('aria-pressed', String(state.isVoiceActive || liveVoicePending || micHolding));
-  if (state.isVoiceActive && !lastVoiceActive) {
+  micBtn.setAttribute('aria-pressed', String(micVisualOn || micHolding));
+  if ((state.isVoiceActive || state.liveReconnecting) && !lastVoiceActive) {
     liveVoicePending = false;
     wakeWord.pause();
-  } else if (!state.isVoiceActive && lastVoiceActive) {
+  } else if (!state.isVoiceActive && !state.liveReconnecting && lastVoiceActive) {
     liveVoicePending = false;
     wakeWord.resume();
   } else if (state.status === 'error' || state.status === 'stopped') {
     liveVoicePending = false;
   }
-  lastVoiceActive = state.isVoiceActive;
+  lastVoiceActive = Boolean(state.isVoiceActive || state.liveReconnecting);
   clearAnnBtn.classList.toggle('hidden', state.annotationsCount <= 0);
 
   const busy =
@@ -402,6 +502,14 @@ function render(state: SessionState, settings?: VectraSettings | null): void {
     state.status === 'awaiting_confirm';
   stopBtn.classList.toggle('hidden', !busy);
   sendBtn.classList.toggle('hidden', busy);
+  updateActivityUI(state);
+  if (state.attachmentsClearedAt && state.attachmentsClearedAt > lastClearedAttachmentsAt) {
+    lastClearedAttachmentsAt = state.attachmentsClearedAt;
+    if (pendingAttachments.length > 0) {
+      pendingAttachments = [];
+      renderAttachments();
+    }
+  }
 
   interimBar.classList.toggle('hidden', !state.interimTranscript.trim());
   interimBar.textContent = state.interimTranscript.trim();
@@ -493,7 +601,7 @@ function render(state: SessionState, settings?: VectraSettings | null): void {
     target.textContent = req.targetSummary;
     const voiceHint = document.createElement('div');
     voiceHint.style.cssText = 'font-size:10.5px;color:#a3a3a3;margin:5px 0 8px;';
-    voiceHint.textContent = 'Say "Allow", "Deny", or "Stop"';
+    voiceHint.textContent = 'Say "Allow" to proceed · "Don\'t allow" to stop';
     const btns = document.createElement('div');
     btns.className = 'confirm-btns';
 
@@ -628,6 +736,191 @@ function render(state: SessionState, settings?: VectraSettings | null): void {
   // Real-time verification scorecard drawer (toggle via footer pill)
   renderScorecard(state);
 
+  // Sync Gemini-style "Sharing '<Tab Title>'" context pill above composer
+  shareTabSlot.innerHTML = '';
+  const shared = state.shareTabContext !== false;
+  if (state.activeTabProtected) {
+    const pill = document.createElement('div');
+    pill.className = 'share-tab-pill shielded';
+    const label = document.createElement('span');
+    label.textContent = 'Tab protected — VECTRA will not read or touch it';
+    const unlockBtn = document.createElement('button');
+    unlockBtn.type = 'button';
+    unlockBtn.textContent = 'Unlock';
+    unlockBtn.title = 'Allow VECTRA on this tab again';
+    unlockBtn.onclick = () => void chrome.runtime.sendMessage({ type: 'VECTRA_TOGGLE_TAB_SHIELD' });
+    pill.append(label, unlockBtn);
+    shareTabSlot.appendChild(pill);
+  } else if (shared) {
+    const pill = document.createElement('div');
+    pill.className = 'share-tab-pill';
+    if (state.activeTabFaviconUrl && /^https?:\/\//i.test(state.activeTabFaviconUrl)) {
+      const ico = document.createElement('img');
+      ico.src = state.activeTabFaviconUrl;
+      ico.alt = '';
+      ico.onerror = () => ico.remove();
+      pill.appendChild(ico);
+    }
+    const label = document.createElement('span');
+    const cleanTitle = (state.activeTabTitle || '').replace(/^\(\d+\)\s*/, '').trim();
+    const title = (cleanTitle || state.activeUrl || 'Active tab').trim();
+    label.textContent = `Sharing '${title}'`;
+    label.title = title;
+    const offBtn = document.createElement('button');
+    offBtn.type = 'button';
+    offBtn.textContent = '×';
+    offBtn.title = 'Stop sharing active tab context';
+    offBtn.onclick = () => void chrome.runtime.sendMessage({ type: 'VECTRA_SET_SHARE_TAB_CONTEXT', enabled: false });
+    pill.append(label, offBtn);
+    shareTabSlot.appendChild(pill);
+  } else {
+    const onBtn = document.createElement('button');
+    onBtn.type = 'button';
+    onBtn.className = 'share-tab-off';
+    onBtn.textContent = '+ Share active tab';
+    onBtn.onclick = () => void chrome.runtime.sendMessage({ type: 'VECTRA_SET_SHARE_TAB_CONTEXT', enabled: true });
+    shareTabSlot.appendChild(onBtn);
+  }
+
+  // Sync Gesture Control UI inside Side Panel Action card
+  actionControlBtn.classList.toggle('active', Boolean(state.controlModeEnabled));
+  actionControlBtn.textContent = state.controlModeEnabled ? 'Control ON' : 'Control';
+  spControlBox.classList.toggle('hidden', !state.controlModeEnabled);
+  if (state.controlModeEnabled) {
+    const ctrlSig = JSON.stringify({
+      b: state.gestureBindings ?? [],
+      m: (state.macros ?? []).map((m) => [m.id, m.name]),
+      g: state.lastGestureLabel ?? '',
+    });
+    if (ctrlSig !== lastSpControlSig) {
+      lastSpControlSig = ctrlSig;
+      spControlBox.innerHTML = '';
+      const head = document.createElement('div');
+      head.className = 'sp-control-head';
+      const title = document.createElement('span');
+      title.textContent = 'GESTURE CONTROL';
+      const status = document.createElement('span');
+      status.textContent = state.lastGestureLabel || 'Show hand sign...';
+      head.append(title, status);
+      spControlBox.appendChild(head);
+
+      for (const b of state.gestureBindings ?? []) {
+        const row = document.createElement('div');
+        row.className = 'sp-control-row';
+        const txt = document.createElement('span');
+        txt.className = 'ctrl-lbl';
+        txt.textContent = `${GESTURE_LABELS[b.gesture]} -> ${b.label}`;
+        if (b.taskPrompt) txt.title = b.taskPrompt;
+        row.appendChild(txt);
+        if (b.targetKind === 'workflow' || b.targetKind === 'task') {
+          const badge = document.createElement('span');
+          badge.className = 'ctrl-badge';
+          badge.textContent = b.targetKind === 'workflow' ? 'Flow' : 'Task';
+          row.appendChild(badge);
+        }
+        const testB = document.createElement('button');
+        testB.type = 'button';
+        testB.className = 'text-btn';
+        testB.textContent = 'Test';
+        testB.onclick = () => void chrome.runtime.sendMessage({ type: 'VECTRA_TEST_GESTURE', gesture: b.gesture });
+        const delB = document.createElement('button');
+        delB.type = 'button';
+        delB.className = 'text-btn';
+        delB.textContent = '×';
+        delB.onclick = () => void chrome.runtime.sendMessage({ type: 'VECTRA_REMOVE_GESTURE_BINDING', id: b.id });
+        row.append(testB, delB);
+        spControlBox.appendChild(row);
+      }
+
+      const addRow = document.createElement('div');
+      addRow.className = 'sp-control-add';
+      const gSel = document.createElement('select');
+      gSel.className = 'sp-control-sel';
+      for (const [k, label] of Object.entries(GESTURE_LABELS) as Array<[GestureKind, string]>) {
+        const opt = document.createElement('option');
+        opt.value = k;
+        opt.textContent = label;
+        gSel.appendChild(opt);
+      }
+      const tSel = document.createElement('select');
+      tSel.className = 'sp-control-sel';
+      const actGroup = document.createElement('optgroup');
+      actGroup.label = 'Quick Actions';
+      for (const [k, label] of Object.entries(BUILTIN_ACTION_LABELS) as Array<[GestureBuiltinAction, string]>) {
+        const opt = document.createElement('option');
+        opt.value = `action:${k}:${label}`;
+        opt.textContent = label;
+        actGroup.appendChild(opt);
+      }
+      tSel.appendChild(actGroup);
+      const macrosList = state.macros ?? [];
+      if (macrosList.length > 0) {
+        const wfGroup = document.createElement('optgroup');
+        wfGroup.label = 'Saved Workflows';
+        for (const macro of macrosList) {
+          const opt = document.createElement('option');
+          opt.value = `workflow:${macro.id}:${macro.name}`;
+          opt.textContent = macro.name;
+          wfGroup.appendChild(opt);
+        }
+        tSel.appendChild(wfGroup);
+      }
+      const taskGroup = document.createElement('optgroup');
+      taskGroup.label = 'AI Workflow Task';
+      const customOpt = document.createElement('option');
+      customOpt.value = 'task:custom';
+      customOpt.textContent = 'Custom task (prompt)...';
+      taskGroup.appendChild(customOpt);
+      tSel.appendChild(taskGroup);
+
+      const taskInput = document.createElement('input');
+      taskInput.type = 'text';
+      taskInput.className = 'sp-control-task-input hidden';
+      taskInput.placeholder = 'e.g. Email manager: I have completed the work';
+      tSel.addEventListener('change', () => {
+        taskInput.classList.toggle('hidden', tSel.value !== 'task:custom');
+        if (tSel.value === 'task:custom') taskInput.focus();
+      });
+
+      const addBtn = document.createElement('button');
+      addBtn.type = 'button';
+      addBtn.className = 'mini-pill active';
+      addBtn.textContent = 'Add';
+      addBtn.onclick = () => {
+        if (tSel.value === 'task:custom') {
+          const promptText = taskInput.value.trim();
+          if (!promptText) {
+            taskInput.focus();
+            return;
+          }
+          const label = promptText.length > 38 ? `${promptText.slice(0, 35).trim()}...` : promptText;
+          void chrome.runtime.sendMessage({
+            type: 'VECTRA_ADD_GESTURE_BINDING',
+            gesture: gSel.value as GestureKind,
+            targetKind: 'task',
+            targetId: 'task',
+            label,
+            taskPrompt: promptText,
+          });
+          taskInput.value = '';
+          return;
+        }
+        const parts = tSel.value.split(':');
+        void chrome.runtime.sendMessage({
+          type: 'VECTRA_ADD_GESTURE_BINDING',
+          gesture: gSel.value as GestureKind,
+          targetKind: parts[0] === 'workflow' ? 'workflow' : 'action',
+          targetId: parts[1] ?? 'go_back',
+          label: parts.slice(2).join(':') || parts[1] || 'Go back',
+        });
+      };
+      addRow.append(gSel, tSel, addBtn);
+      spControlBox.append(addRow, taskInput);
+    }
+  } else {
+    lastSpControlSig = '';
+  }
+
   // Transcript timeline
   const entries = state.transcript;
   if (entries.length === 0) {
@@ -637,13 +930,61 @@ function render(state: SessionState, settings?: VectraSettings | null): void {
   } else {
     emptyState.classList.add('hidden');
     const tail = entries[entries.length - 1];
-    const sig = `${entries.length}:${tail?.id ?? ''}`;
+    const sig = `${entries.length}:${tail?.id ?? ''}:${tail?.text.length ?? 0}`;
     if (sig !== lastTranscriptSignature) {
       timeline.querySelectorAll('.msg').forEach((n) => n.remove());
       for (const entry of entries) {
         const div = document.createElement('div');
         div.className = `msg ${entry.role}${entry.status ? ` ${entry.status}` : ''}`;
-        div.textContent = entry.text;
+        if (entry.role === 'assistant') {
+          renderMarkdownInto(div, entry.text);
+        } else {
+          div.textContent = entry.text;
+        }
+        if (entry.role === 'action' && entry.status === 'error') {
+          const fixRow = document.createElement('div');
+          fixRow.className = 'msg-fix-row';
+          const fixBtn = document.createElement('button');
+          fixBtn.type = 'button';
+          fixBtn.className = 'msg-fix-btn';
+          fixBtn.textContent = 'Fix / teach site rule';
+          fixBtn.onclick = () => {
+            const existing = fixRow.querySelector('.msg-fix-form');
+            if (existing) {
+              existing.remove();
+              return;
+            }
+            const form = document.createElement('div');
+            form.className = 'msg-fix-form';
+            const inp = document.createElement('input');
+            inp.type = 'text';
+            inp.className = 'msg-fix-input';
+            inp.placeholder = 'e.g. On this site, type directly without clicking toolbar button';
+            const save = document.createElement('button');
+            save.type = 'button';
+            save.className = 'msg-fix-save';
+            save.textContent = 'Save';
+            save.onclick = () => {
+              const note = inp.value.trim();
+              if (!note) return;
+              let host = '*';
+              try {
+                host = new URL(entry.tabUrl || state.activeUrl).hostname.replace(/^www\./i, '').toLowerCase() || '*';
+              } catch {
+                host = '*';
+              }
+              void chrome.runtime.sendMessage({ type: 'VECTRA_ADD_SITE_NOTE', host, note });
+              form.remove();
+              fixBtn.textContent = 'Rule saved';
+              fixBtn.disabled = true;
+            };
+            form.append(inp, save);
+            fixRow.appendChild(form);
+            inp.focus();
+          };
+          fixRow.appendChild(fixBtn);
+          div.appendChild(fixRow);
+        }
         timeline.appendChild(div);
       }
       timeline.scrollTop = timeline.scrollHeight;
@@ -691,6 +1032,12 @@ chrome.runtime.onMessage.addListener((msg: ExtMessage) => {
       wakeWord.setEnabled(Boolean(mergedSettings.voice.wakeWordEnabled));
     }
     render(msg.state, mergedSettings);
+  } else if (msg.type === 'SIDEPANEL_ACTION_CONTROL') {
+    if (msg.command === 'open') {
+      void startActionLive(msg.translateLang);
+    } else {
+      stopActionLive(false);
+    }
   } else if (msg.type === 'SIDEPANEL_VOICE_CONTROL') {
     if (msg.command === 'start') {
       wakeWord.pause();
@@ -890,7 +1237,44 @@ function renderScorecard(state: SessionState): void {
       const meta = document.createElement('div');
       meta.className = 'wf-meta';
       meta.textContent = `${macro.hostPattern || '*'} · ${macro.stepCount} steps · ${macro.runCount} runs · ~${macro.estimatedTokensSaved.toLocaleString()} tok saved`;
-      row.append(top, meta);
+
+      const gRow = document.createElement('div');
+      gRow.className = 'wf-gesture-row';
+      const gLbl = document.createElement('span');
+      gLbl.textContent = 'Gesture trigger:';
+      const wfGSel = document.createElement('select');
+      wfGSel.className = 'wf-gesture-sel';
+      const existingBindings = (state.gestureBindings ?? []).filter(
+        (b) => b.targetKind === 'workflow' && b.targetId === macro.id
+      );
+      const activeGesture = existingBindings[0]?.gesture ?? '';
+      const noneOpt = document.createElement('option');
+      noneOpt.value = '';
+      noneOpt.textContent = 'None';
+      wfGSel.appendChild(noneOpt);
+      for (const [k, label] of Object.entries(GESTURE_LABELS) as Array<[GestureKind, string]>) {
+        const opt = document.createElement('option');
+        opt.value = k;
+        opt.textContent = label;
+        if (k === activeGesture) opt.selected = true;
+        wfGSel.appendChild(opt);
+      }
+      wfGSel.onchange = () => {
+        for (const old of existingBindings) {
+          void chrome.runtime.sendMessage({ type: 'VECTRA_REMOVE_GESTURE_BINDING', id: old.id });
+        }
+        if (wfGSel.value) {
+          void chrome.runtime.sendMessage({
+            type: 'VECTRA_ADD_GESTURE_BINDING',
+            gesture: wfGSel.value as GestureKind,
+            targetKind: 'workflow',
+            targetId: macro.id,
+            label: macro.name,
+          });
+        }
+      };
+      gRow.append(gLbl, wfGSel);
+      row.append(top, meta, gRow);
       list.appendChild(row);
     }
     macroBox.appendChild(list);
@@ -901,6 +1285,76 @@ function renderScorecard(state: SessionState): void {
     macroBox.appendChild(emptyWf);
   }
   scorecard.appendChild(macroBox);
+
+  // Claude / Antigravity compatible SKILL.md skills drawer
+  const skillsBox = document.createElement('div');
+  skillsBox.style.cssText = 'margin-top:10px;padding-top:10px;border-top:1px solid rgba(255,255,255,0.1);display:flex;flex-direction:column;gap:6px;';
+  const skHead = document.createElement('div');
+  skHead.style.cssText = 'display:flex;align-items:center;justify-content:space-between;';
+  const skLbl = document.createElement('span');
+  skLbl.style.cssText = 'font-size:10px;font-weight:700;letter-spacing:0.06em;color:#d4d4d4;';
+  const skills = state.skills ?? [];
+  skLbl.textContent = `SKILLS (${skills.length})`;
+  const skTpl = document.createElement('button');
+  skTpl.type = 'button';
+  skTpl.className = 'text-btn';
+  skTpl.textContent = 'Download SKILL.md template';
+  skTpl.onclick = () => {
+    const blob = new Blob([exportSkillTemplate()], { type: 'text/markdown' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'SKILL.md';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  skHead.append(skLbl, skTpl);
+  skillsBox.appendChild(skHead);
+  if (skills.length === 0) {
+    const emptySk = document.createElement('div');
+    emptySk.className = 'wf-meta';
+    emptySk.textContent = 'Click + -> Add skill (SKILL.md) to import Claude or Antigravity skills.';
+    skillsBox.appendChild(emptySk);
+  } else {
+    for (const sk of skills) {
+      const row = document.createElement('div');
+      row.className = 'wf-row';
+      const top = document.createElement('div');
+      top.className = 'wf-row-top';
+      const nm = document.createElement('span');
+      nm.className = 'wf-name';
+      nm.style.opacity = sk.enabled ? '1' : '0.45';
+      nm.textContent = `@${sk.name}`;
+      const acts = document.createElement('div');
+      acts.className = 'wf-actions';
+      const tog = document.createElement('button');
+      tog.type = 'button';
+      tog.className = 'text-btn';
+      tog.textContent = sk.enabled ? 'On' : 'Off';
+      tog.onclick = () => void chrome.runtime.sendMessage({ type: 'VECTRA_TOGGLE_SKILL', id: sk.id, enabled: !sk.enabled });
+      const useB = document.createElement('button');
+      useB.type = 'button';
+      useB.className = 'wf-play';
+      useB.textContent = 'Use';
+      useB.onclick = () => {
+        promptInput.value = `@${sk.name} `;
+        promptInput.focus();
+      };
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'text-btn';
+      del.textContent = '×';
+      del.onclick = () => void chrome.runtime.sendMessage({ type: 'VECTRA_DELETE_SKILL', id: sk.id });
+      acts.append(tog, useB, del);
+      top.append(nm, acts);
+      const desc = document.createElement('div');
+      desc.className = 'wf-meta';
+      desc.textContent = sk.description;
+      row.append(top, desc);
+      skillsBox.appendChild(row);
+    }
+  }
+  scorecard.appendChild(skillsBox);
 
   const actions = document.createElement('div');
   actions.className = 'score-actions';
@@ -1129,7 +1583,57 @@ function stopActionCamera(): void {
   actionVideo.srcObject = null;
 }
 
-async function startActionLive(): Promise<void> {
+function renderLiveCaption(state: SessionState): void {
+  const lang = state.translateLang && state.translateLang !== 'off' ? state.translateLang : '';
+  const cap = state.liveCaption;
+  if (!lang && !cap) {
+    liveCaptionBox.classList.add('hidden');
+    return;
+  }
+  const activeLang = cap?.lang || lang;
+  liveCaptionBox.classList.remove('hidden');
+  liveCaptionLabel.textContent = `LIVE CAPTION · ${activeLang.toUpperCase()}`;
+  const statusMap = {
+    listening: 'Listening',
+    translating: 'Translating...',
+    ready: 'Live',
+    error: 'Error',
+  };
+  liveCaptionStatus.textContent = cap ? statusMap[cap.status] : 'Listening';
+  if (cap?.source?.trim()) {
+    liveCaptionSource.textContent = `Heard: ${cap.source}`;
+    liveCaptionSource.classList.remove('hidden');
+  } else {
+    liveCaptionSource.textContent = '';
+    liveCaptionSource.classList.add('hidden');
+  }
+  if (cap?.translated?.trim()) {
+    liveCaptionText.textContent = cap.translated;
+  } else if (state.quietMode) {
+    liveCaptionText.textContent = `Silent captions ready — speak to translate into ${activeLang}.`;
+  } else {
+    liveCaptionText.textContent = `Speak now — live ${activeLang} translation will appear here.`;
+  }
+}
+
+async function startActionLive(initialTranslateLang?: string): Promise<void> {
+  if (initialTranslateLang && initialTranslateLang !== 'off') {
+    translateLangSelect.value = initialTranslateLang;
+    void chrome.runtime.sendMessage({
+      type: 'VECTRA_SET_TRANSLATE_LANG',
+      lang: initialTranslateLang,
+    });
+  }
+  if (actionLiveOpen) {
+    actionLiveCard.classList.remove('hidden');
+    actionLiveBtn.classList.add('active');
+    if (currentState) renderLiveCaption(currentState);
+    if (!currentState?.isVoiceActive && !liveVoicePending) {
+      liveVoicePending = true;
+      void chrome.runtime.sendMessage({ type: 'VECTRA_VOICE_START', preferLive: true });
+    }
+    return;
+  }
   actionLiveOpen = true;
   actionLiveCard.classList.remove('hidden');
   actionLiveBtn.classList.add('active');
@@ -1164,22 +1668,23 @@ async function startActionLive(): Promise<void> {
   }
 
   // Start Gemini Live duplex voice alongside Camera/Screen
-  if (!currentState?.isVoiceActive && !liveVoicePending) {
+  if (!currentState?.isVoiceActive && !currentState?.liveReconnecting && !liveVoicePending) {
     liveVoicePending = true;
     void chrome.runtime.sendMessage({ type: 'VECTRA_VOICE_START', preferLive: true });
   }
 }
 
-function stopActionLive(): void {
+function stopActionLive(notifyBg = true): void {
   actionLiveOpen = false;
   actionLiveCard.classList.add('hidden');
   actionLiveBtn.classList.remove('active');
+  liveCaptionBox.classList.add('hidden');
+  translateLangSelect.value = 'off';
   stopActionCamera();
-  void chrome.runtime.sendMessage({ type: 'VECTRA_ACTION_CAMERA_ACTIVE', active: false });
-  if (currentState?.isVoiceActive || liveVoicePending) {
-    liveVoicePending = false;
-    void chrome.runtime.sendMessage({ type: 'VECTRA_VOICE_STOP' });
+  if (notifyBg) {
+    void chrome.runtime.sendMessage({ type: 'VECTRA_SET_ACTION_LIVE_OPEN', open: false });
   }
+  // Keep continuous Live mic ON until the user clicks the Mic button off!
 }
 
 actionLiveBtn.addEventListener('click', () => {
@@ -1227,6 +1732,10 @@ actionCamToggleBtn.addEventListener('click', async () => {
     }
   }
 });
+actionControlBtn.addEventListener('click', () => {
+  const next = !currentState?.controlModeEnabled;
+  void chrome.runtime.sendMessage({ type: 'VECTRA_SET_CONTROL_MODE', enabled: next });
+});
 actionSnapBtn.addEventListener('click', () => {
   const dataUrl = captureVideoFrameJpeg(actionVideo, 960, 0.85);
   if (!dataUrl) return;
@@ -1252,8 +1761,21 @@ quietToggleBtn.addEventListener('click', () => {
   const next = !currentState?.quietMode;
   void chrome.runtime.sendMessage({ type: 'VECTRA_SET_QUIET_MODE', quiet: next });
 });
+tabShieldBtn.addEventListener('click', () => {
+  void chrome.runtime.sendMessage({ type: 'VECTRA_TOGGLE_TAB_SHIELD' });
+});
 translateLangSelect.addEventListener('change', () => {
-  void chrome.runtime.sendMessage({ type: 'VECTRA_SET_TRANSLATE_LANG', lang: translateLangSelect.value });
+  const nextLang = translateLangSelect.value;
+  if (nextLang !== 'off') {
+    liveCaptionBox.classList.remove('hidden');
+    liveCaptionLabel.textContent = `LIVE CAPTION · ${nextLang.toUpperCase()}`;
+    liveCaptionStatus.textContent = 'Listening';
+    liveCaptionSource.classList.add('hidden');
+    liveCaptionText.textContent = `Speak now — live ${nextLang} translation will appear here.`;
+  } else {
+    liveCaptionBox.classList.add('hidden');
+  }
+  void chrome.runtime.sendMessage({ type: 'VECTRA_SET_TRANSLATE_LANG', lang: nextLang });
 });
 
 function renderAttachments(): void {
@@ -1278,6 +1800,7 @@ function renderAttachments(): void {
     rm.onclick = () => {
       pendingAttachments = pendingAttachments.filter((a) => a.id !== att.id);
       renderAttachments();
+      syncAttachmentsToBg();
     };
     chip.append(name, rm);
     attachStrip.appendChild(chip);
@@ -1373,6 +1896,7 @@ captureShutterBtn.addEventListener('click', () => {
         dataUrl,
       });
       renderAttachments();
+      syncAttachmentsToBg();
     }
     closeCaptureModal();
     promptInput.focus();
@@ -1399,15 +1923,25 @@ captureShutterBtn.addEventListener('click', () => {
       }
       const blob = new Blob(videoChunks, { type: 'video/webm' });
       const frames = await extractVideoKeyframes(blob, 4).catch(() => []);
-      if (frames.length > 0) {
+      const videoDataUrl =
+        blob.size <= 6 * 1024 * 1024
+          ? await new Promise<string>((resolve) => {
+              const fr = new FileReader();
+              fr.onload = () => resolve(String(fr.result ?? ''));
+              fr.readAsDataURL(blob);
+            })
+          : undefined;
+      if (frames.length > 0 || videoDataUrl) {
         pendingAttachments.push({
           id: `video-${Date.now()}`,
           kind: 'video',
           name: `clip-${videoElapsedSec || 1}s.webm`,
           mimeType: 'video/webm',
+          ...(videoDataUrl ? { dataUrl: videoDataUrl } : {}),
           frames,
         });
         renderAttachments();
+        syncAttachmentsToBg();
       }
       closeCaptureModal();
       promptInput.focus();
@@ -1429,6 +1963,18 @@ attachPlusBtn.addEventListener('click', () => {
 menuUploadBtn.addEventListener('click', () => {
   attachMenu.classList.add('hidden');
   attachFileInput.click();
+});
+menuSkillBtn.addEventListener('click', () => {
+  attachMenu.classList.add('hidden');
+  skillFileInput.click();
+});
+skillFileInput.addEventListener('change', async () => {
+  const f = skillFileInput.files?.[0];
+  if (f) {
+    const rawText = await f.text();
+    await chrome.runtime.sendMessage({ type: 'VECTRA_ADD_SKILL', rawText, filename: f.name });
+  }
+  skillFileInput.value = '';
 });
 menuPhotoBtn.addEventListener('click', () => void openCaptureModal('photo'));
 menuVideoBtn.addEventListener('click', () => void openCaptureModal('video'));
@@ -1479,6 +2025,7 @@ attachFileInput.addEventListener('change', async () => {
   }
   attachFileInput.value = '';
   renderAttachments();
+  syncAttachmentsToBg();
   promptInput.focus();
 });
 
@@ -1499,7 +2046,12 @@ function configureSidePanelVoice(): void {
 
 function handleMicTap(): void {
   stopConfirmVoiceListener();
-  if (currentState?.isVoiceActive || liveVoicePending || sidePanelVoice.isActive()) {
+  if (
+    currentState?.isVoiceActive ||
+    currentState?.liveReconnecting ||
+    liveVoicePending ||
+    sidePanelVoice.isActive()
+  ) {
     liveVoicePending = false;
     sidePanelVoice.stop();
     micBtn.classList.remove('active');

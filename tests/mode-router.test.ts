@@ -132,6 +132,9 @@ test('canvas manipulation and "No you do it" switch Guide -> Drive instead of tr
   assert.equal(resolvePureModeSwitchIntent('Switch to drive and open YouTube'), null);
   assert.equal(inferAgentModeFromPrompt('Circle the play button'), 'guide');
   assert.equal(inferAgentModeFromPrompt("Please circle where 'India' is written"), 'guide');
+  assert.equal(inferAgentModeFromPrompt('Can you mark it for me?'), 'guide');
+  assert.equal(inferAgentModeFromPrompt('Mark the elimination counter on the stream'), 'guide');
+  assert.equal(inferAgentModeFromPrompt('Point at the kill count'), 'guide');
 });
 
 test('validateAction accepts find_text and rich Guide popup fields (title/detail)', () => {

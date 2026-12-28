@@ -27,12 +27,17 @@ function normalizeBaseUrl(url: string): string {
  * Uses fast "low" thinking for everyday clicks, typing, scrolling, video controls, and navigation,
  * escalating to "medium" only for complex code/IDE, diagram/SVG, notes, or multi-step turns.
  */
-export function pickGemini4ThinkingLevel(messages: LlmMessage[]): 'low' | 'medium' {
+export function pickGemini4ThinkingLevel(messages: LlmMessage[]): 'low' | 'medium' | 'high' {
   const lastUser = [...messages].reverse().find((m) => m.role === 'user')?.text ?? '';
   const taskMatch = /^(?:USER REQUEST|GOAL):\s*(.+)$/im.exec(lastUser);
-  const taskText = (taskMatch?.[1] ?? lastUser.slice(0, 220)).trim();
+  const taskText = (taskMatch?.[1] ?? lastUser.slice(0, 260)).trim();
+  const isHardCoding =
+    /\b(leetcode|neetcode|hackerrank|codeforces|geeksforgeeks|codewars|atcoder|codechef|algorithm(?:ic)?|dynamic\s+programming|\bdp\b|medium\s+problem|hard\s+problem|time\s+limit\s+exceeded|wrong\s+answer|runtime\s+error|segment\s+tree|fenwick|dijkstra|bitmask)\b/i.test(
+      taskText
+    ) || /CODING PROBLEM:/i.test(lastUser);
+  if (isHardCoding) return 'high';
   const isComplex =
-    /\b(code|editor|ide|compile|debug|python|java|c\+\+|javascript|typescript|algorithm|svg|diagram|flowchart|venn|architecture|mind\s*map|notes|summarize|compare|then)\b/i.test(
+    /\b(code|editor|ide|compile|debug|python|java|c\+\+|javascript|typescript|svg|diagram|flowchart|venn|architecture|mind\s*map|notes|summarize|compare|then)\b/i.test(
       taskText
     ) || taskText.split(/\s+/).length >= 26;
   return isComplex ? 'medium' : 'low';
@@ -45,7 +50,8 @@ export function buildLlmRequest(opts: {
   stream: boolean;
   temperature: number;
   maxTokens?: number;
-  thinkingLevelOverride?: 'minimal' | 'low' | 'medium';
+  thinkingLevelOverride?: 'minimal' | 'low' | 'medium' | 'high';
+  googleSearch?: boolean;
 }): BuiltRequest {
   const preset = PROVIDER_PRESETS[opts.provider];
   const base = normalizeBaseUrl(opts.config.baseUrl || preset.baseUrl);
@@ -139,15 +145,18 @@ export function buildLlmRequest(opts: {
       : null;
     const outTokens = opts.maxTokens
       ? opts.maxTokens
-      : isGemini4 && thinkingLevel === 'medium'
-        ? 4096
-        : 2048;
+      : isGemini4 && thinkingLevel === 'high'
+        ? 8192
+        : isGemini4 && thinkingLevel === 'medium'
+          ? 4096
+          : 2048;
     return {
       url,
       headers: { 'Content-Type': 'application/json' },
       body: {
         ...(systemText ? { system_instruction: { parts: [{ text: systemText }] } } : {}),
         contents,
+        ...(opts.googleSearch ? { tools: [{ google_search: {} }] } : {}),
         generationConfig: {
           temperature: opts.temperature,
           maxOutputTokens: outTokens,
@@ -238,6 +247,34 @@ export function extractTextFromSsePayload(apiStyle: 'openai' | 'anthropic' | 'ge
   return '';
 }
 
+export interface GroundingSource {
+  title: string;
+  uri: string;
+}
+
+export function extractGroundingSourcesFromResponse(json: unknown): GroundingSource[] {
+  if (!json || typeof json !== 'object') return [];
+  const candidates = (json as { candidates?: unknown }).candidates;
+  if (!Array.isArray(candidates) || !candidates[0] || typeof candidates[0] !== 'object') return [];
+  const meta = (candidates[0] as { groundingMetadata?: unknown }).groundingMetadata;
+  if (!meta || typeof meta !== 'object') return [];
+  const chunks = (meta as { groundingChunks?: unknown }).groundingChunks;
+  if (!Array.isArray(chunks)) return [];
+  const seen = new Set<string>();
+  const out: GroundingSource[] = [];
+  for (const ch of chunks) {
+    if (!ch || typeof ch !== 'object') continue;
+    const web = (ch as { web?: { uri?: unknown; title?: unknown } }).web;
+    const uri = typeof web?.uri === 'string' ? web.uri.trim() : '';
+    if (!uri || !/^https?:\/\//i.test(uri) || seen.has(uri)) continue;
+    seen.add(uri);
+    const title = (typeof web?.title === 'string' ? web.title.trim() : '') || uri;
+    out.push({ title: title.slice(0, 80), uri });
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
 export function extractTextFromFullResponse(
   apiStyle: 'openai' | 'anthropic' | 'gemini',
   json: unknown
@@ -303,12 +340,13 @@ export async function runLlmTurn(opts: {
   stream: boolean;
   temperature: number;
   maxTokens?: number;
-  thinkingLevelOverride?: 'minimal' | 'low' | 'medium';
+  thinkingLevelOverride?: 'minimal' | 'low' | 'medium' | 'high';
+  googleSearch?: boolean;
   proxyConfig?: ProxyConfig;
   signal: AbortSignal;
   onAction: (action: AgentAction) => Promise<void> | void;
   onToken?: (text: string) => void;
-}): Promise<{ rawText: string; actions: AgentAction[] }> {
+}): Promise<{ rawText: string; actions: AgentAction[]; groundingSources?: GroundingSource[] }> {
   const preset = PROVIDER_PRESETS[opts.provider];
   const useProxy =
     Boolean(opts.proxyConfig?.enabled && opts.proxyConfig.endpointUrl.trim()) &&
@@ -328,6 +366,7 @@ export async function runLlmTurn(opts: {
     temperature: opts.temperature,
     maxTokens: opts.maxTokens,
     thinkingLevelOverride: opts.thinkingLevelOverride,
+    googleSearch: opts.googleSearch,
   });
 
   let fetchUrl = req.url;
@@ -423,13 +462,19 @@ export async function runLlmTurn(opts: {
   // Non-streaming JSON response
   const json = await resp.json();
   const fullText = extractTextFromFullResponse(preset.apiStyle, json);
+  const groundingSources =
+    preset.apiStyle === 'gemini' ? extractGroundingSourcesFromResponse(json) : [];
   const parser = new StreamingActionParser();
   const actions = parser.flush(fullText);
   for (const action of actions) {
     allActions.push(action);
     await opts.onAction(action);
   }
-  return { rawText: fullText, actions: allActions };
+  return {
+    rawText: fullText,
+    actions: allActions,
+    ...(groundingSources.length > 0 ? { groundingSources } : {}),
+  };
 }
 
 export async function testProviderConnection(

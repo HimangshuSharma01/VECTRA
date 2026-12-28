@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildExcalidrawClipboardPayload, buildPresetShapes } from '../src/shared/excalidraw';
+import {
+  buildExcalidrawClipboardPayload,
+  buildPresetShapes,
+  isCanvasViewFitIntent,
+  isExcalidrawUrl,
+} from '../src/shared/excalidraw';
+import { validateAction } from '../src/shared/protocol';
 
 test('buildExcalidrawClipboardPayload compiles nested P vs NP Venn diagram with NP strictly above P', () => {
   const preset = buildPresetShapes('p-vs-np');
@@ -41,4 +47,32 @@ test('buildExcalidrawClipboardPayload builds valid ML Types flowchart & System A
   const archPayload = buildExcalidrawClipboardPayload(arch.shapes, 1440, 900);
   assert.ok(archPayload.elements.some((e) => e.type === 'diamond'));
   assert.ok(archPayload.elements.some((e) => e.type === 'text' && e.text?.includes('Drive / Guide Router')));
+});
+
+test('isCanvasViewFitIntent, isExcalidrawUrl, and zoom fit/selection validation work accurately', () => {
+  assert.equal(isExcalidrawUrl('https://excalidraw.com/'), true);
+  assert.equal(isExcalidrawUrl('https://excalidraw.com/#room=123'), true);
+  assert.equal(isExcalidrawUrl('https://google.com/search?q=excalidraw'), false);
+
+  assert.equal(isCanvasViewFitIntent('zoom to fit'), 'fit');
+  assert.equal(isCanvasViewFitIntent('show me the whole diagram'), 'fit');
+  assert.equal(isCanvasViewFitIntent('drag it to the visible area'), 'fit');
+  assert.equal(isCanvasViewFitIntent("I can't see what you drew"), 'fit');
+  assert.equal(isCanvasViewFitIntent('go to the Mona Lisa painting'), 'selection');
+  assert.equal(isCanvasViewFitIntent('center the image'), 'selection');
+  assert.equal(isCanvasViewFitIntent('draw a flowchart of machine learning'), null);
+  assert.equal(isCanvasViewFitIntent('paste the Mona Lisa image here'), null);
+
+  assert.deepEqual(validateAction({ type: 'zoom', direction: 'fit' }), {
+    type: 'zoom',
+    direction: 'fit',
+    factor: undefined,
+    reason: undefined,
+  });
+  assert.deepEqual(validateAction({ type: 'zoom', direction: 'selection' }), {
+    type: 'zoom',
+    direction: 'selection',
+    factor: undefined,
+    reason: undefined,
+  });
 });

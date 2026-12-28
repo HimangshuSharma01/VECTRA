@@ -3,6 +3,8 @@ import { test } from 'node:test';
 import { createDefaultSettings } from '../src/shared/providers';
 import {
   classifyActionRisk,
+  isBlankOrNewTabUrl,
+  isEmailRecipientField,
   isRestrictedBrowserUrl,
   isSensitiveFieldHint,
   isUrlBlocked,
@@ -36,10 +38,63 @@ test('matchesDomainPattern and isUrlBlocked enforce wildcard blocklists', () => 
   assert.equal(isUrlBlocked('https://github.com/walidboulanouar/freefall', ['*.bankofamerica.com']), null);
 });
 
-test('isRestrictedBrowserUrl identifies chrome internal pages', () => {
+test('isRestrictedBrowserUrl and isBlankOrNewTabUrl identify chrome internal pages and New Tab screens', () => {
   assert.equal(isRestrictedBrowserUrl('chrome://extensions'), true);
+  assert.equal(isRestrictedBrowserUrl('chrome-search://local-ntp/local-ntp.html'), true);
   assert.equal(isRestrictedBrowserUrl('https://chromewebstore.google.com/detail/abc'), true);
   assert.equal(isRestrictedBrowserUrl('https://example.com'), false);
+  assert.equal(isBlankOrNewTabUrl(undefined), true);
+  assert.equal(isBlankOrNewTabUrl('about:blank'), true);
+  assert.equal(isBlankOrNewTabUrl('chrome://newtab/'), true);
+  assert.equal(isBlankOrNewTabUrl('chrome://new-tab-page/'), true);
+  assert.equal(isBlankOrNewTabUrl('chrome-search://local-ntp/local-ntp.html'), true);
+  assert.equal(isBlankOrNewTabUrl('chrome://settings'), false);
+  assert.equal(isBlankOrNewTabUrl('https://www.google.com/'), false);
+});
+
+test('isEmailRecipientField detects webmail To/Cc/Bcc fields without matching subject or search', () => {
+  assert.equal(
+    isEmailRecipientField('https://mail.google.com/mail/u/0/#inbox', {
+      id: 1,
+      tag: 'input',
+      role: 'combobox',
+      text: '',
+      ariaLabel: 'To recipients',
+      rect: { x: 0, y: 0, w: 100, h: 24 },
+      editable: true,
+      sensitive: false,
+    }),
+    true
+  );
+  assert.equal(
+    isEmailRecipientField('https://mail.google.com/mail/u/0/#inbox', {
+      id: 2,
+      tag: 'input',
+      role: 'textbox',
+      text: '',
+      ariaLabel: 'Subject',
+      rect: { x: 0, y: 0, w: 100, h: 24 },
+      editable: true,
+      sensitive: false,
+    }),
+    false
+  );
+  assert.equal(
+    isEmailRecipientField('https://example.com/', {
+      id: 3,
+      tag: 'input',
+      role: 'textbox',
+      text: '',
+      ariaLabel: 'To recipients',
+      rect: { x: 0, y: 0, w: 100, h: 24 },
+      editable: true,
+      sensitive: false,
+    }),
+    false
+  );
+  assert.equal(matchVoiceConfirmDecision('it went well'), 'allow');
+  assert.equal(matchVoiceConfirmDecision('looks good'), 'allow');
+  assert.equal(matchVoiceConfirmDecision("don't allow"), 'stop');
 });
 
 test('classifyActionRisk gates payments, deletes, sends, and password typing', () => {
@@ -133,16 +188,23 @@ test('isVoiceStopCommand recognizes spoken hard-stop and done/fine-there phrases
 test('matchVoiceConfirmDecision handles Allow / Allow this / Deny / Stop confirmations by voice', () => {
   assert.equal(matchVoiceConfirmDecision('allow'), 'allow');
   assert.equal(matchVoiceConfirmDecision('alow'), 'allow');
+  assert.equal(matchVoiceConfirmDecision('hello'), 'allow');
+  assert.equal(matchVoiceConfirmDecision('allo'), 'allow');
+  assert.equal(matchVoiceConfirmDecision('aloe'), 'allow');
+  assert.equal(matchVoiceConfirmDecision('hello once'), 'allow');
   assert.equal(matchVoiceConfirmDecision('Allow this'), 'allow');
   assert.equal(matchVoiceConfirmDecision('Allow once!'), 'allow');
   assert.equal(matchVoiceConfirmDecision('Yes, go ahead'), 'allow');
   assert.equal(matchVoiceConfirmDecision('ok'), 'allow');
   assert.equal(matchVoiceConfirmDecision('okay'), 'allow');
   assert.equal(matchVoiceConfirmDecision('Deny it'), 'deny');
-  assert.equal(matchVoiceConfirmDecision("Don't allow"), 'deny');
+  assert.equal(matchVoiceConfirmDecision("Don't allow"), 'stop');
+  assert.equal(matchVoiceConfirmDecision("dont allow"), 'stop');
+  assert.equal(matchVoiceConfirmDecision("don't hello"), 'stop');
   assert.equal(matchVoiceConfirmDecision("Don't send"), 'deny');
   assert.equal(matchVoiceConfirmDecision('Skip'), 'deny');
   assert.equal(matchVoiceConfirmDecision('Stop task'), 'stop');
   assert.equal(matchVoiceConfirmDecision('Open YouTube'), null);
   assert.equal(matchVoiceConfirmDecision('okay what time is it'), null);
+  assert.equal(matchVoiceConfirmDecision('hello there how are you doing today'), null);
 });

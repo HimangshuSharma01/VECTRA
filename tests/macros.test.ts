@@ -3,6 +3,8 @@ import test from 'node:test';
 import {
   createWorkflowMacro,
   estimateMacroTokensSaved,
+  hasUnresolvedEmailToken,
+  prepareMacroStepForReplay,
   sanitizeActionForMacro,
 } from '../src/shared/macros';
 
@@ -31,4 +33,70 @@ test('createWorkflowMacro filters non-replayable steps and estimates tokens save
   assert.equal(macro.hostPattern, 'github.com');
   assert.equal(macro.steps.length, 2);
   assert.ok(estimateMacroTokensSaved(macro.steps.length) >= 3000);
+});
+
+test('createWorkflowMacro saves resolved recipient emails locally while still blocking OTP/PHONE', () => {
+  const emailMap = { '{{VECTRA_EMAIL_1}}': 'manager@example.com' };
+  const macro = createWorkflowMacro({
+    name: 'compose a mail to {{VECTRA_EMAIL_1}}',
+    startUrl: 'https://mail.google.com/mail/u/0/#inbox',
+    originalGoal: 'compose a mail to {{VECTRA_EMAIL_1}} saying done',
+    emailMap,
+    steps: [
+      { action: { type: 'click', label: 'Compose' }, label: 'Click Compose' },
+      { action: { type: 'type', text: '{{VECTRA_EMAIL_1}}', pressEnter: true }, label: 'Type {{VECTRA_EMAIL_1}}' },
+      { action: { type: 'type', text: '{{VECTRA_OTP_1}}' }, label: 'OTP' },
+      { action: { type: 'type', text: '{{VECTRA_PHONE_1}}' }, label: 'Phone' },
+    ],
+  });
+  assert.ok(macro);
+  assert.equal(macro.name, 'compose a mail to manager@example.com');
+  assert.deepEqual(macro.savedEmails, ['manager@example.com']);
+  assert.equal(macro.startUrl, 'https://mail.google.com/mail/u/0/#inbox');
+  assert.equal(macro.originalGoal, 'compose a mail to manager@example.com saying done');
+  assert.equal(macro.steps.length, 2);
+  assert.equal(macro.steps[1]?.action.type, 'type');
+  assert.equal(macro.steps[1]?.action.type === 'type' ? macro.steps[1].action.text : '', 'manager@example.com');
+  assert.equal(macro.steps[1]?.label, 'Type manager@example.com');
+  assert.equal(hasUnresolvedEmailToken(macro), false);
+
+  // Unresolved older token macros are detected cleanly
+  assert.equal(
+    hasUnresolvedEmailToken({
+      name: 'compose a mail to {{VECTRA_EMAIL_1}}',
+      steps: [{ action: { type: 'click', label: 'Compose' }, label: 'Click Compose' }],
+    }),
+    true
+  );
+  // Without emailMap, raw {{VECTRA_EMAIL_1}} step is still stripped
+  assert.equal(sanitizeActionForMacro({ type: 'type', text: '{{VECTRA_EMAIL_1}}' }), null);
+
+  // Ephemeral DOM IDs are replaced with durable human labels for reliable post-navigate replay
+  assert.deepEqual(
+    sanitizeActionForMacro({ type: 'click', id: 42 }, { targetLabel: 'Compose' }),
+    { type: 'click', label: 'Compose' }
+  );
+
+  // Older saved workflows with numeric IDs recover quoted labels from step.label on replay
+  assert.deepEqual(
+    prepareMacroStepForReplay({
+      action: { type: 'click', id: 42 },
+      label: 'Clicking "Compose"...',
+    }),
+    { type: 'click', label: 'Compose' }
+  );
+  assert.deepEqual(
+    prepareMacroStepForReplay({
+      action: { type: 'click', id: 88 },
+      label: 'Clicking "Send (⌘Enter)"...',
+    }),
+    { type: 'click', label: 'Send' }
+  );
+  assert.deepEqual(
+    prepareMacroStepForReplay({
+      action: { type: 'type', id: 12, text: 'manager@example.com' },
+      label: 'Typing into "To recipients"...',
+    }),
+    { type: 'type', label: 'To recipients', text: 'manager@example.com' }
+  );
 });

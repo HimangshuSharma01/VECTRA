@@ -1,7 +1,14 @@
 import type { ExtMessage, SessionState } from '../shared/types';
-import { executeContentAction, findTargetImageInfo, pasteImageIntoPage, wasRecentAgentAction } from './actions';
+import {
+  attachFilesIntoPage,
+  executeContentAction,
+  findTargetImageInfo,
+  pasteImageIntoPage,
+  wasRecentAgentAction,
+} from './actions';
 import { visualGuide } from './cursor';
 import { applyCaptureMasks, buildDomSnapshot, clearCaptureMasks } from './dom';
+import { extractRichMediaContext } from './media-context';
 import { FloatingOverlay } from './overlay';
 import { ContentVoiceEngine } from './voice';
 
@@ -13,6 +20,30 @@ declare global {
 
 if (!window.__VECTRA_LOADED__) {
   window.__VECTRA_LOADED__ = true;
+  // Notify any orphaned instance from a previous extension reload to tear itself down cleanly
+  const myInstanceId = `v-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  try {
+    window.dispatchEvent(new CustomEvent('vectra:teardown', { detail: { except: myInstanceId } }));
+  } catch {
+    // ignore
+  }
+  let tornDown = false;
+  window.addEventListener('vectra:teardown', (ev) => {
+    const detail = (ev as CustomEvent<{ except?: string }>).detail;
+    if (detail?.except === myInstanceId) return;
+    tornDown = true;
+    try {
+      overlay.setVisible(false);
+    } catch {
+      // ignore
+    }
+    try {
+      voice.stop();
+      voice.stopSpeaking();
+    } catch {
+      // ignore
+    }
+  });
 
   const safeSend = (message: ExtMessage): void => {
     try {
@@ -50,15 +81,18 @@ if (!window.__VECTRA_LOADED__) {
   });
 
   const overlay = new FloatingOverlay({
-    onSendPrompt: (text) => {
-      safeSend({ type: 'VECTRA_RUN_PROMPT', text, source: 'text' });
+    onSendPrompt: (text, attachments) => {
+      safeSend({ type: 'VECTRA_RUN_PROMPT', text, source: 'text', attachments });
     },
-    onToggleVoice: () => {
-      if (voice.isActive() || currentState?.isVoiceActive) {
+    onToggleVoice: (preferLive) => {
+      if (voice.isActive() || currentState?.isVoiceActive || currentState?.liveReconnecting) {
         safeSend({ type: 'VECTRA_VOICE_STOP' });
       } else {
-        safeSend({ type: 'VECTRA_VOICE_START' });
+        safeSend({ type: 'VECTRA_VOICE_START', preferLive });
       }
+    },
+    onStartVoiceLive: () => {
+      safeSend({ type: 'VECTRA_VOICE_START', preferLive: true });
     },
     onToggleTts: () => {
       const next = !(currentState?.ttsEnabled ?? false);
@@ -81,7 +115,24 @@ if (!window.__VECTRA_LOADED__) {
       safeSend({ type: 'VECTRA_CONFIRM_RESPONSE', confirmId, decision });
     },
     onOpenSidePanel: () => {
-      safeSend({ type: 'VECTRA_OPEN_SIDEPANEL' });
+      try {
+        if (!chrome.runtime?.id) {
+          overlay.showToast('Reload page to reconnect VECTRA.', 'warn');
+          return;
+        }
+        void chrome.runtime
+          .sendMessage({ type: 'VECTRA_OPEN_SIDEPANEL' })
+          .then((res: { ok?: boolean; error?: string } | undefined) => {
+            if (res && res.ok === false) {
+              overlay.showToast('Press Alt+Shift+S to open the full Side Panel.', 'warn');
+            }
+          })
+          .catch(() => {
+            overlay.showToast('Press Alt+Shift+S to open the full Side Panel.', 'warn');
+          });
+      } catch {
+        overlay.showToast('Press Alt+Shift+S to open the full Side Panel.', 'warn');
+      }
     },
     onClearAnnotations: () => {
       visualGuide.clearAnnotations();
@@ -97,6 +148,97 @@ if (!window.__VECTRA_LOADED__) {
     },
     onDockChange: (anchor) => {
       safeSend({ type: 'VECTRA_SET_DOCK_ANCHOR', anchor });
+    },
+    onSetTranslateLang: (lang) => {
+      safeSend({ type: 'VECTRA_SET_TRANSLATE_LANG', lang });
+    },
+    onSetActionLiveOpen: (open, translateLang, startCamera) => {
+      safeSend({ type: 'VECTRA_SET_ACTION_LIVE_OPEN', open, translateLang, startCamera });
+    },
+    onSetGlobalCamera: (active) => {
+      safeSend({ type: 'VECTRA_GLOBAL_CAMERA_SET', active });
+    },
+    onSnapGlobalCamera: (prompt, attachOnly) => {
+      safeSend({ type: 'VECTRA_GLOBAL_CAMERA_SNAP', prompt, attachOnly });
+    },
+    onStartGlobalVideo: () => {
+      safeSend({ type: 'VECTRA_GLOBAL_CAMERA_VIDEO_START' });
+    },
+    onStopGlobalVideo: () => {
+      safeSend({ type: 'VECTRA_GLOBAL_CAMERA_VIDEO_STOP' });
+    },
+    onSyncAttachments: (attachments) => {
+      safeSend({ type: 'VECTRA_SYNC_ATTACHMENTS', attachments });
+    },
+    onSetCameraActive: (active) => {
+      safeSend({ type: 'VECTRA_ACTION_CAMERA_ACTIVE', active });
+    },
+    onSendCameraFrame: (jpegBase64) => {
+      safeSend({ type: 'VECTRA_ACTION_CAMERA_FRAME', jpegBase64 });
+    },
+    onSaveMacro: () => {
+      safeSend({ type: 'VECTRA_SAVE_MACRO' });
+    },
+    onRunMacro: (id) => {
+      safeSend({ type: 'VECTRA_RUN_MACRO', id });
+    },
+    onRenameMacro: (id, name) => {
+      safeSend({ type: 'VECTRA_RENAME_MACRO', id, name });
+    },
+    onDeleteMacro: (id) => {
+      safeSend({ type: 'VECTRA_DELETE_MACRO', id });
+    },
+    onUndoCheckpoint: () => {
+      safeSend({ type: 'VECTRA_UNDO_CHECKPOINT' });
+    },
+    onVerifyAudit: () => {
+      safeSend({ type: 'VECTRA_VERIFY_AUDIT' });
+    },
+    onAddSpelling: (wrong, right) => {
+      safeSend({ type: 'VECTRA_ADD_SPELLING', wrong, right });
+    },
+    onDeleteSpelling: (wrong) => {
+      safeSend({ type: 'VECTRA_DELETE_SPELLING', wrong });
+    },
+    onAddSiteNote: (host, note) => {
+      safeSend({ type: 'VECTRA_ADD_SITE_NOTE', host, note });
+    },
+    onDeleteSiteNote: (id) => {
+      safeSend({ type: 'VECTRA_DELETE_SITE_NOTE', id });
+    },
+    onSetControlMode: (enabled) => {
+      safeSend({ type: 'VECTRA_SET_CONTROL_MODE', enabled });
+    },
+    onAddGestureBinding: (gesture, targetKind, targetId, label, taskPrompt) => {
+      safeSend({
+        type: 'VECTRA_ADD_GESTURE_BINDING',
+        gesture,
+        targetKind,
+        targetId,
+        label,
+        ...(taskPrompt ? { taskPrompt } : {}),
+      });
+    },
+    onRemoveGestureBinding: (id) => {
+      safeSend({ type: 'VECTRA_REMOVE_GESTURE_BINDING', id });
+    },
+    onTestGesture: (gesture) => {
+      safeSend({ type: 'VECTRA_TEST_GESTURE', gesture });
+    },
+    onSetShareTabContext: (enabled) => {
+      safeSend({ type: 'VECTRA_SET_SHARE_TAB_CONTEXT', enabled });
+    },
+    onToggleTabShield: () => {
+      safeSend({ type: 'VECTRA_TOGGLE_TAB_SHIELD' });
+    },
+    onAddSkill: (rawText, filename) => {
+      safeSend({ type: 'VECTRA_ADD_SKILL', rawText, filename });
+    },
+    onToggleSkill: (id, enabled) => {
+      safeSend({ type: 'VECTRA_TOGGLE_SKILL', id, enabled });
+    },
+    onDeleteSkill: (id) => {
+      safeSend({ type: 'VECTRA_DELETE_SKILL', id });
     },
   });
 
@@ -195,12 +337,22 @@ if (!window.__VECTRA_LOADED__) {
           overlay.focusInput();
           sendResponse({ ok: true });
           return;
+        case 'CONTENT_TOGGLE_MINI_CHAT': {
+          const chatOpen = overlay.toggleMiniChat();
+          sendResponse({ ok: true, chatOpen });
+          return;
+        }
         case 'CONTENT_SNAPSHOT': {
           const snapshot = buildDomSnapshot({
             maskPasswords: msg.maskPasswords,
             customSelectors: msg.customSelectors,
           });
           sendResponse(snapshot);
+          return;
+        }
+        case 'CONTENT_EXTRACT_MEDIA_CONTEXT': {
+          const text = await extractRichMediaContext();
+          sendResponse({ ok: true, text });
           return;
         }
         case 'CONTENT_MASK_SENSITIVE':
@@ -245,9 +397,26 @@ if (!window.__VECTRA_LOADED__) {
           sendResponse(result);
           return;
         }
+        case 'CONTENT_ATTACH_FILE': {
+          const result = await attachFilesIntoPage(msg.attachments);
+          sendResponse(result);
+          return;
+        }
         case 'CONTENT_VOICE_CONTROL':
           if (msg.command === 'start') voice.start();
           else voice.stop();
+          sendResponse({ ok: true });
+          return;
+        case 'CONTENT_ACTION_CONTROL':
+          overlay.handleActionControl(msg.command, msg.translateLang);
+          sendResponse({ ok: true });
+          return;
+        case 'CONTENT_CAMERA_FRAME':
+          overlay.setCameraFrame(msg.dataUrl);
+          sendResponse({ ok: true });
+          return;
+        case 'CONTENT_CAMERA_CAPTURED':
+          overlay.handleCameraCaptured(msg);
           sendResponse({ ok: true });
           return;
         case 'VECTRA_SPEAK':
@@ -269,7 +438,9 @@ if (!window.__VECTRA_LOADED__) {
     return true;
   });
 
-  // Hydrate initial state on page load
+  // Guard listener callback so torn-down orphaned instances never react to messages
+  const originalSendCheck = () => !tornDown;
+  void originalSendCheck;
   chrome.runtime
     .sendMessage({ type: 'VECTRA_GET_STATE' })
     .then((res: { state?: SessionState; settings?: { voice?: { speechLang: string; ttsRate: number; ttsVoice: string; bargeInEnabled: boolean }; safety?: { doubleEscKillSwitch: boolean; pauseOnUserOverride: boolean }; tuning?: { autoOpenOverlay: boolean } } } | undefined) => {

@@ -18,7 +18,7 @@ test('isRateLimitOrTransientError detects 429/quota/TPM/503 and ignores aborts',
   assert.equal(isRateLimitOrTransientError(new Error('Invalid API key format')), false);
 });
 
-test('buildFallbackChain orders hydrogen -> flash -> flash-lite -> local Ollama', () => {
+test('buildFallbackChain orders hydrogen -> flash -> flash-lite without auto-switching to Ollama', () => {
   const settings = createDefaultSettings();
   settings.activeProvider = 'gemini';
   settings.providers.gemini.apiKey = 'dummy-key';
@@ -30,15 +30,16 @@ test('buildFallbackChain orders hydrogen -> flash -> flash-lite -> local Ollama'
   assert.equal(chain[0]?.label, 'gemini/gemini-4-hydrogen');
   assert.ok(chain.some((c) => c.label === 'gemini/gemini-3.5-flash'));
   assert.ok(chain.some((c) => c.label === 'gemini/gemini-3.5-flash-lite'));
-  assert.ok(chain.some((c) => c.label === 'ollama/qwen2.5:7b'));
+  assert.equal(chain.some((c) => c.provider === 'ollama'), false);
   assert.ok(
     chain.findIndex((c) => c.model === 'gemini-4-hydrogen') <
       chain.findIndex((c) => c.model === 'gemini-3.5-flash')
   );
-  assert.ok(
-    chain.findIndex((c) => c.model === 'gemini-3.5-flash') <
-      chain.findIndex((c) => c.provider === 'ollama')
-  );
+
+  // Explicitly configured Ollama fallback still works when opted in
+  settings.tuning.fallbackModels = ['ollama:qwen2.5:7b'];
+  const optInChain = buildFallbackChain(settings);
+  assert.ok(optInChain.some((c) => c.label === 'ollama/qwen2.5:7b'));
 });
 
 test('parseFallbackEntries handles provider:model prefixes and proxy-mode config', () => {

@@ -1,3 +1,4 @@
+import { isCodingProblemUrl } from './coding';
 import { decomposeGoalIntoSteps } from './planner';
 import type { AgentMode } from './types';
 
@@ -11,9 +12,9 @@ const FORCE_GUIDE_RE =
 const DRIVE_INTENT_RE =
   /\b(open (?:a |an |the |up |this |that )?(?:(?:\w+\s+){0,5})?(?:new (?:browser )?tab|youtube|google|github|docs|gmail|whatsapp|chatgpt|gemini|reddit|twitter|website|site|link|page|video|chat|image|picture|photo|pic|thumbnail|result|item|card|file|pdf|doc|document|untitled|maze|it)\b|in a new (?:browser )?tab\b|go to|navigate to|visit |click (?:on |the )?|double[- ]click|type |enter |fill (?:in|out)|paste |copy |write (?:the |a |some |notes|code)|compile|run (?:it|the|this)|submit |send (?:a |the )?(?:message|email|mail|prompt)|search (?:for|up)?\s|play (?:the |a |this )?(?:video|song|music)|pause (?:the )?(?:video|song|music)|mute |unmute |scroll (?:up|down|left|right)|zoom (?:in|out|reset)|split (?:the )?screen|close (?:the )?tab|switch (?:to )?tab|reload |go back|go forward|move (?:the |this |that |it |up|down|left|right)?|drag (?:the |this |that |it )?|remove |delete |erase |clear (?:the )?(?:canvas|box|circle|shape|text|input)|resize |shrink |enlarge |rotate |align |reposition |shift |pull |push |put |drop |undo\b|redo\b|duplicate |rename |edit |replace |connect |generate (?:a |an |the )?(?:image|photo|picture|painting|art|diagram|flowchart|svg|logo)|create (?:a |an |the |\d+ |two |three |four |five |six )?(?:box|boxes|diagram|flowchart|chart|tree|mind ?map|graph|shape|shapes|table|sketch|drawing|image|photo|picture|circle|ellipse|diamond)|place (?:a |an |the |\d+ |two |three |four |five |six )?(?:box|boxes|shape|shapes|arrow|arrows|label|labels|text|circle|ellipse|diamond)|make (?:a |an |the )?(?:diagram|flowchart|chart|tree|mind ?map|drawing|sketch|image|photo|box|boxes|circle|ellipse|diamond)|draw\b.{0,160}\b(?:excalidraw|canvas|paint|tldraw|miro|sketch|diagram|flowchart|chart|tree|mind ?map|box|boxes|arrow|arrows|circle|ellipse|diamond|shape|shapes|line|stroke|figure|picture|photo|image|logo|painting))/i;
 
-// Explaining an icon/button/tool, locating text/UI, or guiding through a maze/image -> Guide mode
+// Explaining an icon/button/tool, locating text/UI, or guiding through a maze/image/video -> Guide mode
 const GUIDE_QUESTION_OR_LOCATE_RE =
-  /\b(point out|point to|where(?:'s| is| are)\b|locate\b|show me where|highlight\b|underline\b|mark where|find where|is written|written (?:on|in) (?:this |the )?page|what does (?:the |this |that )?.+?\bdo\b|what is (?:the |this |that )?(?:purpose|use|function) of|what(?:'s| is) (?:the |this |that )?.+?\b(?:button|icon|tool|option|menu|feature|toggle|tab|setting|switch|bar)\b|explain (?:the |this |that |what )?.+?\b(?:button|icon|tool|option|menu|feature|toggle|tab|setting|does|it)\b|give me a guide\b|guide me\b|guide through\b|guide for (?:this|that|the)\b|show me the guide\b|help me through\b|walk me through\b|teach me\b|show me how\b|(?:solve|trace|path|arrows?|guide|show)\b.{0,24}\bmaze\b|\bmaze\b.{0,24}\b(?:solution|path|arrows?|guide)\b|solve (?:this|that|it)\b|solution path\b|trace the path\b|directional arrows?\b)|(?:^\s*(?:please\s+|can you\s+|just\s+)?circle\s+(?:the|this|that|where|it)\b|\b(?:and|then|please)\s+circle\s+(?:the|this|that|where|it)\b)/i;
+  /\b(point out|point to|point at|where(?:'s| is| are)\b|locate\b|show me where|highlight\b|underline\b|mark (?:where|it|this|that|the)\b|mark\b.{0,40}\bfor me\b|draw a (?:box|circle|ring|border|arrow) (?:around|on|at)\b|put a (?:box|circle|ring|arrow|marker) (?:around|on|at)\b|find where|is written|written (?:on|in) (?:this |the )?page|what does (?:the |this |that )?.+?\bdo\b|what is (?:the |this |that )?(?:purpose|use|function) of|what(?:'s| is) (?:the |this |that )?.+?\b(?:button|icon|tool|option|menu|feature|toggle|tab|setting|switch|bar)\b|explain (?:the |this |that |what )?.+?\b(?:button|icon|tool|option|menu|feature|toggle|tab|setting|does|it)\b|give me a guide\b|guide me\b|guide through\b|guide for (?:this|that|the)\b|show me the guide\b|help me through\b|walk me through\b|teach me\b|show me how\b|(?:solve|trace|path|arrows?|guide|show)\b.{0,24}\bmaze\b|\bmaze\b.{0,24}\b(?:solution|path|arrows?|guide)\b|solve (?:this|that|it)\b|solution path\b|trace the path\b|directional arrows?\b)|(?:^\s*(?:please\s+|can you\s+|just\s+)?circle\s+(?:the|this|that|where|it)\b|\b(?:and|then|please)\s+circle\s+(?:the|this|that|where|it)\b)/i;
 
 // Drawing a maze path overlay is a Guide overlay (unlike drawing boxes/flowcharts on Excalidraw!)
 const MAZE_GUIDE_RE =
@@ -58,17 +59,29 @@ export function resolvePureModeSwitchIntent(prompt: string): AgentMode | null {
   return m[1].toLowerCase() === 'guide' ? 'guide' : 'drive';
 }
 
+const CODING_SOLVE_RE =
+  /\b(leetcode|neetcode|hackerrank|codeforces|geeksforgeeks|codewars|atcoder|codechef|coding\s+problem|algorithm(?:ic)?\s+problem|dsa\s+problem|(?:easy|medium|hard)\s+(?:leetcode\s+)?problem|solve\s+(?:this|the)\s+(?:coding|algorithm|leetcode|dp|graph|tree|medium|hard|easy)\s+problem|solve\s+(?:this|the)\s+problem\s+in\s+(?:python|python3|c\+\+|cpp|java|javascript|typescript|go|rust|c#|kotlin|swift))\b/i;
+
 /**
  * Classifies a single atomic step as Drive vs Guide.
  * Returns null for neutral/ambiguous steps so the current mode is preserved.
  */
-export function inferStepMode(stepText: string): AgentMode | null {
+export function inferStepMode(stepText: string, contextUrl?: string): AgentMode | null {
   const clean = stepText.replace(/\s+/g, ' ').trim();
   if (!clean) return null;
 
   // Explicit mode switches / "No you do it" always take top priority (and respect "from X to Y" order!)
   const explicit = matchExplicitModeOverride(clean);
   if (explicit) return explicit;
+
+  // Coding/LeetCode "solve this" / "solve this problem" must ALWAYS execute in Drive mode (never Guide!)
+  if (
+    !/\b(maze|labyrinth)\b/i.test(clean) &&
+    (CODING_SOLVE_RE.test(clean) ||
+      (isCodingProblemUrl(contextUrl) && /\bsolve\b/i.test(clean) && !/\bexplain|walk me through|teach me|guide me\b/i.test(clean)))
+  ) {
+    return 'drive';
+  }
 
   const wantsDrive = DRIVE_INTENT_RE.test(clean);
   const wantsGuide = GUIDE_QUESTION_OR_LOCATE_RE.test(clean);
@@ -112,7 +125,7 @@ export function inferStepMode(stepText: string): AgentMode | null {
  * uses the FIRST actionable step's mode so later Guide steps never block earlier Drive steps.
  * VECTRA then switches dynamically between Drive <-> Guide on each step during execution.
  */
-export function inferAgentModeFromPrompt(prompt: string): AgentMode | null {
+export function inferAgentModeFromPrompt(prompt: string, contextUrl?: string): AgentMode | null {
   const clean = prompt.replace(/\s+/g, ' ').trim();
   if (!clean) return null;
 
@@ -122,10 +135,10 @@ export function inferAgentModeFromPrompt(prompt: string): AgentMode | null {
   const steps = decomposeGoalIntoSteps(clean);
   if (steps.length > 1) {
     for (const step of steps) {
-      const m = inferStepMode(step);
+      const m = inferStepMode(step, contextUrl);
       if (m !== null) return m;
     }
   }
 
-  return inferStepMode(clean);
+  return inferStepMode(clean, contextUrl);
 }

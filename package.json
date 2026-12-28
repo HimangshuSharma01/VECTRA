@@ -1,6 +1,6 @@
 {
   "name": "vectra",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "VECTRA 2.0 — Virtual Execution, Control & Task Reasoning Agent (Chrome MV3 extension).",
   "type": "module",
   "license": "MIT",
@@ -11,6 +11,7 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test tests-dist/*.test.mjs",
     "build:test": "node build.mjs --tests",
+    "test:e2e": "node tests/e2e/smoke.mjs && node tests/e2e/flows.mjs",
     "check": "npm run typecheck && npm run build && npm run build:test && npm run test"
   },
   "devDependencies": {
@@ -18,5 +19,8 @@
     "@types/node": "^22.13.0",
     "esbuild": "^0.25.0",
     "typescript": "^5.8.0"
+  },
+  "dependencies": {
+    "@mediapipe/tasks-vision": "^1.5.0"
   }
 }

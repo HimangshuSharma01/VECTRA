@@ -96,7 +96,8 @@ export function buildFallbackChain(
     push(entry.provider, entry.model, true);
   }
 
-  // Sensible automatic defaults: fast/mid/capable Gemini pool -> other configured cloud -> local Ollama
+  // Sensible automatic defaults: stay within the user's configured cloud provider(s).
+  // Never auto-switch from Gemini/OpenAI/Anthropic to local Ollama unless explicitly listed in fallbackModels!
   if (isProviderConfigured(settings, 'gemini')) {
     if (preferredModelOverride && /flash-lite/i.test(preferredModelOverride)) {
       push('gemini', 'gemini-3.5-flash', true);
@@ -112,9 +113,6 @@ export function buildFallbackChain(
   }
   if (isProviderConfigured(settings, 'anthropic')) {
     push('anthropic', settings.providers.anthropic.model, true);
-  }
-  if (settings.providers.ollama?.model?.trim()) {
-    push('ollama', settings.providers.ollama.model, true);
   }
 
   return chain;

@@ -31,6 +31,11 @@
               <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
             </svg>
           </button>
+          <button class="icon-btn" id="tabShieldBtn" type="button" title='Protect / restrict this tab so VECTRA never touches or reads it'>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            </svg>
+          </button>
           <button class="icon-btn" id="toggleOverlayBtn" title="Switch to floating AssistiveTouch / Notch">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
               <rect x="3" y="4" width="18" height="7" rx="3.5"/><path d="M5 17h14"/>
@@ -89,6 +94,7 @@
         <div class="action-live-controls">
           <button class="mini-pill active" id="actionCamToggleBtn" type="button" title="Switch between real-time camera Lens and webpage screen">Camera</button>
           <button class="mini-pill" id="actionSnapBtn" type="button" title="Snap current frame and identify in chat">Snap Lens</button>
+          <button class="mini-pill" id="actionControlBtn" type="button" title="Gesture Control mode — trigger actions or workflows with hand signs">Control</button>
           <select class="lang-select" id="translateLangSelect" title="Live translation target language">
             <option value="off">Translate: Off</option>
             <option value="English">To English</option>
@@ -101,6 +107,15 @@
             <option value="Korean">To Korean</option>
             <option value="Arabic">To Arabic</option>
           </select>
+        </div>
+        <div class="sp-control-box hidden" id="spControlBox"></div>
+        <div class="live-caption-box hidden" id="liveCaptionBox" aria-live="polite">
+          <div class="live-caption-head">
+            <span class="live-caption-label" id="liveCaptionLabel">LIVE CAPTION</span>
+            <span class="live-caption-status" id="liveCaptionStatus">Listening</span>
+          </div>
+          <div class="live-caption-source hidden" id="liveCaptionSource" dir="auto"></div>
+          <div class="live-caption-text" id="liveCaptionText" dir="auto">Speak now — live translation will appear here.</div>
         </div>
       </section>
 
@@ -179,10 +194,21 @@
       </main>
 
       <footer class="composer">
+        <div class="activity-card hidden" id="activityCard" aria-live="polite">
+          <div class="activity-rail"><div class="activity-shimmer"></div></div>
+          <div class="activity-row">
+            <span class="activity-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+            <span class="activity-phase" id="activityPhase">PROCESSING</span>
+            <span class="activity-model" id="activityModel"></span>
+            <span class="activity-elapsed" id="activityElapsed">0.0s</span>
+          </div>
+          <div class="activity-detail" id="activityDetail">Working on your request...</div>
+        </div>
         <div class="interim-bar hidden" id="interimBar"></div>
         <div class="attach-strip hidden" id="attachStrip"></div>
         <div class="attach-menu hidden" id="attachMenu">
           <button type="button" class="attach-item" id="menuUploadBtn">Upload file, PDF, or image</button>
+          <button type="button" class="attach-item" id="menuSkillBtn">Add skill (SKILL.md / JSON)</button>
           <button type="button" class="attach-item" id="menuPhotoBtn">Take photo (Lens)</button>
           <button type="button" class="attach-item" id="menuVideoBtn">Shoot short video (12s)</button>
         </div>
@@ -193,6 +219,8 @@
           accept="image/*,.pdf,.txt,.md,.csv,.json,.js,.ts,.py,.java,.html,.css"
           multiple
         />
+        <input id="skillFileInput" type="file" class="hidden" accept=".md,.markdown,.txt,.json" />
+        <div id="shareTabSlot"></div>
         <form class="composer-row" id="promptForm">
           <button class="plus-btn" type="button" id="attachPlusBtn" title="Attach file, take photo, or record video">+</button>
           <button class="mic-btn" type="button" id="micBtn" title="Tap: Live voice · Hold: Single command (Alt+Shift+Space)">
@@ -203,7 +231,7 @@
           <textarea
             id="promptInput"
             rows="1"
-            placeholder="Ask, drop a file, or tap Action..."
+            placeholder="Ask or drop a file..."
           ></textarea>
           <button class="stop-btn hidden" type="button" id="stopBtn" title="Stop agent (Esc×2)">Stop</button>
           <button class="send-btn" type="submit" id="sendBtn" title="Send command">
