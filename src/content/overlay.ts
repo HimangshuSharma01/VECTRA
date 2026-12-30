@@ -134,7 +134,9 @@ export class FloatingOverlay {
     clientX: number;
     clientY: number;
     isChat?: boolean;
+    sawButtons?: boolean;
   } | null = null;
+  private globalEventsAbort: AbortController | null = null;
   private chatPos: { left: number; top: number } | null = null;
   private didDrag = false;
   private dragging = false;
@@ -220,15 +222,17 @@ export class FloatingOverlay {
       .anchor.flow-down { flex-direction: column-reverse; }
       .anchor.dragging { transform: none !important; right: auto !important; bottom: auto !important; }
       .anchor.chat-docked {
-        right: 16px !important;
-        bottom: 16px !important;
-        left: auto !important;
-        top: auto !important;
         transform: none !important;
-        align-items: flex-end !important;
         flex-direction: column !important;
         max-width: calc(100vw - 24px);
         max-height: calc(100vh - 24px);
+      }
+      .anchor.chat-docked:not(.chat-moved):not(.dragging) {
+        right: 16px;
+        bottom: 16px;
+        left: auto;
+        top: auto;
+        align-items: flex-end;
       }
       .anchor.hidden { display: none !important; }
 
@@ -1150,10 +1154,11 @@ export class FloatingOverlay {
       .stop-pill:hover { background: #ffffff; color: #000000; }
 
       /* Floating Mini Chat interior */
-      .anchor.chat-docked.chat-moved {
-        right: auto !important;
-        bottom: auto !important;
-        align-items: flex-start !important;
+      .anchor.chat-docked.chat-moved,
+      .anchor.chat-docked.dragging {
+        right: auto;
+        bottom: auto;
+        align-items: flex-start;
       }
       .chat-head {
         display: flex;
@@ -1163,6 +1168,7 @@ export class FloatingOverlay {
         border-bottom: 1px solid rgba(255, 255, 255, 0.09);
         flex: 0 0 auto;
         cursor: grab;
+        touch-action: none;
       }
       .chat-head:active { cursor: grabbing; }
       .chat-head .meta-title { font-size: 12px; letter-spacing: 0.04em; }
@@ -1651,6 +1657,11 @@ export class FloatingOverlay {
   }
 
   private bindGlobalEvents(): void {
+    this.globalEventsAbort?.abort();
+    const ac = new AbortController();
+    this.globalEventsAbort = ac;
+    const sig = ac.signal;
+
     const s = this.shadow!;
     const anchor = s.getElementById('anchor') as HTMLDivElement;
     const surface = s.getElementById('surface') as HTMLDivElement;
@@ -1702,11 +1713,11 @@ export class FloatingOverlay {
         }
       }
     };
-    document.addEventListener('play', onMediaEvent, true);
-    document.addEventListener('playing', onMediaEvent, true);
-    document.addEventListener('pause', onMediaEvent, true);
-    document.addEventListener('ended', onMediaEvent, true);
-    document.addEventListener('fullscreenchange', onMediaEvent);
+    document.addEventListener('play', onMediaEvent, { capture: true, signal: sig });
+    document.addEventListener('playing', onMediaEvent, { capture: true, signal: sig });
+    document.addEventListener('pause', onMediaEvent, { capture: true, signal: sig });
+    document.addEventListener('ended', onMediaEvent, { capture: true, signal: sig });
+    document.addEventListener('fullscreenchange', onMediaEvent, { signal: sig });
 
     suggestArrow.addEventListener('click', (ev) => {
       ev.stopPropagation();
@@ -1727,32 +1738,7 @@ export class FloatingOverlay {
       }
     });
 
-    window.addEventListener('mousemove', (ev) => {
-      if (!this.dragStart) return;
-      const dx = ev.clientX - this.dragStart.clientX;
-      const dy = ev.clientY - this.dragStart.clientY;
-      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
-        this.didDrag = true;
-        this.dragging = true;
-        anchor.classList.add('dragging');
-      }
-      if (!this.dragging) return;
-      const { vw, vh } = getViewportMetrics();
-      const maxLeft = this.dragStart.isChat ? Math.max(8, vw - 140) : Math.max(8, vw - 56);
-      const maxTop = this.dragStart.isChat ? Math.max(8, vh - 120) : Math.max(0, vh - 56);
-      const left = Math.max(8, Math.min(maxLeft, this.dragStart.anchorLeft + dx));
-      const top = Math.max(this.dragStart.isChat ? 8 : 0, Math.min(maxTop, this.dragStart.anchorTop + dy));
-      anchor.style.left = `${left}px`;
-      anchor.style.top = `${top}px`;
-      anchor.style.right = 'auto';
-      anchor.style.bottom = 'auto';
-      if (this.dragStart.isChat) {
-        anchor.classList.add('chat-moved');
-        this.chatPos = { left, top };
-      }
-    });
-
-    window.addEventListener('mouseup', () => {
+    const finishDrag = () => {
       if (!this.dragStart) return;
       const wasDragging = this.dragging;
       const wasChatDrag = Boolean(this.dragStart.isChat);
@@ -1779,48 +1765,114 @@ export class FloatingOverlay {
         this.callbacks.onDockChange?.(this.dockAnchor);
         this.render();
       }
-    });
+    };
 
-    window.addEventListener('resize', () => {
-      if (this.chatOpen || !this.visible) return;
-      const sr = surface.getBoundingClientRect();
-      if (sr.width === 0) return;
-      const { vw, vh, scrollbarInset } = getViewportMetrics();
-      this.dockAnchor = computeDockAnchor({
-        rectLeft: sr.left,
-        rectTop: sr.top,
-        rectWidth: sr.width,
-        rectHeight: sr.height,
-        viewportW: vw,
-        viewportH: vh,
-        scrollbarInset,
-      });
-      this.applyAnchorPosition(anchor, false);
-    });
+    window.addEventListener(
+      'mousemove',
+      (ev) => {
+        if (!this.dragStart) return;
+        if (ev.buttons > 0) {
+          this.dragStart.sawButtons = true;
+        } else if (this.dragStart.sawButtons) {
+          finishDrag();
+          return;
+        }
+        const dx = ev.clientX - this.dragStart.clientX;
+        const dy = ev.clientY - this.dragStart.clientY;
+        if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+          this.didDrag = true;
+          this.dragging = true;
+          anchor.classList.add('dragging');
+        }
+        if (!this.dragging) return;
+        const { vw, vh } = getViewportMetrics();
+        let left: number;
+        let top: number;
+        if (this.dragStart.isChat) {
+          const clamped = this.clampChatPos(
+            anchor,
+            this.dragStart.anchorLeft + dx,
+            this.dragStart.anchorTop + dy
+          );
+          left = clamped.left;
+          top = clamped.top;
+          anchor.classList.add('chat-moved');
+          this.chatPos = clamped;
+        } else {
+          const maxLeft = Math.max(8, vw - 56);
+          const maxTop = Math.max(0, vh - 56);
+          left = Math.max(8, Math.min(maxLeft, this.dragStart.anchorLeft + dx));
+          top = Math.max(0, Math.min(maxTop, this.dragStart.anchorTop + dy));
+        }
+        anchor.style.left = `${left}px`;
+        anchor.style.top = `${top}px`;
+        anchor.style.right = 'auto';
+        anchor.style.bottom = 'auto';
+      },
+      { signal: sig }
+    );
+
+    window.addEventListener('mouseup', finishDrag, { signal: sig });
+    window.addEventListener('pointercancel', () => this.resetInteractionLocks(), { signal: sig });
+
+    window.addEventListener(
+      'resize',
+      () => {
+        if (!this.visible) return;
+        if (this.chatOpen) {
+          if (this.chatPos) {
+            this.applyAnchorPosition(anchor, true);
+          }
+          return;
+        }
+        const sr = surface.getBoundingClientRect();
+        if (sr.width === 0) return;
+        const { vw, vh, scrollbarInset } = getViewportMetrics();
+        this.dockAnchor = computeDockAnchor({
+          rectLeft: sr.left,
+          rectTop: sr.top,
+          rectWidth: sr.width,
+          rectHeight: sr.height,
+          viewportW: vw,
+          viewportH: vh,
+          scrollbarInset,
+        });
+        this.applyAnchorPosition(anchor, false);
+      },
+      { signal: sig }
+    );
 
     // Clear stale hover/drag locks whenever the user switches tabs, minimizes Chrome, or returns via BFCache
     const resetOnHideOrBlur = () => {
       this.resetInteractionLocks();
     };
-    window.addEventListener('blur', resetOnHideOrBlur);
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden) {
-        this.resetInteractionLocks();
-      } else if (this.visible) {
+    window.addEventListener('blur', resetOnHideOrBlur, { signal: sig });
+    document.addEventListener(
+      'visibilitychange',
+      () => {
+        if (document.hidden) {
+          this.resetInteractionLocks();
+        } else if (this.visible) {
+          this.resetInteractionLocks();
+          this.lastShellKey = '';
+          this.lastMetaSig = '';
+          this.render();
+        }
+      },
+      { signal: sig }
+    );
+    window.addEventListener(
+      'pageshow',
+      () => {
         this.resetInteractionLocks();
         this.lastShellKey = '';
         this.lastMetaSig = '';
-        this.render();
-      }
-    });
-    window.addEventListener('pageshow', () => {
-      this.resetInteractionLocks();
-      this.lastShellKey = '';
-      this.lastMetaSig = '';
-      if (this.visible) {
-        this.render();
-      }
-    });
+        if (this.visible) {
+          this.render();
+        }
+      },
+      { signal: sig }
+    );
   }
 
   private resetInteractionLocks(): void {
@@ -1960,6 +2012,18 @@ export class FloatingOverlay {
     }
   }
 
+  private clampChatPos(anchor: HTMLDivElement, left: number, top: number): { left: number; top: number } {
+    const { vw, vh } = getViewportMetrics();
+    const w = anchor.offsetWidth || 380;
+    const h = anchor.offsetHeight || 484;
+    const maxLeft = Math.max(8, vw - w - 8);
+    const maxTop = Math.max(8, vh - h - 8);
+    return {
+      left: Math.max(8, Math.min(maxLeft, Math.round(left))),
+      top: Math.max(8, Math.min(maxTop, Math.round(top))),
+    };
+  }
+
   private applyAnchorPosition(anchor: HTMLDivElement, isChat: boolean): void {
     const hasActionPop = this.visible && isChat && this.actionOpen;
     anchor.classList.toggle('chat-docked', isChat);
@@ -1972,14 +2036,13 @@ export class FloatingOverlay {
     if (isChat) {
       anchor.classList.remove('flow-down');
       if (this.chatPos) {
-        const { vw, vh } = getViewportMetrics();
-        const left = Math.max(8, Math.min(Math.max(8, vw - 140), this.chatPos.left));
-        const top = Math.max(8, Math.min(Math.max(8, vh - 120), this.chatPos.top));
+        const clamped = this.clampChatPos(anchor, this.chatPos.left, this.chatPos.top);
+        this.chatPos = clamped;
         anchor.classList.add('chat-moved');
-        anchor.style.left = `${left}px`;
-        anchor.style.top = `${top}px`;
-        anchor.style.right = '';
-        anchor.style.bottom = '';
+        anchor.style.left = `${clamped.left}px`;
+        anchor.style.top = `${clamped.top}px`;
+        anchor.style.right = 'auto';
+        anchor.style.bottom = 'auto';
       } else {
         anchor.classList.remove('chat-moved');
         anchor.style.left = '';
@@ -2598,6 +2661,7 @@ export class FloatingOverlay {
 
   private startDrag(ev: MouseEvent, isChat = false): void {
     if (ev.button !== 0 || !this.shadow || (!isChat && this.chatOpen)) return;
+    ev.preventDefault();
     this.didDrag = false;
     const anchor = this.shadow.getElementById('anchor') as HTMLDivElement;
     const r = anchor.getBoundingClientRect();
@@ -2607,6 +2671,7 @@ export class FloatingOverlay {
       clientX: ev.clientX,
       clientY: ev.clientY,
       isChat,
+      sawButtons: ev.buttons > 0,
     };
   }
 
@@ -3149,7 +3214,8 @@ export class FloatingOverlay {
         const tick = () => {
           const tEl = this.shadow?.getElementById('dockActTime');
           if (tEl && this.activityStartedAt) {
-            tEl.textContent = `${((Date.now() - this.activityStartedAt) / 1000).toFixed(1)}s`;
+            const elapsed = `${((Date.now() - this.activityStartedAt) / 1000).toFixed(1)}s`;
+            tEl.textContent = st.etaText ? `${elapsed} · ETA ${st.etaText}` : elapsed;
           }
         };
         tick();
@@ -3194,7 +3260,7 @@ export class FloatingOverlay {
         const doneCount = st.planSteps.filter((p) => p.done).length;
         const current = st.planSteps.find((p) => !p.done) ?? st.planSteps[st.planSteps.length - 1];
         planBar.classList.remove('hidden');
-        planBar.innerHTML = `<span class="chat-plan-step"></span><span>${doneCount}/${st.planSteps.length}</span>`;
+        planBar.innerHTML = `<span class="chat-plan-step"></span><span>${doneCount}/${st.planSteps.length}${st.etaText ? ` · ${st.etaText}` : ''}</span>`;
         planBar.querySelector('.chat-plan-step')!.textContent = (current?.text ?? '').replace(
           /\{\{VECTRA_(OTP|PHONE|EMAIL)_\d+\}\}/g,
           '[ENCRYPTED $1]'

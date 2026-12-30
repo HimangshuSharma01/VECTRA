@@ -7,6 +7,12 @@ import {
   parseRememberLastRunCommand,
 } from '../shared/gesture-control';
 import { testProviderConnection } from '../shared/llm';
+import {
+  buildLiveSystemInstruction,
+  resolveLiveCapabilities,
+  shouldUseGeminiLiveForSettings,
+  shouldUseOpenAiRealtimeForSettings,
+} from '../shared/live-provider';
 import { parseRememberCommand } from '../shared/personal-memory';
 import {
   isEnterQuietModeCommand,
@@ -77,7 +83,7 @@ function scheduleGeminiLiveReconnect(reason?: string): void {
     void orchestrator.updateVoiceState(
       false,
       false,
-      reason || 'Gemini Live disconnected — click the mic button to reconnect.',
+      reason || 'Live voice disconnected — click the mic button to reconnect.',
       false
     );
     return;
@@ -88,7 +94,7 @@ function scheduleGeminiLiveReconnect(reason?: string): void {
     liveReconnectTimer = null;
     if (!liveMicWanted || orchestrator.getState().isVoiceActive) return;
     const settings = await loadSettings();
-    if (!shouldUseGeminiLive(settings, true)) {
+    if (!shouldUseGeminiLive(settings, true) && !shouldUseOpenAiRealtimeForSettings(settings, true)) {
       liveMicWanted = false;
       void orchestrator.updateVoiceState(false, false, undefined, false);
       return;
@@ -122,21 +128,7 @@ async function ensureOffscreenDocument(): Promise<void> {
 }
 
 function shouldUseGeminiLive(settings: VectraSettings, preferLive = false): boolean {
-  if (settings.enterprisePolicy?.disableCloudAudio) return false;
-  if (!settings.providers.gemini.apiKey.trim()) return false;
-  if (
-    settings.voice.sttEngine === 'whisper' &&
-    !preferLive &&
-    !settings.voice.geminiLiveDuplexEnabled
-  ) {
-    return false;
-  }
-  return (
-    settings.voice.sttEngine === 'gemini-live' ||
-    settings.voice.geminiLiveDuplexEnabled ||
-    preferLive ||
-    (settings.activeProvider === 'gemini' && settings.voice.sttEngine !== 'whisper')
-  );
+  return shouldUseGeminiLiveForSettings(settings, preferLive);
 }
 
 async function speakText(text: string, interrupt = false): Promise<void> {
@@ -144,8 +136,11 @@ async function speakText(text: string, interrupt = false): Promise<void> {
   const settings = await loadSettings();
   if (settings.voice.ttsEngine === 'off' || !text.trim()) return;
 
-  // In Gemini Live mode, audio replies come natively over the live duplex socket
-  if (shouldUseGeminiLive(settings) && orchestrator.getState().isVoiceActive) {
+  // In Gemini Live or OpenAI Realtime mode, audio replies come natively over the live duplex socket
+  if (
+    (shouldUseGeminiLive(settings) || shouldUseOpenAiRealtimeForSettings(settings)) &&
+    orchestrator.getState().isVoiceActive
+  ) {
     return;
   }
 
@@ -471,12 +466,17 @@ async function isSidePanelOpen(): Promise<boolean> {
 
 async function startVoice(
   tab: chrome.tabs.Tab | null,
-  engine: 'webspeech' | 'whisper' | 'gemini-live',
+  engine: 'webspeech' | 'whisper' | 'gemini-live' | 'openai-realtime',
   opts?: { preferLive?: boolean; isReconnect?: boolean }
 ): Promise<void> {
   const settings = await loadSettings();
-  const useGeminiLive = shouldUseGeminiLive(settings, opts?.preferLive);
-  if (settings.enterprisePolicy?.disableCloudAudio && (engine === 'gemini-live' || engine === 'whisper')) {
+  const caps = resolveLiveCapabilities(settings, Boolean(opts?.preferLive));
+  const useGeminiLive = caps.liveEngine === 'gemini-live';
+  const useOpenAiRealtime = caps.liveEngine === 'openai-realtime';
+  if (
+    settings.enterprisePolicy?.disableCloudAudio &&
+    (engine === 'gemini-live' || engine === 'openai-realtime' || engine === 'whisper')
+  ) {
     liveMicWanted = false;
     clearLiveReconnectTimer();
     await orchestrator.updateVoiceState(
@@ -525,7 +525,9 @@ async function startVoice(
       model: settings.voice.geminiLiveModel,
       voiceName: settings.voice.geminiLiveVoice,
       enableTools: true,
-      systemInstruction: `You are VECTRA's live voice, camera Lens, and browser front-end. You see either the user's live camera feed (for real-time product/object recognition like Google Lens — e.g. if the user holds up an iPhone, immediately name it and answer questions about it) OR the active browser tab (with sensitive fields masked). LIVE TRANSLATION: ${orchestrator.getState().translateLang && orchestrator.getState().translateLang !== 'off' ? `The user enabled Live Translation into ${orchestrator.getState().translateLang}. Whenever someone speaks another language (e.g. Chinese "ni hao"), immediately output the clear ${orchestrator.getState().translateLang} translation concisely.` : 'Whenever the user asks to translate what they or someone else said (e.g. "ni hao" -> English), immediately translate it concisely.'} Handle ONLY easy, unambiguous tasks directly: navigate_url, scroll_page, zoom_page, press_key, split_screen, clear_annotations, set_action_mode (when user asks to open/close action mode, camera, or lens), set_translate_language (when user asks to turn live translation captions on/off or change target language), and direct verbal answers about the camera or live screen. For clicking, typing, forms, notes, locating/pointing out text, drawing shapes/diagrams, or multi-step tasks, call delegate_task with the user's exact spoken request (VECTRA switches Drive/Guide automatically in the background). Keep replies short and crisp.`,
+      systemInstruction: buildLiveSystemInstruction({
+        translateLang: orchestrator.getState().translateLang,
+      }),
     });
     await chrome.runtime
       .sendMessage({ type: 'OFFSCREEN_SET_QUIET_MODE', quiet: Boolean(orchestrator.getState().quietMode) })
@@ -540,7 +542,62 @@ async function startVoice(
     return;
   }
 
-  if (engine === 'whisper') {
+  if (useOpenAiRealtime) {
+    const key = settings.providers.openai.apiKey.trim();
+    if (!key) {
+      liveMicWanted = false;
+      clearLiveReconnectTimer();
+      await orchestrator.updateVoiceState(
+        false,
+        false,
+        'OpenAI Realtime Live requires an OpenAI API key in Settings.',
+        false
+      );
+      return;
+    }
+    liveMicWanted = true;
+    clearLiveReconnectTimer();
+    if (!opts?.isReconnect) {
+      liveReconnectAttempts = 0;
+    }
+    if (!opts?.isReconnect && orchestrator.getState().isVoiceActive) {
+      await chrome.runtime
+        .sendMessage({ type: 'OFFSCREEN_SET_QUIET_MODE', quiet: Boolean(orchestrator.getState().quietMode) })
+        .catch(() => {});
+      await chrome.runtime
+        .sendMessage({
+          type: 'OFFSCREEN_SET_TRANSLATE_LANG',
+          lang: orchestrator.getState().translateLang || 'off',
+        })
+        .catch(() => {});
+      return;
+    }
+    await ensureOffscreenDocument();
+    await chrome.runtime.sendMessage({
+      type: 'OFFSCREEN_START_OPENAI_REALTIME',
+      apiKey: key,
+      baseUrl: settings.providers.openai.baseUrl,
+      model: settings.voice.openaiRealtimeModel || 'gpt-4o-realtime-preview',
+      voiceName: settings.voice.openaiTtsVoice || 'coral',
+      enableTools: true,
+      systemInstruction: buildLiveSystemInstruction({
+        translateLang: orchestrator.getState().translateLang,
+        providerLabel: 'OpenAI Realtime',
+      }),
+    });
+    await chrome.runtime
+      .sendMessage({ type: 'OFFSCREEN_SET_QUIET_MODE', quiet: Boolean(orchestrator.getState().quietMode) })
+      .catch(() => {});
+    await chrome.runtime
+      .sendMessage({
+        type: 'OFFSCREEN_SET_TRANSLATE_LANG',
+        lang: orchestrator.getState().translateLang || 'off',
+      })
+      .catch(() => {});
+    return;
+  }
+
+  if (caps.liveEngine === 'whisper' || (engine === 'whisper' && settings.providers.openai.apiKey.trim())) {
     const key = settings.providers.openai.apiKey.trim();
     if (!key) {
       await orchestrator.updateVoiceState(
@@ -584,7 +641,7 @@ async function startVoice(
   await sendToTab(activeTab.id, { type: 'CONTENT_VOICE_CONTROL', command: 'start' });
 }
 
-async function stopVoice(_engine?: 'webspeech' | 'whisper' | 'gemini-live'): Promise<void> {
+async function stopVoice(_engine?: 'webspeech' | 'whisper' | 'gemini-live' | 'openai-realtime'): Promise<void> {
   liveMicWanted = false;
   liveReconnectAttempts = 0;
   clearLiveReconnectTimer();
@@ -593,9 +650,10 @@ async function stopVoice(_engine?: 'webspeech' | 'whisper' | 'gemini-live'): Pro
     quietInputResetTimer = null;
   }
   stopLiveFramePump();
-  // Always stop both offscreen capture engines so toggling mic OFF works even if
-  // geminiLiveDuplexEnabled or sttEngine changed while a session was active.
+  // Always stop all offscreen capture engines so toggling mic OFF works even if
+  // provider / duplex / sttEngine changed while a session was active.
   await chrome.runtime.sendMessage({ type: 'OFFSCREEN_STOP_GEMINI_LIVE' }).catch(() => {});
+  await chrome.runtime.sendMessage({ type: 'OFFSCREEN_STOP_OPENAI_REALTIME' }).catch(() => {});
   await chrome.runtime.sendMessage({ type: 'OFFSCREEN_STOP_WHISPER' }).catch(() => {});
   if (await isSidePanelOpen()) {
     await chrome.runtime.sendMessage({ type: 'SIDEPANEL_VOICE_CONTROL', command: 'stop' }).catch(() => {});
@@ -998,6 +1056,7 @@ async function handleOffscreenEvent(event: OffscreenEvent): Promise<void> {
       await orchestrator.updateVoiceState(orchestrator.getState().isVoiceActive, false, event.error);
       break;
     case 'gemini_connected':
+    case 'openai_rt_connected':
       liveReconnectAttempts = 0;
       clearLiveReconnectTimer();
       await orchestrator.updateVoiceState(true, false, undefined, false);
@@ -1010,10 +1069,13 @@ async function handleOffscreenEvent(event: OffscreenEvent): Promise<void> {
           lang: orchestrator.getState().translateLang || 'off',
         })
         .catch(() => {});
-      void pushLiveFrameNow(true);
+      if (event.kind === 'gemini_connected') {
+        void pushLiveFrameNow(true);
+      }
       break;
     case 'gemini_disconnected':
-      stopLiveFramePump();
+    case 'openai_rt_disconnected':
+      if (event.kind === 'gemini_disconnected') stopLiveFramePump();
       if (liveMicWanted) {
         await orchestrator.updateVoiceState(false, false, undefined, true);
         scheduleGeminiLiveReconnect(event.reason);
@@ -1022,9 +1084,11 @@ async function handleOffscreenEvent(event: OffscreenEvent): Promise<void> {
       }
       break;
     case 'gemini_interrupted':
+    case 'openai_rt_interrupted':
       await orchestrator.updateVoiceState(true, false);
       break;
-    case 'gemini_transcript_in': {
+    case 'gemini_transcript_in':
+    case 'openai_rt_transcript_in': {
       const chunk = orchestrator.applySpellings(event.text);
       if (!chunk.trim()) break;
       if (orchestrator.hasPendingConfirmation()) {
@@ -1148,7 +1212,7 @@ async function handleOffscreenEvent(event: OffscreenEvent): Promise<void> {
           void orchestrator.startPrompt(utterance, undefined, 'voice');
           return;
         }
-        if (shouldUseGeminiLive(currentSettings)) return;
+        if (shouldUseGeminiLive(currentSettings) || shouldUseOpenAiRealtimeForSettings(currentSettings)) return;
         if (
           /\b(click|press|scroll|type|open|go to|navigate|search|fill|select|highlight|show me|point to|where is|find)\b/i.test(
             utterance
@@ -1159,7 +1223,8 @@ async function handleOffscreenEvent(event: OffscreenEvent): Promise<void> {
       }, 1800);
       break;
     }
-    case 'gemini_tool_call': {
+    case 'gemini_tool_call':
+    case 'openai_rt_tool_call': {
       let res: Record<string, unknown>;
       if (event.name === 'set_action_mode') {
         const action = typeof event.args.action === 'string' ? event.args.action.toLowerCase() : 'open';
@@ -1232,25 +1297,36 @@ async function handleOffscreenEvent(event: OffscreenEvent): Promise<void> {
       } else {
         res = await orchestrator.executeLiveToolCall(event.name, event.args);
       }
-      await chrome.runtime
-        .sendMessage({
-          type: 'OFFSCREEN_GEMINI_TOOL_RESPONSE',
-          id: event.id,
-          name: event.name,
-          response: res,
-        })
-        .catch(() => {});
-      if (
-        event.name !== 'inspect_page' &&
-        event.name !== 'clear_annotations' &&
-        event.name !== 'set_action_mode' &&
-        event.name !== 'set_translate_language'
-      ) {
-        void pushLiveFrameNow(true);
+      if (event.kind === 'openai_rt_tool_call') {
+        await chrome.runtime
+          .sendMessage({
+            type: 'OFFSCREEN_OPENAI_RT_TOOL_RESPONSE',
+            callId: event.id,
+            response: res,
+          })
+          .catch(() => {});
+      } else {
+        await chrome.runtime
+          .sendMessage({
+            type: 'OFFSCREEN_GEMINI_TOOL_RESPONSE',
+            id: event.id,
+            name: event.name,
+            response: res,
+          })
+          .catch(() => {});
+        if (
+          event.name !== 'inspect_page' &&
+          event.name !== 'clear_annotations' &&
+          event.name !== 'set_action_mode' &&
+          event.name !== 'set_translate_language'
+        ) {
+          void pushLiveFrameNow(true);
+        }
       }
       break;
     }
-    case 'gemini_transcript_out': {
+    case 'gemini_transcript_out':
+    case 'openai_rt_transcript_out': {
       const text = event.text.trim();
       const st = orchestrator.getState();
       if (st.quietMode) break;
@@ -1364,7 +1440,8 @@ async function handleOffscreenEvent(event: OffscreenEvent): Promise<void> {
       break;
     }
     case 'gemini_error':
-      stopLiveFramePump();
+    case 'openai_rt_error':
+      if (event.kind === 'gemini_error') stopLiveFramePump();
       if (event.error.toLowerCase().includes('permission') || event.error.toLowerCase().includes('notallowed')) {
         liveMicWanted = false;
         clearLiveReconnectTimer();

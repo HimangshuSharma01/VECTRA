@@ -349,3 +349,84 @@ test('solveMazeFromImageData never shrinks a spacious large-cell maze into a qua
   assert.ok(res.points[0]![1] < 110, `start missed top-left entrance: ${res.points[0]}`);
   assert.ok(res.points[res.points.length - 1]![1] > 690, `end missed bottom-right exit: ${res.points[res.points.length - 1]}`);
 });
+
+test('solveMazeFromImageData solves circular maze with single top entrance and center goal (ignoring clipped bar below)', () => {
+  const W = 460;
+  const H = 480;
+  const data = new Uint8ClampedArray(W * H * 4);
+  fillRect(data, W, 0, 0, W, H, 255, 255, 255);
+
+  const cx = 230;
+  const cy = 215;
+  const rOuter = 175;
+  const rMid = 115;
+  const rInner = 52;
+  const ringThickness = 6;
+
+  // Draw concentric black rings + circular gaps
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const dx = x - cx;
+      const dy = y - cy;
+      const r = Math.hypot(dx, dy);
+      const deg = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
+      const onOuter = Math.abs(r - rOuter) <= ringThickness / 2 && !(deg >= 262 && deg <= 278); // top gap (12 o'clock)
+      const onMid = Math.abs(r - rMid) <= ringThickness / 2 && !(deg >= 82 && deg <= 98);       // bottom gap (6 o'clock)
+      const onInner = Math.abs(r - rInner) <= ringThickness / 2 && !(deg >= 352 || deg <= 8);   // right gap (3 o'clock)
+      // Add radial spokes so tile density matches a real circular maze
+      const spoke =
+        (Math.abs(deg - 180) < 1.8 && r > rMid && r < rOuter) ||
+        (Math.abs(deg - 130) < 1.8 && r > rMid && r < rOuter) ||
+        (Math.abs(deg - 220) < 1.8 && r > rInner && r < rMid);
+      if (onOuter || onMid || onInner || spoke) {
+        const i = (y * W + x) * 4;
+        data[i] = 0;
+        data[i + 1] = 0;
+        data[i + 2] = 0;
+        data[i + 3] = 255;
+      }
+    }
+  }
+  // Thin clipped black bar at bottom simulating a second maze peeking below
+  fillRect(data, W, 90, 445, 280, 35, 0, 0, 0);
+
+  const res = solveMazeFromImageData({ width: W, height: H, data });
+  assert.equal(res.ok, true, res.message);
+  assert.match(res.message, /outer entrance to center/i, res.message);
+  const start = res.points[0]!;
+  const end = res.points[res.points.length - 1]!;
+  assert.ok(start[1] < 220, `expected start near top gap, got ${start}`);
+  assert.ok(Math.hypot((end[0] / 1000) * W - cx, (end[1] / 1000) * H - cy) < rInner, `expected end inside center circle, got ${end}`);
+});
+
+test('solveMazeFromImageData prefers complete visible maze over clipped partial second maze at bottom edge', () => {
+  const W = 400;
+  const H = 500;
+  const data = new Uint8ClampedArray(W * H * 4);
+  fillRect(data, W, 0, 0, W, H, 255, 255, 255);
+
+  // Complete upper maze at y=30..230
+  const mx = 100;
+  const my = 30;
+  const size = 200;
+  fillRect(data, W, mx, my, size, size, 0, 0, 0);
+  fillRect(data, W, mx + 20, my, 20, 100, 255, 255, 255);
+  fillRect(data, W, mx + 20, my + 80, 140, 20, 255, 255, 255);
+  fillRect(data, W, mx + 140, my + 80, 20, 80, 255, 255, 255);
+  fillRect(data, W, mx + 40, my + 140, 120, 20, 255, 255, 255);
+  fillRect(data, W, mx + 40, my + 140, 20, 40, 255, 255, 255);
+  fillRect(data, W, mx + 40, my + 160, 120, 20, 255, 255, 255);
+  fillRect(data, W, mx + 140, my + 160, 20, 40, 255, 255, 255);
+
+  // Clipped partial lower maze touching bottom edge y=330..500
+  fillRect(data, W, 60, 330, 280, 170, 0, 0, 0);
+  fillRect(data, W, 80, 330, 20, 170, 255, 255, 255);
+  fillRect(data, W, 120, 360, 180, 20, 255, 255, 255);
+  fillRect(data, W, 120, 410, 180, 20, 255, 255, 255);
+  fillRect(data, W, 120, 460, 180, 20, 255, 255, 255);
+
+  const res = solveMazeFromImageData({ width: W, height: H, data });
+  assert.equal(res.ok, true, res.message);
+  assert.ok(res.bounds);
+  assert.ok(res.bounds.y + res.bounds.h < 560, `picked clipped lower maze instead of complete upper maze: ${JSON.stringify(res.bounds)}`);
+});

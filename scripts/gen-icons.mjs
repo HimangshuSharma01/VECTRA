@@ -2,157 +2,162 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 
-// Pure-Node PNG writer for crisp anti-aliased VECTRA glowing orb icons.
+// Pure-Node PNG writer matching the VECTRA App orbital planet logo
+// across Chrome extension icon sizes (16, 32, 48, 128).
 function crc32(buf) {
   let c = 0xffffffff;
   for (let i = 0; i < buf.length; i++) {
     c ^= buf[i];
-    for (let j = 0; j < 8; j++) {
-      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
+    for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
   }
   return (c ^ 0xffffffff) >>> 0;
 }
 
-function chunk(type, data) {
+function pngChunk(type, data) {
   const len = Buffer.alloc(4);
   len.writeUInt32BE(data.length, 0);
   const typeBuf = Buffer.from(type, 'ascii');
   const crcBuf = Buffer.alloc(4);
-  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
-  return Buffer.concat([len, typeBuf, data, crcBuf]);
+  const combined = Buffer.concat([typeBuf, data]);
+  crcBuf.writeUInt32BE(crc32(combined), 0);
+  return Buffer.concat([len, combined, crcBuf]);
 }
 
-function encodePNG(width, height, rgba) {
-  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 6; // RGBA
-  ihdr[10] = 0;
-  ihdr[11] = 0;
-  ihdr[12] = 0;
-
+function encodePng(width, height, rgba) {
   const raw = Buffer.alloc((width * 4 + 1) * height);
   for (let y = 0; y < height; y++) {
     raw[y * (width * 4 + 1)] = 0;
     rgba.copy(raw, y * (width * 4 + 1) + 1, y * width * 4, (y + 1) * width * 4);
   }
-  const idat = zlib.deflateSync(raw, { level: 9 });
-  return Buffer.concat([signature, chunk('IHDR', ihdr), chunk('IDAT', idat), chunk('IEND', Buffer.alloc(0))]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  return Buffer.concat([
+    sig,
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', zlib.deflateSync(raw, { level: 9 })),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
 }
 
-function clamp01(v) {
-  return Math.max(0, Math.min(1, v));
+function clamp(v, lo = 0, hi = 1) {
+  return v < lo ? lo : v > hi ? hi : v;
 }
 
 function smoothstep(edge0, edge1, x) {
-  const t = clamp01((x - edge0) / (edge1 - edge0));
+  const t = clamp((x - edge0) / (edge1 - edge0));
   return t * t * (3 - 2 * t);
-}
-
-function segDist(px, py, ax, ay, bx, by) {
-  const pax = px - ax;
-  const pay = py - ay;
-  const bax = bx - ax;
-  const bay = by - ay;
-  const h = clamp01((pax * bax + pay * bay) / (bax * bax + bay * bay));
-  const dx = pax - bax * h;
-  const dy = pay - bay * h;
-  return Math.sqrt(dx * dx + dy * dy);
 }
 
 function renderIcon(size) {
   const rgba = Buffer.alloc(size * size * 4);
-  const cx = (size - 1) / 2;
-  const cy = (size - 1) / 2;
-  const rBase = size * 0.44;
-  const aa = 1.4 / size;
+  const cx = size * 0.5;
+  const cy = size * 0.5;
+  const cornerR = size * 0.22;
+  const half = size * 0.46;
+
+  // Tilted ellipse parameters matching the VECTRA App orbital ring
+  const angle = -0.34;
+  const cosA = Math.cos(angle);
+  const sinA = Math.sin(angle);
+  const orbitRx = size * 0.34;
+  const orbitRy = size * 0.125;
+  const sphereR = size * 0.215;
 
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
-      const nx = (x - cx) / rBase;
-      const ny = (y - cy) / rBase;
-      const dist = Math.sqrt(nx * nx + ny * ny);
+      // Rounded-square SDF
+      const dx = Math.abs(x + 0.5 - cx) - (half - cornerR);
+      const dy = Math.abs(y + 0.5 - cy) - (half - cornerR);
+      const dist = Math.hypot(Math.max(dx, 0), Math.max(dy, 0)) + Math.min(Math.max(dx, dy), 0) - cornerR;
+      const alphaBg = clamp(1 - dist / 1.5);
+      if (alphaBg <= 0) continue;
 
-      // Rounded squircle outer dark tile
-      const sx = Math.abs(nx) / 1.07;
-      const sy = Math.abs(ny) / 1.07;
-      const squircle = Math.pow(Math.pow(sx, 4.5) + Math.pow(sy, 4.5), 1 / 4.5);
-      const bgAlpha = 1 - smoothstep(0.95 - aa * 2, 1.0 + aa * 2, squircle);
+      // Obsidian gradient background
+      const nx = (x - cx) / size;
+      const ny = (y - cy) / size;
+      const glowTop = Math.exp(-((nx + 0.22) ** 2 + (ny + 0.35) ** 2) * 5.2);
+      let r = 8 + glowTop * 46;
+      let g = 9 + glowTop * 60;
+      let b = 13 + glowTop * 112;
 
-      let r = 0;
-      let g = 0;
-      let b = 0;
-      let a = bgAlpha;
+      // Subtle glass border
+      const edgeGlow = Math.exp(-((dist + 1.2) ** 2) / 3.0) * 0.28;
+      r += edgeGlow * 170;
+      g += edgeGlow * 195;
+      b += edgeGlow * 255;
 
-      // Subtle monochrome inner glow
-      const glow = Math.exp(-dist * dist * 2.1);
-      r += glow * 34;
-      g += glow * 34;
-      b += glow * 34;
+      // Outer ambient aura
+      const dCenter = Math.hypot(x + 0.5 - cx, y + 0.5 - cy);
+      const aura = Math.exp(-((dCenter / (size * 0.29)) ** 2)) * 0.42;
+      r += aura * 115;
+      g += aura * 155;
+      b += aura * 245;
 
-      // Crisp monochrome white ring with subtle shaded gradient
-      const angle = Math.atan2(ny, nx);
-      const tGrad = 0.5 + 0.5 * Math.cos(angle - 0.8);
-      const ringDist = Math.abs(dist - 0.62);
-      const ringAlpha = 1 - smoothstep(0.085, 0.13 + aa, ringDist);
+      // Ring ellipse coordinates + smooth front/back blend to avoid a hard seam at ry = 0
+      const rx = (x + 0.5 - cx) * cosA - (y + 0.5 - cy) * sinA;
+      const ry = (x + 0.5 - cx) * sinA + (y + 0.5 - cy) * cosA;
+      const normEll = Math.hypot(rx / orbitRx, ry / orbitRy);
+      const ringDist = Math.abs(normEll - 1) * orbitRy;
+      const ringThickness = Math.max(1.25, size * 0.02);
+      const ringAlpha = clamp(1 - ringDist / ringThickness);
+      const frontBlend = smoothstep(-orbitRy * 0.22, orbitRy * 0.22, ry);
 
-      const shade = Math.round(185 + tGrad * 70);
-      const rr = shade;
-      const rg = shade;
-      const rb = shade;
+      const violet = clamp((rx / orbitRx + 1) * 0.5);
+      const backR = 190 * (1 - violet) + 175 * violet;
+      const backG = 212 * (1 - violet) + 150 * violet;
+      const backB = 255;
+      const spec = clamp(Math.cos(Math.atan2(ry / orbitRy, rx / orbitRx) - 0.8));
+      const frontR = 195 + spec * 60;
+      const frontG = 212 + spec * 43;
+      const frontB = 255;
 
-      // Inner soft pure-white orb core centered slightly above center
-      const coreDist = Math.sqrt(nx * nx + (ny + 0.11) * (ny + 0.11));
-      const coreAlpha = 1 - smoothstep(0.21, 0.27 + aa, coreDist);
-      const cVal = Math.round(225 + Math.max(0, 1 - coreDist * 2.2) * 30);
-      const cr = cVal;
-      const cg = cVal;
-      const cb = cVal;
+      const rr = backR * (1 - frontBlend) + frontR * frontBlend;
+      const rg = backG * (1 - frontBlend) + frontG * frontBlend;
+      const rb = backB * (1 - frontBlend) + frontB * frontBlend;
+      const ringWeight = 0.5 * (1 - frontBlend) + (0.76 + spec * 0.22) * frontBlend;
 
-      // Smooth rounded downward chevron beneath the orb
-      const dLeft = segDist(nx, ny, -0.22, 0.19, 0, 0.37);
-      const dRight = segDist(nx, ny, 0.22, 0.19, 0, 0.37);
-      const chDist = Math.min(dLeft, dRight);
-      const chAlpha = 1 - smoothstep(0.052, 0.052 + aa * 2.2, chDist);
-
-      // Composite ring
-      if (ringAlpha > 0) {
-        r = r * (1 - ringAlpha) + rr * ringAlpha;
-        g = g * (1 - ringAlpha) + rg * ringAlpha;
-        b = b * (1 - ringAlpha) + rb * ringAlpha;
-      }
-      // Composite glossy highlight core
-      if (coreAlpha > 0) {
-        const cMix = coreAlpha * 0.96;
-        r = r * (1 - cMix) + cr * cMix;
-        g = g * (1 - cMix) + cg * cMix;
-        b = b * (1 - cMix) + cb * cMix;
-      }
-      // Composite rounded chevron
-      if (chAlpha > 0) {
-        const m = chAlpha;
-        r = r * (1 - m) + 255 * m;
-        g = g * (1 - m) + 255 * m;
-        b = b * (1 - m) + 255 * m;
+      // Orbit ring (back half behind planet)
+      if (ry <= 0 && ringAlpha > 0) {
+        const k = ringAlpha * ringWeight;
+        r = r * (1 - k) + rr * k;
+        g = g * (1 - k) + rg * k;
+        b = b * (1 - k) + rb * k;
       }
 
-      // Outer white rim on pure black squircle
-      const rim = Math.exp(-Math.pow((squircle - 0.91) / 0.045, 2)) * 0.35;
-      r += rim * 255;
-      g += rim * 255;
-      b += rim * 255;
+      // Luminous planet sphere
+      if (dCenter <= sphereR + 1.5) {
+        const sa = clamp((sphereR + 1.5 - dCenter) / 1.5);
+        const lx = (x + 0.5 - (cx - sphereR * 0.34)) / (sphereR * 1.35);
+        const ly = (y + 0.5 - (cy - sphereR * 0.38)) / (sphereR * 1.35);
+        const ld = clamp(Math.hypot(lx, ly));
+        const sr = 255 * (1 - ld) ** 1.6 + 111 * (1 - ld * 0.55) + 22 * ld;
+        const sg = 255 * (1 - ld) ** 1.5 + 132 * (1 - ld * 0.55) + 26 * ld;
+        const sb = 255 * (1 - ld) ** 1.2 + 220 * (1 - ld * 0.4) + 48 * ld;
+        r = r * (1 - sa) + clamp(sr / 255) * 255 * sa;
+        g = g * (1 - sa) + clamp(sg / 255) * 255 * sa;
+        b = b * (1 - sa) + clamp(sb / 255) * 255 * sa;
+      }
 
-      const idx = (y * size + x) * 4;
-      rgba[idx] = Math.round(Math.max(0, Math.min(255, r)));
-      rgba[idx + 1] = Math.round(Math.max(0, Math.min(255, g)));
-      rgba[idx + 2] = Math.round(Math.max(0, Math.min(255, b)));
-      rgba[idx + 3] = Math.round(Math.max(0, Math.min(255, a * 255)));
+      // Orbit ring (front half across planet)
+      if (ry > 0 && ringAlpha > 0) {
+        const k = ringAlpha * ringWeight;
+        r = r * (1 - k) + rr * k;
+        g = g * (1 - k) + rg * k;
+        b = b * (1 - k) + rb * k;
+      }
+
+      const i = (y * size + x) * 4;
+      rgba[i] = Math.round(clamp(r / 255) * 255);
+      rgba[i + 1] = Math.round(clamp(g / 255) * 255);
+      rgba[i + 2] = Math.round(clamp(b / 255) * 255);
+      rgba[i + 3] = Math.round(alphaBg * 255);
     }
   }
-  return encodePNG(size, size, rgba);
+  return encodePng(size, size, rgba);
 }
 
 const outDir = path.resolve('icons');
@@ -160,4 +165,4 @@ fs.mkdirSync(outDir, { recursive: true });
 for (const size of [16, 32, 48, 128]) {
   fs.writeFileSync(path.join(outDir, `icon${size}.png`), renderIcon(size));
 }
-console.log('Generated VECTRA icons: 16, 32, 48, 128');
+console.log('Generated VECTRA App logo icons: 16, 32, 48, 128');

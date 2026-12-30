@@ -358,6 +358,41 @@ async function main() {
         const badLinks = sr.querySelectorAll('a[href^="javascript:"]').length;
         const fixBtn = Boolean(sr.querySelector('.msg-fix-link'));
 
+        // Drag Mini Chat repeatedly across the viewport and verify it never sticks at (0,0)
+        const anchor = sr.getElementById('anchor');
+        const head = sr.querySelector('.chat-head');
+        const vw = document.documentElement.clientWidth || window.innerWidth;
+        const vh = document.documentElement.clientHeight || window.innerHeight;
+        const dragBy = (dx, dy) => {
+          const r = head.getBoundingClientRect();
+          const sx = r.left + 40;
+          const sy = r.top + r.height / 2;
+          head.dispatchEvent(new MouseEvent('mousedown', { button: 0, buttons: 1, clientX: sx, clientY: sy, bubbles: true, cancelable: true, composed: true }));
+          window.dispatchEvent(new MouseEvent('mousemove', { buttons: 1, clientX: sx + dx, clientY: sy + dy, bubbles: true }));
+          window.dispatchEvent(new MouseEvent('mouseup', { button: 0, buttons: 0, clientX: sx + dx, clientY: sy + dy, bubbles: true }));
+          return anchor.getBoundingClientRect();
+        };
+        const r0 = anchor.getBoundingClientRect();
+        const r1 = dragBy(-300, -180);
+        const r2 = dragBy(120, 60);
+        const rClamp = dragBy(2000, -2000);
+        head.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, composed: true }));
+        const rReset = anchor.getBoundingClientRect();
+        const dragStats = {
+          vw,
+          vh,
+          r0: { left: Math.round(r0.left), top: Math.round(r0.top) },
+          r1: { left: Math.round(r1.left), top: Math.round(r1.top) },
+          r2: { left: Math.round(r2.left), top: Math.round(r2.top) },
+          rClamp: {
+            left: Math.round(rClamp.left),
+            top: Math.round(rClamp.top),
+            right: Math.round(rClamp.right),
+            bottom: Math.round(rClamp.bottom),
+          },
+          rReset: { left: Math.round(rReset.left), top: Math.round(rReset.top) },
+        };
+
         // Open Action Live floating panel and check geometry ABOVE Mini Chat (zero overlap!)
         sr.getElementById('dockActionBtn')?.click();
         const hasControlBtn = Boolean(sr.getElementById('actionPopControlBtn'));
@@ -388,6 +423,7 @@ async function main() {
           fixBtn,
           hasControlBtn,
           hasMirrorBtn,
+          dragStats,
           aboveChat: actionRect && chatRect ? actionRect.bottom <= chatRect.top + 1 : false,
           videoAspect: vRect && vRect.height > 0 ? Number((vRect.width / vRect.height).toFixed(2)) : 0,
           minSeparated:
@@ -412,6 +448,28 @@ async function main() {
     assert.equal(checks.fixBtn, true, 'Missing inline Fix button on failed action bubble');
     assert.equal(checks.hasControlBtn, true, 'Missing Control button inside Action Live camera card');
     assert.equal(checks.hasMirrorBtn, false, 'Mirror button should be replaced by Control button');
+    assert.ok(
+      Math.abs((checks.dragStats.r1.left - checks.dragStats.r0.left) - (-300)) <= 4 &&
+        Math.abs((checks.dragStats.r1.top - checks.dragStats.r0.top) - (-180)) <= 4,
+      `First Mini Chat drag failed (stuck?): ${JSON.stringify(checks.dragStats)}`
+    );
+    assert.ok(
+      Math.abs((checks.dragStats.r2.left - checks.dragStats.r1.left) - 120) <= 4 &&
+        Math.abs((checks.dragStats.r2.top - checks.dragStats.r1.top) - 60) <= 4,
+      `Second Mini Chat drag failed (stuck?): ${JSON.stringify(checks.dragStats)}`
+    );
+    assert.ok(
+      checks.dragStats.rClamp.left >= 8 &&
+        checks.dragStats.rClamp.top >= 8 &&
+        checks.dragStats.rClamp.right <= checks.dragStats.vw - 7 &&
+        checks.dragStats.rClamp.bottom <= checks.dragStats.vh - 7,
+      `Mini Chat escaped viewport bounds: ${JSON.stringify(checks.dragStats)}`
+    );
+    assert.ok(
+      Math.abs(checks.dragStats.rReset.left - checks.dragStats.r0.left) <= 2 &&
+        Math.abs(checks.dragStats.rReset.top - checks.dragStats.r0.top) <= 2,
+      `Double-click reset did not return Mini Chat to dock: ${JSON.stringify(checks.dragStats)}`
+    );
     assert.equal(checks.aboveChat, true, 'Action Live camera overlapped or sat inside Mini Chat');
     assert.ok(checks.videoAspect >= 1.1 && checks.videoAspect <= 1.65, `Unexpected camera aspect: ${checks.videoAspect}`);
     assert.equal(checks.minSeparated, true, 'Minimized Notch/Orb overlapped Action Live camera panel');

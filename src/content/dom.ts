@@ -517,7 +517,7 @@ function isSensitiveElement(el: Element, customSelectors: string[]): boolean {
       return true;
     }
   }
-  for (const sel of customSelectors) {
+  for (const sel of customSelectors ?? []) {
     try {
       if (sel && el.matches(sel)) return true;
     } catch {
@@ -679,7 +679,7 @@ export function buildDomSnapshot(opts: {
         continue;
       }
 
-      const sensitive = opts.maskPasswords && isSensitiveElement(el, opts.customSelectors);
+      const sensitive = opts.maskPasswords && isSensitiveElement(el, opts.customSelectors ?? []);
       if (sensitive) maskedCount++;
 
       let value: string | undefined;
@@ -1005,7 +1005,7 @@ function getSensitiveRects(customSelectors: string[]): ElementRect[] {
         }
       }
     });
-    for (const sel of customSelectors) {
+    for (const sel of customSelectors ?? []) {
       try {
         if (!sel) continue;
         root.querySelectorAll(sel).forEach((el) => {
@@ -1033,7 +1033,7 @@ export async function applyCaptureMasks(opts: {
 }): Promise<void> {
   clearCaptureMasks();
 
-  const sensitiveRects = opts.maskPasswords ? getSensitiveRects(opts.customSelectors) : [];
+  const sensitiveRects = opts.maskPasswords ? getSensitiveRects(opts.customSelectors ?? []) : [];
   const marks = opts.showMarks ? lastMarks : [];
 
   if (sensitiveRects.length === 0 && marks.length === 0) {

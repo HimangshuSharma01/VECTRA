@@ -128,6 +128,7 @@ function detectMazeBox(
   // Merge tiles within 2 grid cells (8-connected gap bridging) so wide white corridors
   // inside a large-cell maze never shatter the maze into disconnected quadrants!
   const visited = new Uint8Array(cols * rows);
+  let bestScore = -1;
   let bestCount = 0;
   let bestBox: Box | null = null;
   const qx = new Int32Array(cols * rows);
@@ -175,7 +176,13 @@ function detectMazeBox(
         }
       }
 
-      if (tail > bestCount) {
+      // Strongly prefer a COMPLETE visible maze over a second maze clipped off the top/bottom edge!
+      const clippedVert = minTy === 0 || maxTy === rows - 1;
+      const completenessMultiplier = tail >= 8 && !clippedVert ? 1.65 : clippedVert ? 0.55 : 1.0;
+      const score = tail * completenessMultiplier;
+
+      if (score > bestScore) {
+        bestScore = score;
         bestCount = tail;
         const pad = Math.max(16, Math.round(tile * 0.75));
         bestBox = {
@@ -329,24 +336,26 @@ function buildTrimmedWallGrid(
   let y1 = bh - 1;
 
   const trimOuterMargins = () => {
+    // Use 0.035 wall threshold (not 0.2) so circular mazes' curved top/bottom/left/right
+    // tangent arcs are NEVER sliced off (keeping the real outer entrance gap intact!).
     while (y0 < y1) {
       const s = rowStats(y0, x0, x1);
-      if (s.wall >= 0.2 && s.bw >= 0.72) break;
+      if (s.wall >= 0.035 && s.bw >= 0.72) break;
       y0++;
     }
     while (y1 > y0) {
       const s = rowStats(y1, x0, x1);
-      if (s.wall >= 0.2 && s.bw >= 0.72) break;
+      if (s.wall >= 0.035 && s.bw >= 0.72) break;
       y1--;
     }
     while (x0 < x1) {
       const s = colStats(x0, y0, y1);
-      if (s.wall >= 0.2 && s.bw >= 0.72) break;
+      if (s.wall >= 0.035 && s.bw >= 0.72) break;
       x0++;
     }
     while (x1 > x0) {
       const s = colStats(x1, y0, y1);
-      if (s.wall >= 0.2 && s.bw >= 0.72) break;
+      if (s.wall >= 0.035 && s.bw >= 0.72) break;
       x1--;
     }
   };
@@ -410,7 +419,7 @@ function buildTrimmedWallGrid(
         whiteRun = 0;
       } else if (sawContent && s.wall < 0.012) {
         whiteRun++;
-        if (whiteRun >= 6) {
+        if (whiteRun >= 3) {
           return p;
         }
       } else {
@@ -429,6 +438,32 @@ function buildTrimmedWallGrid(
 
   // 4. Final tight snap onto the real outer black maze walls
   trimOuterMargins();
+
+  // 4b. Strip a thin solid-black bar peeking at the bottom/top edge (e.g. a clipped second
+  //     rectangular maze or footer bar right beneath a circular maze) when its outer 12% corners
+  //     above/below are open white (proving it is NOT connected to rectangular maze side walls!).
+  const stripSolidUnconnectedEdgeBar = (fromBottom: boolean): void => {
+    const len = x1 - x0 + 1;
+    const wing = Math.max(8, Math.floor(len * 0.12));
+    const maxBar = Math.min(40, Math.floor((y1 - y0) * 0.12));
+    let barRows = 0;
+    while (barRows < maxBar && y1 > y0 + 20) {
+      const y = fromBottom ? y1 - barRows : y0 + barRows;
+      if (rowStats(y, x0, x1).wall >= 0.82) barRows++;
+      else break;
+    }
+    if (barRows < 2 || barRows >= maxBar) return;
+    const adjY = fromBottom ? y1 - barRows : y0 + barRows;
+    const leftWing = rowStats(adjY, x0, x0 + wing).wall;
+    const rightWing = rowStats(adjY, x1 - wing, x1).wall;
+    if (leftWing < 0.05 && rightWing < 0.05) {
+      if (fromBottom) y1 -= barRows;
+      else y0 += barRows;
+      trimOuterMargins();
+    }
+  };
+  stripSolidUnconnectedEdgeBar(true);
+  stripSolidUnconnectedEdgeBar(false);
 
   const tw = x1 - x0 + 1;
   const th = y1 - y0 + 1;
@@ -893,6 +928,143 @@ function findCornerCorridorAnchors(
   return out;
 }
 
+function isCircularTrimmedShape(grid: Uint8Array, w: number, h: number): boolean {
+  const aspect = w / Math.max(1, h);
+  if (aspect < 0.72 || aspect > 1.38) return false;
+  const cornerCheck = Math.max(6, Math.round(Math.min(w, h) * 0.08));
+  let cornerDark = 0;
+  let cornerTotal = 0;
+  for (const [bx, by] of [
+    [0, 0],
+    [w - cornerCheck, 0],
+    [0, h - cornerCheck],
+    [w - cornerCheck, h - cornerCheck],
+  ] as const) {
+    for (let y = by; y < by + cornerCheck; y++) {
+      for (let x = bx; x < bx + cornerCheck; x++) {
+        cornerTotal++;
+        if (grid[y * w + x] === 1) cornerDark++;
+      }
+    }
+  }
+  return cornerTotal > 0 && cornerDark / cornerTotal <= 0.12;
+}
+
+/**
+ * Detects & solves circular (polar) mazes that have a single outer-ring entrance gap
+ * and an open white goal circle at the center (no rectangular border gaps or corner exits!).
+ */
+function findCircularMazePath(
+  grid: Uint8Array,
+  dist: Uint8Array,
+  w: number,
+  h: number
+): Array<{ x: number; y: number }> | null {
+  if (!isCircularTrimmedShape(grid, w, h)) return null;
+
+  const cx = (w - 1) / 2;
+  const cy = (h - 1) / 2;
+  const maxR = Math.min(w, h) * 0.49;
+
+  // Locate exact open goal anchor inside the center room
+  let centerGoal: { x: number; y: number } | null = null;
+  const maxGoalR = Math.min(w, h) * 0.16;
+  for (const minD of [2, 1, 0]) {
+    if (centerGoal) break;
+    for (let r = 0; r <= maxGoalR && !centerGoal; r += 2) {
+      for (let a = 0; a < 16; a++) {
+        const ang = (a * Math.PI * 2) / 16;
+        const gx = Math.round(cx + Math.cos(ang) * r);
+        const gy = Math.round(cy + Math.sin(ang) * r);
+        if (gx < 1 || gy < 1 || gx >= w - 1 || gy >= h - 1) continue;
+        const idx = gy * w + gx;
+        if (grid[idx] === 0 && dist[idx]! >= minD) {
+          centerGoal = { x: gx, y: gy };
+          break;
+        }
+      }
+    }
+  }
+  if (!centerGoal) return null;
+
+  // Find radial outer-ring entrance gaps by sampling angularly from r=0.80*maxR..1.01*maxR
+  const NUM_ANGLES = 360;
+  const hasOuterWall = new Uint8Array(NUM_ANGLES);
+  let wallAngles = 0;
+  for (let ai = 0; ai < NUM_ANGLES; ai++) {
+    const theta = (ai * Math.PI * 2) / NUM_ANGLES;
+    const cosT = Math.cos(theta);
+    const sinT = Math.sin(theta);
+    let sawWall = false;
+    for (let r = maxR * 0.90; r <= maxR * 1.03; r += 1) {
+      const px = Math.round(cx + cosT * r);
+      const py = Math.round(cy + sinT * r);
+      if (px < 0 || py < 0 || px >= w || py >= h) continue;
+      if (grid[py * w + px] === 1) {
+        sawWall = true;
+        break;
+      }
+    }
+    if (sawWall) {
+      hasOuterWall[ai] = 1;
+      wallAngles++;
+    }
+  }
+
+  // Must actually have a continuous outer ring (> 65% enclosed) with at least one doorway gap
+  if (wallAngles < NUM_ANGLES * 0.65 || wallAngles >= NUM_ANGLES - 2) return null;
+
+  // Find widest open angular gap(s) along the outer ring (wrapping across 359 -> 0 cleanly)
+  const visited = new Uint8Array(NUM_ANGLES);
+  const gaps: Array<{ midAngle: number; span: number }> = [];
+  for (let start = 0; start < NUM_ANGLES; start++) {
+    if (hasOuterWall[start] || visited[start]) continue;
+    // Walk backwards to gap start so wrap-around gaps stay contiguous
+    let s = start;
+    while (!hasOuterWall[(s - 1 + NUM_ANGLES) % NUM_ANGLES]) {
+      s = (s - 1 + NUM_ANGLES) % NUM_ANGLES;
+      if (s === start) break;
+    }
+    let span = 0;
+    let cur = s;
+    while (!hasOuterWall[cur] && span < NUM_ANGLES) {
+      visited[cur] = 1;
+      cur = (cur + 1) % NUM_ANGLES;
+      span++;
+    }
+    if (span >= 3 && span <= 45) {
+      const midIdx = (s + Math.floor(span / 2)) % NUM_ANGLES;
+      gaps.push({ midAngle: (midIdx * Math.PI * 2) / NUM_ANGLES, span });
+    }
+  }
+  if (!gaps.length) return null;
+
+  // Sort widest gap first; test corridor step slightly inside the outer ring
+  gaps.sort((a, b) => b.span - a.span);
+  for (const gap of gaps.slice(0, 4)) {
+    const cosT = Math.cos(gap.midAngle);
+    const sinT = Math.sin(gap.midAngle);
+    let entry: { x: number; y: number } | null = null;
+    for (const rFrac of [0.95, 0.92, 0.89, 0.98]) {
+      const ex = Math.max(1, Math.min(w - 2, Math.round(cx + cosT * maxR * rFrac)));
+      const ey = Math.max(1, Math.min(h - 2, Math.round(cy + sinT * maxR * rFrac)));
+      if (grid[ey * w + ex] === 0) {
+        entry = { x: ex, y: ey };
+        break;
+      }
+    }
+    if (!entry) continue;
+    for (const clearance of [2, 1, 0]) {
+      const path = bfsPath(grid, dist, w, h, entry, centerGoal, clearance);
+      if (path && path.length >= Math.min(w, h) * 0.25) {
+        return path;
+      }
+    }
+  }
+
+  return null;
+}
+
 function solveWithTrimmedGrid(
   img: MazeImageInput,
   trimmed: { grid: Uint8Array; w: number; h: number; offsetX: number; offsetY: number }
@@ -902,10 +1074,19 @@ function solveWithTrimmedGrid(
   const openings = findPerimeterOpenings(grid, w, h);
 
   let bestPath: Array<{ x: number; y: number }> | null = null;
-  let solvedVia: 'openings' | 'markers' | 'corners' = 'openings';
+  let solvedVia: 'openings' | 'circular' | 'markers' | 'corners' = 'openings';
 
-  // 1. Open-border mazes: pick the farthest connected pair of perimeter openings
-  if (openings.length >= 2) {
+  // 0. Circular (polar) mazes: single outer-ring entrance spiraling into open center goal
+  const circular = isCircularTrimmedShape(grid, w, h);
+  const circPath = circular ? findCircularMazePath(grid, dist, w, h) : null;
+  if (circPath) {
+    bestPath = circPath;
+    solvedVia = 'circular';
+  }
+
+  // 1. Open-border rectangular mazes: pick the farthest connected pair of perimeter openings
+  //    (skip on circular mazes so empty white square corners are never mistaken for entrances!)
+  if (!bestPath && !circular && openings.length >= 2) {
     let bestSpanDist = -1;
     for (let i = 0; i < openings.length; i++) {
       for (let j = i + 1; j < openings.length; j++) {
@@ -969,8 +1150,8 @@ function solveWithTrimmedGrid(
     }
   }
 
-  // 3. Last fallback for closed-border B&W mazes with no colored markers: farthest connected corner corridors
-  if (!bestPath) {
+  // 3. Last fallback for closed-border rectangular B&W mazes with no colored markers: farthest connected corner corridors
+  if (!bestPath && !circular) {
     const corners = findCornerCorridorAnchors(grid, dist, w, h);
     let bestCornerSpan = -1;
     for (let i = 0; i < corners.length; i++) {
@@ -1004,11 +1185,13 @@ function solveWithTrimmedGrid(
   ]);
 
   const viaNote =
-    solvedVia === 'markers'
-      ? ' between start and end icons'
-      : solvedVia === 'corners'
-        ? ' between opposite corner corridors'
-        : ' from entrance to exit';
+    solvedVia === 'circular'
+      ? ' from outer entrance to center'
+      : solvedVia === 'markers'
+        ? ' between start and end icons'
+        : solvedVia === 'corners'
+          ? ' between opposite corner corridors'
+          : ' from entrance to exit';
 
   return {
     ok: true,

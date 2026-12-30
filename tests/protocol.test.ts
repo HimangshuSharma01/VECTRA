@@ -163,6 +163,21 @@ test('resolveDirectNavigationIntent handles known sites and domains while skippi
     label: 'clot code (Google Search)',
     isSearchFallback: true,
   });
+  assert.deepEqual(resolveDirectNavigationIntent('open excalidraw'), {
+    url: 'https://excalidraw.com',
+    newTab: false,
+    label: 'excalidraw',
+  });
+  assert.deepEqual(resolveDirectNavigationIntent('launch excali draw'), {
+    url: 'https://excalidraw.com',
+    newTab: false,
+    label: 'excali draw',
+  });
+  assert.deepEqual(resolveDirectNavigationIntent('open up excalidraw in a new tab'), {
+    url: 'https://excalidraw.com',
+    newTab: true,
+    label: 'excalidraw',
+  });
 });
 
 test('formatSnapshotForPrompt ranks goal-matching video links above sidebar noise while preserving IDs', () => {

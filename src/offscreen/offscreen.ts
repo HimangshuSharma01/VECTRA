@@ -3,6 +3,7 @@ import {
   GestureStabilityDebouncer,
   mapMediaPipeGestureToKind,
 } from '../shared/local-gesture';
+import { mapGeminiToolsToOpenAiRealtime, type GeminiToolDecl } from '../shared/live-provider';
 import type { ExtMessage, OffscreenEvent } from '../shared/types';
 
 function emit(event: OffscreenEvent): void {
@@ -200,7 +201,7 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return btoa(binary);
 }
 
-const VECTRA_LIVE_TOOLS = [
+const VECTRA_LIVE_TOOLS: GeminiToolDecl[] = [
   {
     name: 'delegate_task',
     description:
@@ -233,7 +234,7 @@ const VECTRA_LIVE_TOOLS = [
   },
   {
     name: 'navigate_url',
-    description: 'Easy direct action: navigate the active tab directly to a known URL (e.g. https://www.youtube.com).',
+    description: 'Easy direct action: navigate the active tab directly to a known website or web app URL (e.g. https://excalidraw.com, https://docs.google.com, https://www.youtube.com). Use whenever the user asks to open or launch a site.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -283,7 +284,14 @@ const VECTRA_LIVE_TOOLS = [
   },
   {
     name: 'clear_annotations',
-    description: 'Easy direct action: clear all on-screen visual highlights and arrows.',
+    description:
+      'Easy direct action: ONLY clear VECTRA Guide overlay highlights, arrows, and callouts. NEVER call this to delete or clear shapes/drawings on Excalidraw or whiteboards (use clear_canvas instead).',
+    parameters: { type: 'OBJECT', properties: {} },
+  },
+  {
+    name: 'clear_canvas',
+    description:
+      'Easy direct action: delete/clear drawings, shapes, or diagrams on Excalidraw or an active whiteboard canvas. Call this whenever the user says "delete it", "clear it", "clear canvas", "erase everything", or "wipe the drawing" on Excalidraw.',
     parameters: { type: 'OBJECT', properties: {} },
   },
   {
@@ -581,6 +589,292 @@ function stopGeminiLive(): void {
   cleanupGeminiLive();
 }
 
+// ── OpenAI Realtime Full-Duplex Audio + Tool Calling Engine ──────────────────
+let openaiRtWs: WebSocket | null = null;
+let openaiRtMicStream: MediaStream | null = null;
+let openaiRtAudioCtx: AudioContext | null = null;
+let openaiRtMicSource: MediaStreamAudioSourceNode | null = null;
+let openaiRtWorkletNode: AudioWorkletNode | null = null;
+let openaiRtSeq = 0;
+
+function cleanupOpenAiRealtime(): void {
+  stopGeminiPlaybackQueue();
+  if (openaiRtWorkletNode) {
+    try {
+      openaiRtWorkletNode.port.postMessage({ type: 'stop' });
+    } catch {
+      // ignore
+    }
+    openaiRtWorkletNode.port.onmessage = null;
+    openaiRtWorkletNode.disconnect();
+    openaiRtWorkletNode = null;
+  }
+  if (openaiRtMicSource) {
+    openaiRtMicSource.disconnect();
+    openaiRtMicSource = null;
+  }
+  if (openaiRtAudioCtx) {
+    void openaiRtAudioCtx.close().catch(() => {});
+    openaiRtAudioCtx = null;
+  }
+  if (openaiRtMicStream) {
+    for (const track of openaiRtMicStream.getTracks()) track.stop();
+    openaiRtMicStream = null;
+  }
+  openaiRtWs = null;
+  liveMicMutedForPrivacy = false;
+  liveQuietMode = false;
+  liveTranslateLang = 'off';
+}
+
+function stopOpenAiRealtime(): void {
+  openaiRtSeq++;
+  if (openaiRtWs) {
+    const ws = openaiRtWs;
+    openaiRtWs = null;
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onerror = null;
+    ws.onclose = null;
+    try {
+      ws.close();
+    } catch {
+      // ignore
+    }
+  }
+  cleanupOpenAiRealtime();
+}
+
+async function mintOpenAiRealtimeToken(
+  apiKey: string,
+  baseUrl: string,
+  model: string,
+  voiceName: string
+): Promise<string> {
+  const restBase = (baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
+  try {
+    const resp = await fetch(`${restBase}/realtime/sessions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model,
+        voice: voiceName || 'coral',
+      }),
+    });
+    if (resp.ok) {
+      const json = (await resp.json()) as {
+        client_secret?: { value?: string };
+        value?: string;
+      };
+      const ephemeral = json.client_secret?.value ?? json.value;
+      if (ephemeral) return ephemeral;
+    }
+  } catch {
+    // Fall back to direct key subprotocol for compatible gateways
+  }
+  return apiKey;
+}
+
+async function startOpenAiRealtime(opts: {
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+  voiceName: string;
+  systemInstruction: string;
+  enableTools?: boolean;
+}): Promise<void> {
+  stopGeminiLive();
+  stopOpenAiRealtime();
+  const seq = ++openaiRtSeq;
+  let stream: MediaStream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch (err) {
+    if (seq !== openaiRtSeq) return;
+    emit({ kind: 'openai_rt_error', error: err instanceof Error ? err.message : String(err) });
+    return;
+  }
+  if (seq !== openaiRtSeq) {
+    for (const track of stream.getTracks()) track.stop();
+    return;
+  }
+  openaiRtMicStream = stream;
+
+  const model = (opts.model || 'gpt-4o-realtime-preview').trim();
+  const voice = (opts.voiceName || 'coral').trim();
+  const token = await mintOpenAiRealtimeToken(opts.apiKey.trim(), opts.baseUrl, model, voice);
+  if (seq !== openaiRtSeq) {
+    for (const track of stream.getTracks()) track.stop();
+    openaiRtMicStream = null;
+    return;
+  }
+
+  const httpBase = (opts.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
+  const wsBase = httpBase.replace(/^http/i, 'ws');
+  const wsUrl = `${wsBase}/realtime?model=${encodeURIComponent(model)}`;
+  const ws = new WebSocket(wsUrl, [
+    'realtime',
+    `openai-insecure-api-key.${token}`,
+    'openai-beta.realtime-v1',
+  ]);
+  openaiRtWs = ws;
+
+  ws.onopen = async () => {
+    if (seq !== openaiRtSeq || openaiRtWs !== ws) {
+      try {
+        ws.close();
+      } catch {}
+      return;
+    }
+    const suppressOut = liveQuietMode || (Boolean(liveTranslateLang) && liveTranslateLang !== 'off');
+    ws.send(
+      JSON.stringify({
+        type: 'session.update',
+        session: {
+          modalities: suppressOut ? ['text'] : ['text', 'audio'],
+          instructions: opts.systemInstruction,
+          voice,
+          input_audio_format: 'pcm16',
+          output_audio_format: 'pcm16',
+          input_audio_transcription: { model: 'whisper-1' },
+          turn_detection: { type: 'server_vad' },
+          ...(opts.enableTools
+            ? { tools: mapGeminiToolsToOpenAiRealtime(VECTRA_LIVE_TOOLS), tool_choice: 'auto' }
+            : {}),
+        },
+      })
+    );
+
+    try {
+      const ctx = new AudioContext({ sampleRate: 24000 });
+      openaiRtAudioCtx = ctx;
+      await ctx.audioWorklet.addModule(chrome.runtime.getURL('pcm-worklet.js'));
+      if (seq !== openaiRtSeq || openaiRtWs !== ws || openaiRtAudioCtx !== ctx || !openaiRtMicStream) {
+        void ctx.close().catch(() => {});
+        return;
+      }
+      const src = ctx.createMediaStreamSource(openaiRtMicStream);
+      const worklet = new AudioWorkletNode(ctx, 'vectra-pcm-capture', {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        channelCount: 1,
+      });
+      worklet.port.onmessage = (ev: MessageEvent<ArrayBuffer>) => {
+        if (liveMicMutedForPrivacy) return;
+        if (seq !== openaiRtSeq || !openaiRtWs || openaiRtWs.readyState !== WebSocket.OPEN) return;
+        if (!(ev.data instanceof ArrayBuffer)) return;
+        openaiRtWs.send(
+          JSON.stringify({
+            type: 'input_audio_buffer.append',
+            audio: arrayBufferToBase64(ev.data),
+          })
+        );
+      };
+      openaiRtMicSource = src;
+      openaiRtWorkletNode = worklet;
+      src.connect(worklet);
+      worklet.connect(ctx.destination);
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+      emit({ kind: 'openai_rt_connected' });
+    } catch (err) {
+      if (seq !== openaiRtSeq) return;
+      stopOpenAiRealtime();
+      emit({
+        kind: 'openai_rt_error',
+        error: err instanceof Error ? `Audio worklet error: ${err.message}` : String(err),
+      });
+    }
+  };
+
+  ws.onmessage = async (ev) => {
+    try {
+      const text = typeof ev.data === 'string' ? ev.data : await (ev.data as Blob).text();
+      const msg = JSON.parse(text) as {
+        type?: string;
+        delta?: string;
+        transcript?: string;
+        call_id?: string;
+        name?: string;
+        arguments?: string;
+        error?: { message?: string };
+      };
+      const suppressVoiceOut = liveQuietMode || (Boolean(liveTranslateLang) && liveTranslateLang !== 'off');
+      switch (msg.type) {
+        case 'input_audio_buffer.speech_started':
+          stopGeminiPlaybackQueue();
+          emit({ kind: 'openai_rt_interrupted' });
+          break;
+        case 'conversation.item.input_audio_transcription.completed':
+          if (msg.transcript?.trim()) {
+            emit({ kind: 'openai_rt_transcript_in', text: msg.transcript.trim() });
+          }
+          break;
+        case 'response.audio.delta':
+          if (!suppressVoiceOut && msg.delta) {
+            playPcm24k(msg.delta);
+          }
+          break;
+        case 'response.audio_transcript.delta':
+          if (!suppressVoiceOut && msg.delta) {
+            emit({ kind: 'openai_rt_transcript_out', text: msg.delta });
+          }
+          break;
+        case 'response.text.delta':
+          if (!suppressVoiceOut && msg.delta) {
+            emit({ kind: 'openai_rt_transcript_out', text: msg.delta });
+          }
+          break;
+        case 'response.function_call_arguments.done':
+          if (msg.call_id && msg.name) {
+            let args: Record<string, unknown> = {};
+            try {
+              args = msg.arguments ? (JSON.parse(msg.arguments) as Record<string, unknown>) : {};
+            } catch {
+              args = {};
+            }
+            emit({
+              kind: 'openai_rt_tool_call',
+              id: msg.call_id,
+              name: msg.name,
+              args,
+            });
+          }
+          break;
+        case 'error':
+          if (msg.error?.message) {
+            emit({ kind: 'openai_rt_error', error: msg.error.message });
+          }
+          break;
+      }
+    } catch {
+      // ignore malformed frame
+    }
+  };
+
+  ws.onerror = () => {
+    emit({
+      kind: 'openai_rt_error',
+      error: 'OpenAI Realtime WebSocket error. Check your OpenAI API key, billing, and realtime model ID.',
+    });
+  };
+  ws.onclose = (ev) => {
+    if (openaiRtWs === ws) {
+      cleanupOpenAiRealtime();
+      emit({
+        kind: 'openai_rt_disconnected',
+        reason: ev.reason ? `OpenAI Realtime closed: ${ev.reason}` : undefined,
+      });
+    }
+  };
+}
+
 // ── Global Extension-Origin Camera Engine (works on EVERY website!) ──────────
 let camStream: MediaStream | null = null;
 let camVideo: HTMLVideoElement | null = null;
@@ -873,6 +1167,44 @@ chrome.runtime.onMessage.addListener((msg: ExtMessage) => {
     case 'OFFSCREEN_STOP_GEMINI_LIVE':
       stopGeminiLive();
       break;
+    case 'OFFSCREEN_START_OPENAI_REALTIME':
+      void startOpenAiRealtime(msg);
+      break;
+    case 'OFFSCREEN_STOP_OPENAI_REALTIME':
+      stopOpenAiRealtime();
+      break;
+    case 'OFFSCREEN_OPENAI_RT_TOOL_RESPONSE':
+      if (openaiRtWs && openaiRtWs.readyState === WebSocket.OPEN) {
+        openaiRtWs.send(
+          JSON.stringify({
+            type: 'conversation.item.create',
+            item: {
+              type: 'function_call_output',
+              call_id: msg.callId,
+              output: JSON.stringify(msg.response),
+            },
+          })
+        );
+        if (!liveQuietMode && (!liveTranslateLang || liveTranslateLang === 'off')) {
+          openaiRtWs.send(JSON.stringify({ type: 'response.create' }));
+        }
+      }
+      break;
+    case 'OFFSCREEN_OPENAI_RT_SEND_TEXT':
+      if (openaiRtWs && openaiRtWs.readyState === WebSocket.OPEN) {
+        openaiRtWs.send(
+          JSON.stringify({
+            type: 'conversation.item.create',
+            item: {
+              type: 'message',
+              role: 'user',
+              content: [{ type: 'input_text', text: msg.text }],
+            },
+          })
+        );
+        openaiRtWs.send(JSON.stringify({ type: 'response.create' }));
+      }
+      break;
     case 'OFFSCREEN_SET_GEMINI_LIVE_MUTED':
       liveMicMutedForPrivacy = Boolean(msg.muted);
       break;
@@ -881,11 +1213,29 @@ chrome.runtime.onMessage.addListener((msg: ExtMessage) => {
       if (liveQuietMode) {
         stopGeminiPlaybackQueue();
       }
+      if (openaiRtWs && openaiRtWs.readyState === WebSocket.OPEN) {
+        const suppress = liveQuietMode || (Boolean(liveTranslateLang) && liveTranslateLang !== 'off');
+        openaiRtWs.send(
+          JSON.stringify({
+            type: 'session.update',
+            session: { modalities: suppress ? ['text'] : ['text', 'audio'] },
+          })
+        );
+      }
       break;
     case 'OFFSCREEN_SET_TRANSLATE_LANG':
       liveTranslateLang = msg.lang || 'off';
       if (liveTranslateLang !== 'off') {
         stopGeminiPlaybackQueue();
+      }
+      if (openaiRtWs && openaiRtWs.readyState === WebSocket.OPEN) {
+        const suppress = liveQuietMode || (Boolean(liveTranslateLang) && liveTranslateLang !== 'off');
+        openaiRtWs.send(
+          JSON.stringify({
+            type: 'session.update',
+            session: { modalities: suppress ? ['text'] : ['text', 'audio'] },
+          })
+        );
       }
       break;
     case 'OFFSCREEN_SET_CONTROL_MODE':

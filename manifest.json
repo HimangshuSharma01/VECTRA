@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "VECTRA — Virtual Execution, Control & Task Reasoning Agent",
-  "version": "2.1.0",
-  "description": "VECTRA: Action Live camera Lens, live translation, multimodal + uploads, quiet-mode voice gate, unified auto mode, 0-token workflows, and AES-256-GCM privacy vault.",
+  "version": "2.2.0",
+  "description": "VECTRA: AI browser agent with live camera Lens, translation, multimodal chat, 0-token workflows, and local privacy vault.",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",

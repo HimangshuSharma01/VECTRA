@@ -105,6 +105,51 @@ export function isExcalidrawUrl(url?: string): boolean {
   return /(?:^|\.)excalidraw\.com(?:\/|$|\?)/i.test(url.replace(/^https?:\/\//i, ''));
 }
 
+/**
+ * Detects fast 0-token commands to delete/clear the active Excalidraw / whiteboard canvas
+ * ("delete it", "clear it", "clear canvas", "erase everything", "clear the screen", etc.),
+ * without hijacking non-canvas deletions like "delete this email" or "delete the tab".
+ */
+export function isCanvasClearIntent(prompt: string): boolean {
+  const clean = prompt.trim().replace(/\s+/g, ' ');
+  if (!clean) return false;
+  if (
+    /\b(?:email|mail|gmail|message|msg|chat|dm|tab|window|workflow|macro|skill|file|pdf|folder|comment|post|tweet|recipient|history|note|bookmark|account|draft|item\s+from\s+cart)\b/i.test(
+      clean
+    )
+  ) {
+    return false;
+  }
+  return /^(?:(?:hey|hi|ok|okay|please|can\s+you|could\s+you|just|now|vectra)\s+)*(?:delete|clear|remove|erase|wipe|reset)\s+(?:it|that|this|all|everything|the\s+(?:drawing|diagram|canvas|shapes?|box|boxes|circle|circles|ellipse|ellipses|rectangle|rectangles|whiteboard|sketch|scene|board|screen|output|thing|one|whole\s+thing))(?:\s+(?:please|now|for\s+me|completely|all))?[.!?]*$/i.test(
+    clean
+  );
+}
+
+/**
+ * Detects unambiguous preset diagram requests on Excalidraw so they execute locally
+ * (~150ms, 0 LLM tokens, mathematically nested labels) instead of slow multi-turn LLM drawing.
+ */
+export function matchPresetDiagramIntent(prompt: string): PresetDiagramKind | null {
+  const clean = prompt.trim().replace(/\s+/g, ' ');
+  if (!clean) return null;
+  if (/\b(?:add\s+another|alongside|next\s+to\s+it|keep\s+the\s+(?:old|previous)|don'?t\s+(?:delete|remove|clear))\b/i.test(clean)) {
+    return null;
+  }
+  if (
+    /\b(?:draw|make|create|sketch|show|redraw|fix|replace|build|put|generate|render)\b/i.test(clean) &&
+    /\bp\s*(?:vs\.?|versus|and|=|in)\s*np\b/i.test(clean)
+  ) {
+    return 'p-vs-np';
+  }
+  if (
+    /\b(?:draw|make|create|sketch|redraw|build|generate)\b/i.test(clean) &&
+    /\b(?:types\s+of\s+machine\s+learning|machine\s+learning\s+types|ml\s+types)\b/i.test(clean)
+  ) {
+    return 'ml-types';
+  }
+  return null;
+}
+
 function makeSeed(i: number): number {
   return (104729 + i * 7919) >>> 0;
 }
@@ -149,6 +194,44 @@ export function buildExcalidrawClipboardPayload(
   const toY = (ny: number) => Math.round((Math.max(0, Math.min(1000, ny)) / 1000) * vh);
 
   const layout = planCanvasShapesLayout(shapes);
+  // Precompute pixel bounding boxes of closed shapes so standalone labels (e.g. bottom "Matrix"
+  // caption) never overlap an ellipse/rectangle border line!
+  const closedBoxesPx: Array<{ x: number; y: number; w: number; h: number }> = [];
+  for (const it of layout) {
+    const s = it.shape;
+    if (
+      (s.kind === 'rectangle' || s.kind === 'ellipse' || s.kind === 'diamond') &&
+      s.x1 !== undefined &&
+      s.y1 !== undefined &&
+      s.x2 !== undefined &&
+      s.y2 !== undefined
+    ) {
+      const lx = toX(Math.min(s.x1, s.x2));
+      const ty = toY(Math.min(s.y1, s.y2));
+      const rx = toX(Math.max(s.x1, s.x2));
+      const by = toY(Math.max(s.y1, s.y2));
+      closedBoxesPx.push({ x: lx, y: ty, w: Math.max(24, rx - lx), h: Math.max(24, by - ty) });
+    }
+  }
+  const nudgeTextOffShapeRims = (tx: number, ty: number, tw: number, th: number): number => {
+    let nextY = ty;
+    const tCenterX = tx + tw / 2;
+    const rimPad = 14;
+    for (const box of closedBoxesPx) {
+      if (tCenterX < box.x - 16 || tCenterX > box.x + box.w + 16) continue;
+      // Overlapping the bottom edge (e.g. "Matrix" touching outer ellipse bottom border) -> place cleanly BELOW
+      const bottomRim = box.y + box.h;
+      if (nextY < bottomRim + rimPad && nextY + th > bottomRim - rimPad) {
+        nextY = Math.round(bottomRim + 22);
+        continue;
+      }
+      // Overlapping the top edge -> nudge cleanly ABOVE
+      if (nextY < box.y + rimPad && nextY + th > box.y - rimPad) {
+        nextY = Math.max(8, Math.round(box.y - th - 18));
+      }
+    }
+    return nextY;
+  };
   const elements: ExcalidrawElementLike[] = [];
   let seq = 0;
 
@@ -225,7 +308,8 @@ export function buildExcalidrawClipboardPayload(
       const fontSize = 22;
       const box = estimateTextBox(text, fontSize);
       const tx = toX(shape.x1) - Math.round(box.w / 2);
-      const ty = toY(shape.y1) - Math.round(box.h / 2);
+      const rawTy = toY(shape.y1) - Math.round(box.h / 2);
+      const ty = nudgeTextOffShapeRims(tx, rawTy, box.w, box.h);
       const el = baseEl(makeId('txt', seq, now), 'text', tx, ty, box.w, box.h);
       el.strokeWidth = 1;
       el.roughness = 0;
@@ -286,8 +370,9 @@ export function buildExcalidrawClipboardPayload(
     const el = baseEl(shapeId, shape.kind, x1, y1, w, h);
 
     if (shape.kind === 'rectangle' || shape.kind === 'ellipse') {
-      // Crisp white interior on inner shapes ensures clean readability if lines cross nearby
-      el.backgroundColor = labelMode === 'bound' ? '#ffffff' : 'transparent';
+      // Keep multi-shape inner nodes opaque white so crossing arrows stay legible;
+      // keep single added boundary shapes transparent so they never hide existing drawings underneath!
+      el.backgroundColor = labelMode === 'bound' && shapes.length > 1 ? '#ffffff' : 'transparent';
     }
 
     if (labelMode === 'bound' && shape.label?.trim()) {
@@ -326,10 +411,14 @@ export function buildExcalidrawClipboardPayload(
 
     if (labelMode === 'top_standalone' && shape.label?.trim()) {
       const text = shape.label.trim();
-      const fontSize = 26;
+      const rawCy = labelY !== undefined ? toY(labelY) : Math.round(y1 + Math.max(26, h * 0.14));
+      const bandPx = Math.max(20, (rawCy - y1) * 2);
+      const fontSize = Math.max(15, Math.min(24, Math.round(bandPx * 0.56)));
       const box = estimateTextBox(text, fontSize);
       const cx = labelX !== undefined ? toX(labelX) : Math.round(x1 + w / 2);
-      const cy = labelY !== undefined ? toY(labelY) : Math.round(y1 + Math.max(26, h * 0.14));
+      // Keep top standalone label comfortably inside the upper rim (never grazing the top stroke!)
+      const minTopY = y1 + 16;
+      const cy = Math.max(minTopY + Math.round(box.h / 2), rawCy);
       const tEl = baseEl(
         makeId('otxt', seq, now),
         'text',

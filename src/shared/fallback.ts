@@ -10,7 +10,10 @@ export interface FallbackCandidate {
 }
 
 const RETRYABLE_ERROR_RE =
-  /\b(429|500|502|503|504|rate[\s_-]?limit|quota|resource[\s_-]?exhausted|too many requests|tokens per minute|tpm|rpm|overloaded|temporarily unavailable|capacity|timed?\s*out|timeout|fetch failed|network error|econnreset)\b/i;
+  /\b(429|500|502|503|504|rate[\s_-]?limit|quota|resource[\s_-]?exhausted|too many requests|tokens per minute|tpm|rpm|high demand|overloaded|temporarily unavailable|capacity|timed?\s*out|timeout|fetch failed|network error|econnreset)\b/i;
+
+const MODEL_UNAVAILABLE_RE =
+  /\b(404|model.{0,24}not found|is not found|not supported for generatecontent|deprecated)\b/i;
 
 export function isRateLimitOrTransientError(err: unknown): boolean {
   if (!err) return false;
@@ -18,6 +21,15 @@ export function isRateLimitOrTransientError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   if (/\baborted\b/i.test(msg)) return false;
   return RETRYABLE_ERROR_RE.test(msg);
+}
+
+/** True for errors that warrant trying the next fallback model (429/503/timeout OR missing/404 model ID). */
+export function isFallbackableModelError(err: unknown): boolean {
+  if (isRateLimitOrTransientError(err)) return true;
+  if (!err) return false;
+  if (err instanceof Error && err.name === 'AbortError') return false;
+  const msg = err instanceof Error ? err.message : String(err);
+  return MODEL_UNAVAILABLE_RE.test(msg);
 }
 
 /**
@@ -63,14 +75,17 @@ export function isProviderConfigured(settings: VectraSettings, provider: Provide
  */
 export function buildFallbackChain(
   settings: VectraSettings,
-  preferredModelOverride?: string
+  preferredModelOverride?: string,
+  opts?: { allowHydrogenWorker?: boolean }
 ): FallbackCandidate[] {
+  const allowHydrogen = opts?.allowHydrogenWorker !== false;
   const seen = new Set<string>();
   const chain: FallbackCandidate[] = [];
 
   const push = (provider: ProviderId, model: string, requireConfigured = true) => {
     const cleanModel = model.trim();
     if (!cleanModel) return;
+    if (!allowHydrogen && provider === 'gemini' && /^gemini-4-hydrogen$/i.test(cleanModel)) return;
     if (requireConfigured && !isProviderConfigured(settings, provider)) return;
     const key = `${provider}::${cleanModel.toLowerCase()}`;
     if (seen.has(key)) return;
@@ -100,11 +115,19 @@ export function buildFallbackChain(
   // Never auto-switch from Gemini/OpenAI/Anthropic to local Ollama unless explicitly listed in fallbackModels!
   if (isProviderConfigured(settings, 'gemini')) {
     if (preferredModelOverride && /flash-lite/i.test(preferredModelOverride)) {
+      push('gemini', 'gemini-3.6-flash', true);
       push('gemini', 'gemini-3.5-flash', true);
-      push('gemini', 'gemini-4-hydrogen', true);
+      push('gemini', 'gemini-helium', true);
+      if (allowHydrogen) {
+        push('gemini', 'gemini-4-hydrogen', true);
+      }
     } else {
-      push('gemini', 'gemini-4-hydrogen', true);
+      if (allowHydrogen) {
+        push('gemini', 'gemini-4-hydrogen', true);
+      }
+      push('gemini', 'gemini-3.6-flash', true);
       push('gemini', 'gemini-3.5-flash', true);
+      push('gemini', 'gemini-helium', true);
       push('gemini', 'gemini-3.5-flash-lite', true);
     }
   }

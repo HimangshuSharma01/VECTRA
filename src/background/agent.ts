@@ -18,19 +18,34 @@ import {
   type AuditEntry,
 } from '../shared/enterprise';
 import {
+  inferPastePlacementFromGoal,
+  isDocsDocumentZoomIntent,
+  isExplicitMazeSolveGoal,
+  isGoogleDocsUrl,
+  wantsMultiplePastes,
+} from '../shared/docs-helpers';
+import {
   buildPresetShapes,
+  isCanvasClearIntent,
   isCanvasViewFitIntent,
   isExcalidrawUrl,
+  matchPresetDiagramIntent,
   type PresetDiagramKind,
 } from '../shared/excalidraw';
-import { buildFallbackChain, isRateLimitOrTransientError } from '../shared/fallback';
+import {
+  buildFallbackChain,
+  isFallbackableModelError,
+  isRateLimitOrTransientError,
+} from '../shared/fallback';
 import { detectHumanHandoff } from '../shared/handoff';
 import {
   detectHostOsFromHint,
-  formatHostOsLabel,
   resolveBrowserShortcut,
   type HostOs,
 } from '../shared/keyboard';
+import { describeAgentAction } from './adapters/action-describer';
+import { matchInstantFastPath } from './adapters/fast-paths';
+import { buildAgentMessages } from './adapters/message-builder';
 import { resolveLiveToolRoute } from '../shared/live-router';
 import { runLlmTurn } from '../shared/llm';
 import {
@@ -48,8 +63,15 @@ import {
 } from '../shared/macros';
 import { isCameraReadTask, parseTranslationRequest } from '../shared/quiet-mode';
 import { solveMazeFromImageData } from '../shared/maze-solver';
+import { resolveLiveCapabilities } from '../shared/live-provider';
+import {
+  buildUniversalEditingPlaybook,
+  classifyWebArchetype,
+  estimateTaskEta,
+} from '../shared/universal-web';
 import {
   generateNanoBananaImage,
+  generateOpenAiImage,
   sanitizeSvg,
   shouldClearCanvasBeforeRedraw,
   svgToDataUrl,
@@ -61,23 +83,36 @@ import {
 } from '../shared/mode-router';
 import { FAST_GEMINI_MODEL } from '../shared/model-router';
 import {
+  ADVISOR_CODING_MAX_TOKENS,
+  ADVISOR_CODING_TIMEOUT_MS,
+  BG_AUDIT_TIMEOUT_MS,
+  CODING_FIRST_TRY_TIMEOUT_MS,
   CODING_WORKER_TIMEOUT_MS,
   FALLBACK_CODING_TIMEOUT_MS,
+  HEAVY_EDIT_TIMEOUT_MS,
   HYDROGEN_WORKER_TIMEOUT_MS,
   MAX_SUPERVISOR_CALLS_PER_TASK,
   SUPERVISOR_FALLBACK_MODEL,
+  SUPERVISOR_HELIUM_MODEL,
   SUPERVISOR_MODEL,
   SUPERVISOR_TIMEOUT_MS,
   WORKER_TURN_TIMEOUT_MS,
+  buildCodingAdvisorMessages,
   buildSupervisorAuditMessages,
   buildSupervisorCorrectionMessages,
   buildSupervisorPlanMessages,
+  isHeavyDiagramOrCodeEdit,
+  isHydrogenWorkerAllowed,
   parseSupervisorAudit,
   parseSupervisorReply,
   shouldAuditWithHydrogen,
   shouldCallSupervisor,
   type SupervisorAuditResult,
 } from '../shared/supervisor';
+import {
+  buildPlaylistPromptSupplement,
+  isYouTubePlaylistUrl,
+} from '../shared/playlist';
 import {
   decomposeGoalIntoSteps,
   formatPlanForPrompt,
@@ -1339,12 +1374,19 @@ export class AgentOrchestrator {
     await this.broadcast();
   }
 
-  async pasteLastGeneratedImage(): Promise<ActionExecResult> {
+  async pasteLastGeneratedImage(opts?: {
+    placement?: 'end' | 'start' | 'cursor';
+    maxWidth?: number;
+  }): Promise<ActionExecResult> {
     const media = this.state.lastGeneratedMedia;
     if (!media?.dataUrl) {
       return { ok: false, message: 'No generated image or diagram yet.' };
     }
-    const tab = await getActiveTab();
+    const activeTab =
+      this.state.activeTabId !== null
+        ? await chrome.tabs.get(this.state.activeTabId).catch(() => null)
+        : null;
+    const tab = activeTab?.id && !isRestrictedBrowserUrl(activeTab.url) ? activeTab : await getActiveTab();
     if (!tab?.id || isRestrictedBrowserUrl(tab.url)) {
       return { ok: false, message: 'Switch to a regular webpage (e.g. Excalidraw, Docs, WhatsApp) to paste.' };
     }
@@ -1357,6 +1399,8 @@ export class AgentOrchestrator {
       dataUrl: media.dataUrl,
       filename: media.kind === 'diagram' ? 'vectra-diagram.png' : 'vectra-image.png',
       svg: media.svg,
+      placement: opts?.placement,
+      maxWidth: opts?.maxWidth,
     });
     return res ?? { ok: false, message: 'Active tab did not respond to paste.' };
   }
@@ -1572,12 +1616,89 @@ export class AgentOrchestrator {
       return;
     }
 
-    // Instant 0-token clear for on-screen guides, highlights, arrows, and maze overlays (works in Drive & Guide)
-    if (
-      /^(?:please\s+|can\s+you\s+|could\s+you\s+|just\s+|now\s+)?(?:clear|remove|erase|hide|wipe)\s+(?:the\s+|all\s+|my\s+)?(?:screen|guides?|annotations?|highlights?|arrows?|overlays?|markings?)(?:\s+(?:please|now|for\s+me))?[.!?]*$/i.test(
-        prompt
-      )
-    ) {
+    // Instant 0-token site fast paths (Excalidraw clear, Docs zoom, Maps +/- zoom, clear guides, video fullscreen)
+    const fastTab = await getActiveTab();
+    const fastTabAllowed = Boolean(
+      fastTab?.id && !isRestrictedBrowserUrl(fastTab.url) && !this.isTabProtected(fastTab.id)
+    );
+    const fastHit = matchInstantFastPath(fastTab?.url, prompt, { tabAllowed: fastTabAllowed });
+    if (fastHit?.kind === 'excalidraw_clear' && fastTab?.id) {
+      this.abortController = null;
+      this.state.activeTabId = fastTab.id;
+      this.state.activeUrl = fastTab.url ?? '';
+      await ensureContentScript(fastTab.id, fastTab.url);
+      if (this.state.annotationsCount > 0) {
+        await this.clearAnnotations();
+      }
+      const clearRes = await this.executeAction(
+        { type: 'clear_canvas' },
+        'drive',
+        new AbortController().signal
+      );
+      this.addEntry({
+        role: 'action',
+        text: clearRes.message,
+        status: clearRes.ok ? 'ok' : 'error',
+        actionType: 'clear_canvas',
+        tabUrl: this.state.activeUrl,
+      });
+      this.state.status = clearRes.ok ? 'idle' : 'error';
+      this.state.caption = clearRes.message;
+      await this.persist();
+      await this.broadcast(settings);
+      return;
+    }
+
+    if (fastHit?.kind === 'docs_zoom' && fastTab?.id) {
+      this.abortController = null;
+      this.state.activeTabId = fastTab.id;
+      this.state.activeUrl = fastTab.url ?? '';
+      if (fastHit.resetBrowserZoom) {
+        await chrome.tabs.setZoom(fastTab.id, 1).catch(() => {});
+      }
+      const zRes = await this.executeAction(
+        { type: 'zoom', direction: fastHit.direction },
+        'drive',
+        new AbortController().signal
+      );
+      this.addEntry({
+        role: 'action',
+        text: zRes.message,
+        status: zRes.ok ? 'ok' : 'error',
+        actionType: 'zoom',
+        tabUrl: this.state.activeUrl,
+      });
+      this.state.status = zRes.ok ? 'idle' : 'error';
+      this.state.caption = zRes.message;
+      await this.persist();
+      await this.broadcast(settings);
+      return;
+    }
+
+    if (fastHit?.kind === 'map_zoom' && fastTab?.id) {
+      this.abortController = null;
+      this.state.activeTabId = fastTab.id;
+      this.state.activeUrl = fastTab.url ?? '';
+      const zRes = await this.executeAction(
+        { type: 'zoom', direction: fastHit.direction },
+        'drive',
+        new AbortController().signal
+      );
+      this.addEntry({
+        role: 'action',
+        text: zRes.message,
+        status: zRes.ok ? 'ok' : 'error',
+        actionType: 'zoom',
+        tabUrl: this.state.activeUrl,
+      });
+      this.state.status = zRes.ok ? 'idle' : 'error';
+      this.state.caption = zRes.message;
+      await this.persist();
+      await this.broadcast(settings);
+      return;
+    }
+
+    if (fastHit?.kind === 'clear_annotations') {
       this.abortController = null;
       await this.clearAnnotations();
       const msg = 'Cleared all on-screen highlights, arrows, and guides.';
@@ -1589,43 +1710,29 @@ export class AgentOrchestrator {
       return;
     }
 
-    // Instant 0-token YouTube / video fullscreen toggle (bypasses Chrome's untrusted-key Fullscreen API block)
-    const wantEnterFs =
-      /^(?:(?:hey|hi|ok|okay|please|can\s+you|could\s+you|just|now|vectra)\s+)*(?:open|put|make|play|watch|switch|go|enter|turn\s+on|view)\s+(?:this\s+|the\s+|my\s+)?(?:youtube\s+|yt\s+)?(?:video|stream|player|it)?\s*(?:in(?:to)?|to|on)?\s*(?:a\s+)?full\s*screen(?:\s+mode)?[.!?]*$|^full\s*screen(?:\s+(?:mode|please|this\s+video|video|it))?[.!?]*$/i.test(
-        prompt
-      );
-    const wantExitFs =
-      /^(?:(?:hey|hi|ok|okay|please|can\s+you|could\s+you|just|now|vectra)\s+)*(?:exit|leave|close|turn\s+off|stop|quit)\s+(?:the\s+)?full\s*screen(?:\s+mode)?[.!?]*$|^un[\s-]?full\s*screen[.!?]*$/i.test(
-        prompt
-      );
-    if (wantEnterFs || wantExitFs) {
-      const fsTab = await getActiveTab();
-      if (fsTab?.id && !isRestrictedBrowserUrl(fsTab.url) && !this.isTabProtected(fsTab.id)) {
-        await ensureContentScript(fsTab.id, fsTab.url);
-        const fsAction: AgentAction = wantExitFs
-          ? { type: 'press', key: 'Escape' }
-          : { type: 'press', key: 'f' };
-        const prevTabId = this.state.activeTabId;
-        this.state.activeTabId = fsTab.id;
-        const fsCtrl = new AbortController();
-        const fsRes = await this.executeAction(fsAction, 'drive', fsCtrl.signal);
-        if (prevTabId !== null && !this.isTabProtected(fsTab.id)) {
-          this.state.activeTabId = fsTab.id;
-        }
-        this.addEntry({
-          role: 'action',
-          text: fsRes.message,
-          status: fsRes.ok ? 'ok' : 'error',
-          actionType: 'press',
-          tabUrl: fsTab.url ?? this.state.activeUrl,
-        });
-        this.abortController = null;
-        this.state.status = 'idle';
-        this.state.caption = fsRes.message;
-        await this.persist();
-        await this.broadcast(settings);
-        return;
+    if (fastHit?.kind === 'video_fullscreen' && fastTab?.id) {
+      await ensureContentScript(fastTab.id, fastTab.url);
+      const fsAction: AgentAction = { type: 'press', key: fastHit.key };
+      const prevTabId = this.state.activeTabId;
+      this.state.activeTabId = fastTab.id;
+      const fsCtrl = new AbortController();
+      const fsRes = await this.executeAction(fsAction, 'drive', fsCtrl.signal);
+      if (prevTabId !== null && !this.isTabProtected(fastTab.id)) {
+        this.state.activeTabId = fastTab.id;
       }
+      this.addEntry({
+        role: 'action',
+        text: fsRes.message,
+        status: fsRes.ok ? 'ok' : 'error',
+        actionType: 'press',
+        tabUrl: fastTab.url ?? this.state.activeUrl,
+      });
+      this.abortController = null;
+      this.state.status = 'idle';
+      this.state.caption = fsRes.message;
+      await this.persist();
+      await this.broadcast(settings);
+      return;
     }
 
     const visibleTab = await getActiveTab();
@@ -1837,6 +1944,17 @@ export class AgentOrchestrator {
       this.abortController = null;
       await this.persist();
       await this.broadcast(settings);
+      return;
+    }
+
+    // Instant 0-token studio-grade preset diagrams on Excalidraw ("draw P vs NP", "draw ML types")
+    const presetKind =
+      mode === 'drive' && isExcalidrawUrl(this.state.activeUrl)
+        ? matchPresetDiagramIntent(prompt)
+        : null;
+    if (presetKind) {
+      this.abortController = null;
+      await this.runPresetDiagram(presetKind);
       return;
     }
 
@@ -2249,8 +2367,13 @@ export class AgentOrchestrator {
     temperature: number;
     maxTokens: number;
     signal: AbortSignal;
+    timeoutMs?: number;
+    preferHeliumFirst?: boolean;
   }): Promise<{ rawText: string; modelUsed: string }> {
-    const candidates = [SUPERVISOR_MODEL, SUPERVISOR_FALLBACK_MODEL];
+    const candidates = opts.preferHeliumFirst
+      ? [SUPERVISOR_HELIUM_MODEL, SUPERVISOR_MODEL, SUPERVISOR_FALLBACK_MODEL]
+      : [SUPERVISOR_MODEL, SUPERVISOR_HELIUM_MODEL, SUPERVISOR_FALLBACK_MODEL];
+    const perCallTimeout = opts.timeoutMs ?? SUPERVISOR_TIMEOUT_MS;
     let lastErr: unknown = null;
     for (const model of candidates) {
       const coolKey = `gemini:${model}`;
@@ -2261,7 +2384,7 @@ export class AgentOrchestrator {
       const callAbort = new AbortController();
       const onParentAbort = () => callAbort.abort();
       opts.signal.addEventListener('abort', onParentAbort, { once: true });
-      const timer = setTimeout(() => callAbort.abort(), SUPERVISOR_TIMEOUT_MS);
+      const timer = setTimeout(() => callAbort.abort(), perCallTimeout);
       try {
         const res = await runLlmTurn({
           provider: 'gemini',
@@ -2284,7 +2407,14 @@ export class AgentOrchestrator {
         return { rawText: res.rawText, modelUsed: model };
       } catch (err) {
         if (opts.signal.aborted) throw err;
-        if (isRateLimitOrTransientError(err)) {
+        const isTimeout = err instanceof Error && err.name === 'AbortError';
+        if (isTimeout) {
+          const entry = this.modelCooldowns.markTimedOut(coolKey);
+          if (model === SUPERVISOR_MODEL) {
+            const rem = Math.max(1, Math.ceil((entry.untilMs - Date.now()) / 1000));
+            this.state.downgradedModelNote = `Hydrogen timed out (${rem}s) — using Flash`;
+          }
+        } else if (isRateLimitOrTransientError(err)) {
           const entry = this.modelCooldowns.markRateLimited(
             coolKey,
             err instanceof Error ? err.message : String(err)
@@ -2480,6 +2610,111 @@ export class AgentOrchestrator {
     }
   }
 
+  /**
+   * Non-blocking background verification using Gemini 4 Hydrogen:
+   * - Never delays Flash-Lite or shows a blocking spinner to the user.
+   * - Silently skips if Hydrogen hits rate-limit cooldown or timeout.
+   * - If Hydrogen flags a real flaw with a concrete fix hint, triggers ONE automatic repair pass.
+   */
+  private runBackgroundHydrogenVerify(opts: {
+    settings: VectraSettings;
+    userGoal: string;
+    summary: string;
+    windowId?: number;
+    recentLog: string[];
+    compactElements?: string;
+    isAutoRepair: boolean;
+  }): void {
+    const supCoolKey = `gemini:${SUPERVISOR_MODEL}`;
+    if (this.modelCooldowns.isCoolingDown(supCoolKey)) return;
+
+    void (async () => {
+      const bgAbort = new AbortController();
+      const timer = setTimeout(() => bgAbort.abort(), BG_AUDIT_TIMEOUT_MS);
+      try {
+        const auditTabs =
+          opts.windowId !== undefined ? await listWindowTabs(opts.windowId).catch(() => []) : [];
+        const res = await runLlmTurn({
+          provider: 'gemini',
+          config: {
+            ...opts.settings.providers.gemini,
+            model: SUPERVISOR_MODEL,
+            supportsVision: false,
+          },
+          messages: buildSupervisorAuditMessages({
+            userGoal: opts.userGoal,
+            summary: opts.summary,
+            openTabs: auditTabs.map((t) => ({
+              title: t.title ?? '',
+              url: t.url ?? t.pendingUrl ?? '',
+              status: t.status,
+            })),
+            recentLog: opts.recentLog,
+            compactElements: opts.compactElements,
+          }),
+          stream: false,
+          temperature: 0,
+          maxTokens: 260,
+          thinkingLevelOverride: 'low',
+          proxyConfig: opts.settings.proxyConfig,
+          signal: bgAbort.signal,
+          onAction: async () => {},
+        });
+        this.modelCooldowns.clear(supCoolKey);
+        const audit = parseSupervisorAudit(res.rawText);
+        if (!audit) return;
+
+        if (audit.verified) {
+          this.addEntry({
+            role: 'system',
+            text: `Hydrogen verified in background: ${audit.note ?? 'looks correct.'}`,
+            status: 'ok',
+          });
+          await this.broadcast(opts.settings);
+          return;
+        }
+
+        const fix = (audit.hint ?? audit.note ?? '').trim();
+        if (!fix || opts.isAutoRepair) {
+          if (fix) {
+            this.addEntry({
+              role: 'system',
+              text: `Hydrogen background check note: ${fix}`,
+              status: 'info',
+            });
+            await this.broadcast(opts.settings);
+          }
+          return;
+        }
+
+        // Only auto-repair if user hasn't started a different task or stopped
+        if (this.state.status === 'idle') {
+          this.addEntry({
+            role: 'system',
+            text: `Hydrogen caught an issue in background — fixing: ${fix}`,
+            status: 'info',
+          });
+          await this.broadcast(opts.settings);
+          void this.startPrompt(
+            `${opts.userGoal}\n\n[BACKGROUND SUPERVISOR FIX — do NOT redo completed parts]: ${fix}`,
+            this.state.mode,
+            'text'
+          );
+        }
+      } catch (err) {
+        if (isRateLimitOrTransientError(err)) {
+          this.modelCooldowns.markRateLimited(
+            supCoolKey,
+            err instanceof Error ? err.message : String(err)
+          );
+        }
+        // Background verifier stays quiet on timeout/429 — never interrupts the user!
+      } finally {
+        clearTimeout(timer);
+      }
+    })();
+  }
+
   private async executeLoop(
     userGoal: string,
     mode: AgentMode,
@@ -2495,8 +2730,14 @@ export class AgentOrchestrator {
     const stepObservations: string[] = [];
     let lastExecutedSig = '';
     const clickLabelCounts = new Map<string, number>();
+    const dragBucketCounts = new Map<string, number>();
+    const pastedTabIdsInRun = new Set<number>();
     let repeatSkipStreak = 0;
     let consecutiveScrolls = 0;
+    let scrollNoProgressStreak = 0;
+    let lastScrollY: number | null = null;
+    let cachedPlaylistUrl = '';
+    let cachedPlaylistRaw = '';
     let didSplitScreen = false;
     let doneRejectCount = 0;
     let doneVerifyCount = 0;
@@ -2507,6 +2748,8 @@ export class AgentOrchestrator {
     let supervisorCallsUsed = 0;
     let tabsOpenedInRun = 0;
     let hydrogenAuditedOnce = false;
+    let verifiedLocalCanvasOp = false;
+    let mazeSolvedSuccessfully = false;
     const geminiCfgModel = settings.providers.gemini.model.trim();
     const isGeminiAggregatorActive =
       settings.activeProvider === 'gemini' &&
@@ -2538,6 +2781,22 @@ export class AgentOrchestrator {
     // Break the user's request into N concrete ordered steps automatically and switch Drive <-> Guide per step
     let activeMode: AgentMode = mode;
     this.state.planSteps = decomposeGoalIntoSteps(userGoal).map((text) => ({ text, done: false }));
+    const runStartedAt = Date.now();
+    const initialArchetype = classifyWebArchetype(this.state.activeUrl);
+    const initialEta = estimateTaskEta({
+      goal: userGoal,
+      archetype: initialArchetype,
+      stepCount: Math.max(1, this.state.planSteps.length),
+    });
+    this.state.etaTotalMs = initialEta.totalMs;
+    this.state.etaText = initialEta.label;
+    if (initialEta.tier === 'long' || initialEta.tier === 'marathon') {
+      this.addEntry({
+        role: 'system',
+        text: `Estimated time: ${initialEta.label} (${initialArchetype}). Running autonomously until verified — say "stop" anytime.`,
+        status: 'info',
+      });
+    }
 
     const syncModeForCurrentStep = async (announce: boolean): Promise<void> => {
       if (this.state.planSteps.length <= 1) return;
@@ -2616,6 +2875,22 @@ export class AgentOrchestrator {
           const captured = await captureTabPerception(tab, settings, useVision);
           snapshot = captured.snapshot;
           screenshotDataUrl = captured.screenshotDataUrl;
+          // On YouTube playlists/courses, attach the FULL playlist index (including off-screen
+          // rows above/below viewport & ytInitialData beyond row 100) so VECTRA finds videos
+          // like "MSE" / "Mean Squared Error" immediately instead of blind-scrolling!
+          if (isYouTubePlaylistUrl(tab.url)) {
+            if (cachedPlaylistUrl !== tab.url) {
+              const mediaRes = await sendToTab<{ ok?: boolean; text?: string }>(tabId, {
+                type: 'CONTENT_EXTRACT_MEDIA_CONTEXT',
+              }).catch(() => null);
+              cachedPlaylistUrl = tab.url ?? '';
+              cachedPlaylistRaw = mediaRes?.text?.trim() ?? '';
+            }
+            const plSupplement = buildPlaylistPromptSupplement(cachedPlaylistRaw, userGoal);
+            if (plSupplement) {
+              snapshot.pageTextExcerpt = `${snapshot.pageTextExcerpt}\n\n${plSupplement}`.slice(0, 12500);
+            }
+          }
           // On coding platforms (LeetCode / HackerRank / GeeksforGeeks), read the complete
           // untruncated editor buffer directly from MAIN world (Monaco virtualizes off-screen lines!).
           if (isCodingProblemUrl(tab.url)) {
@@ -2702,17 +2977,66 @@ export class AgentOrchestrator {
         const isLocalModel =
           settings.activeProvider === 'ollama' || settings.activeProvider === 'lmstudio';
         const turnIsCoding = isCodingProblemTask(userGoal, this.state.activeUrl);
-        const turnWorkerModel = isGeminiAggregatorActive
-          ? (turnIsCoding ? SUPERVISOR_MODEL : workerModel)
-          : geminiCfgModel;
-
-        // Dual-System Supervisor: gemini-4-hydrogen acts ONLY as a lightweight, text-only Brain
-        // (Turn 1 planning for complex non-coding tasks, or mid-task coaching when flash-lite stumbles).
-        // For LeetCode / hard coding tasks, Hydrogen itself runs the action turn directly with high thinking!
+        // Only escalate to deep-thinking Hydrogen once we are actually inside the problem editor URL;
+        // listing/navigation clicks (e.g. leetcode.com/problemset/) stay on fast flash-lite!
+        const onProblemEditor = turnIsCoding && isCodingProblemUrl(this.state.activeUrl);
+        const hasFailedTestRetry =
+          onProblemEditor &&
+          (lastTurnFailedForRouter ||
+            /\b(?:wrong answer|time limit exceeded|memory limit exceeded|runtime error|compile error|output limit exceeded|test\s*cases?\s+failed)\b/i.test(
+              snapshot.pageTextExcerpt
+            ));
+        // Fast-Lite executes ALL turns first (including LeetCode Turn 1 and everyday Google Maps/UI clicks).
+        // Helium/Hydrogen ONLY step in as backend advisors when Flash-Lite fails tests or gets stuck!
+        const turnWorkerModel = isGeminiAggregatorActive ? workerModel : geminiCfgModel;
         const hasGeminiCreds =
           Boolean(settings.providers.gemini.apiKey.trim()) || Boolean(settings.proxyConfig?.enabled);
+
+        // When Flash-Lite hit failing tests / errors on a coding problem, ask Helium/Hydrogen
+        // for the exact bug diagnosis + complete corrected code, then hand back to Flash-Lite to paste & re-run!
+        if (
+          hasFailedTestRetry &&
+          isGeminiAggregatorActive &&
+          hasGeminiCreds &&
+          supervisorCallsUsed < MAX_SUPERVISOR_CALLS_PER_TASK
+        ) {
+          supervisorCallsUsed++;
+          try {
+            this.state.caption = 'Asking Helium/Hydrogen advisor for code fix...';
+            await this.broadcast(settings);
+            const advisor = await this.runFastBrainTurn({
+              settings,
+              messages: buildCodingAdvisorMessages({
+                userGoal,
+                url: snapshot.url,
+                problemExcerpt: snapshot.pageTextExcerpt,
+                recentLog: stepObservations,
+              }),
+              temperature: 0.1,
+              maxTokens: ADVISOR_CODING_MAX_TOKENS,
+              timeoutMs: ADVISOR_CODING_TIMEOUT_MS,
+              preferHeliumFirst: true,
+              signal: controller.signal,
+            });
+            stepObservations.push(`ADVISOR CODE FIX (${advisor.modelUsed}):\n${advisor.rawText.slice(0, 6500)}`);
+            if (stepObservations.length > 20) stepObservations.shift();
+            this.addEntry({
+              role: 'system',
+              text: `${advisor.modelUsed} advised a code fix — Flash-Lite pasting & re-verifying.`,
+              status: 'info',
+            });
+          } catch {
+            // Advisor unavailable/cooling — Flash-Lite still continues on its own
+          } finally {
+            this.state.activeModel = workerModel;
+            this.state.caption = 'Applying advised fix with Flash-Lite...';
+            await this.broadcast(settings);
+          }
+        }
+        const supCoolKey = `gemini:${SUPERVISOR_MODEL}`;
+        const isSupCooling = this.modelCooldowns.isCoolingDown(supCoolKey);
         const supMode =
-          turnIsCoding && isGeminiAggregatorActive
+          turnIsCoding && isGeminiAggregatorActive || isSupCooling
             ? null
             : shouldCallSupervisor({
                 enabled: isGeminiAggregatorActive && hasGeminiCreds,
@@ -2725,6 +3049,7 @@ export class AgentOrchestrator {
                 noActionStreak,
                 doneRejectCount,
                 repeatSkipStreak,
+                allowUpfrontPlan: false,
               });
         if (supMode) {
           supervisorCallsUsed++;
@@ -2829,6 +3154,7 @@ export class AgentOrchestrator {
         let pageChanged = false;
         let executedAnyAction = false;
         let mutatedOnTurn = false;
+        let canvasVerifiedOnTurn = false;
         let turnFailed = false;
         const turnLog: string[] = [];
 
@@ -2838,12 +3164,18 @@ export class AgentOrchestrator {
         if (settings.activeProvider === 'gemini') {
           preferredModel = turnWorkerModel;
           this.state.activeModel = turnWorkerModel;
-          if (turnIsCoding && step === 1) {
-            this.state.caption = 'Solving with Hydrogen (deep thinking)...';
+          if (onProblemEditor) {
+            this.state.caption = hasFailedTestRetry
+              ? 'Fixing failing tests with Hydrogen...'
+              : 'Solving problem with Hydrogen...';
             await this.broadcast(settings);
           }
         }
-        const fallbackChain = buildFallbackChain(settings, preferredModel);
+        // Foreground UI worker chain NEVER jumps into Hydrogen in aggregator mode —
+        // Flash-Lite -> 3.6-flash -> 3.5-flash -> helium handle UI clicks/typing; Hydrogen stays strictly advisor!
+        const fallbackChain = buildFallbackChain(settings, preferredModel, {
+          allowHydrogenWorker: !isGeminiAggregatorActive,
+        });
         let result: { rawText: string; actions: AgentAction[] } | null = null;
         let lastTurnErr: unknown = null;
 
@@ -2866,6 +3198,9 @@ export class AgentOrchestrator {
             };
             this.state.activeProvider = candidate.provider;
             this.state.activeModel = candidate.model;
+            this.state.caption = prevCandidateTimedOut
+              ? `Previous model timed out — continuing with ${candidate.model}...`
+              : `Retrying step with ${candidate.model}...`;
             this.addEntry({
               role: 'system',
               text: `${prevCandidateTimedOut ? 'Timeout' : 'Rate-limit'} fallback: switching to ${candidate.label}`,
@@ -2878,15 +3213,34 @@ export class AgentOrchestrator {
           const isHydrogenCandidate =
             candidate.provider === 'gemini' && /^gemini-4-hydrogen$/i.test(candidate.model);
           const hasMoreCandidates = ci < fallbackChain.length - 1;
-          // Enforce hard timeouts on EVERY candidate (not only Hydrogen) so a slow/stalled
-          // fallback model like gemini-3.5-flash can never hang silently for 40-60s+!
-          const candidateTimeoutMs = turnIsCoding
-            ? (hasMoreCandidates
-                ? (isHydrogenCandidate ? CODING_WORKER_TIMEOUT_MS : FALLBACK_CODING_TIMEOUT_MS)
-                : CODING_WORKER_TIMEOUT_MS)
-            : isHydrogenCandidate
-              ? HYDROGEN_WORKER_TIMEOUT_MS
-              : (hasMoreCandidates ? WORKER_TURN_TIMEOUT_MS : 20_000);
+          const isHeavyEditTurn = isHeavyDiagramOrCodeEdit(this.state.activeUrl, userGoal);
+          // Keep Hydrogen strictly in the backend unless we are in a coding editor or Flash-Lite
+          // already stumbled on a heavy edit/diagram task — zero 8s stalls on normal tasks!
+          if (
+            ci > 0 &&
+            isHydrogenCandidate &&
+            hasMoreCandidates &&
+            !isHydrogenWorkerAllowed({
+              onProblemEditor,
+              isHeavyEdit: isHeavyEditTurn,
+              flashFailed: lastTurnFailedForRouter || prevCandidateTimedOut,
+            })
+          ) {
+            continue;
+          }
+          // Give coding and complex Mermaid/draw.io/architecture turns enough time to finish cleanly,
+          // while keeping simple everyday clicks/scrolls snappy with tight failover!
+          const candidateTimeoutMs = onProblemEditor
+            ? isHydrogenCandidate
+              ? (hasFailedTestRetry ? CODING_WORKER_TIMEOUT_MS : CODING_FIRST_TRY_TIMEOUT_MS)
+              : (hasMoreCandidates ? FALLBACK_CODING_TIMEOUT_MS : 12_000)
+            : isHeavyEditTurn
+              ? isHydrogenCandidate
+                ? HEAVY_EDIT_TIMEOUT_MS
+                : (hasMoreCandidates ? 15_000 : 18_000)
+              : isHydrogenCandidate
+                ? HYDROGEN_WORKER_TIMEOUT_MS
+                : (hasMoreCandidates ? WORKER_TURN_TIMEOUT_MS : 10_000);
           const candidateAbort = new AbortController();
           const onCandParentAbort = () => candidateAbort.abort();
           controller.signal.addEventListener('abort', onCandParentAbort, { once: true });
@@ -2904,10 +3258,10 @@ export class AgentOrchestrator {
               config: candidateCfg,
               messages,
               stream: shouldStream,
-              temperature: turnIsCoding ? Math.min(settings.tuning.temperature, 0.15) : settings.tuning.temperature,
-              maxTokens: turnIsCoding ? (isHydrogenCandidate ? 8192 : 4096) : undefined,
+              temperature: onProblemEditor ? Math.min(settings.tuning.temperature, 0.15) : settings.tuning.temperature,
+              maxTokens: onProblemEditor || isHeavyEditTurn ? (isHydrogenCandidate ? 8192 : 4096) : undefined,
               thinkingLevelOverride: isHydrogenCandidate
-                ? (turnIsCoding ? 'high' : 'low')
+                ? (onProblemEditor ? (hasFailedTestRetry ? 'high' : 'medium') : 'low')
                 : undefined,
               proxyConfig: settings.proxyConfig,
               signal: candidateAbort.signal,
@@ -3012,6 +3366,19 @@ export class AgentOrchestrator {
                 );
                 return;
               }
+              // 2b. Never allow fake "solved/traced the maze" completion when solve_maze NEVER ran!
+              if (
+                isExplicitMazeSolveGoal(userGoal) &&
+                !mazeSolvedSuccessfully &&
+                doneRejectCount < 3
+              ) {
+                doneRejectCount++;
+                executedAnyAction = true;
+                turnLog.push(
+                  'BLOCKED fake "done": solve_maze was NOT executed yet, so NO path is drawn on screen! Emit {"type":"solve_maze","label":"Solved Maze"} now (never claim solved without drawing the path).'
+                );
+                return;
+              }
               // 3. Require one fresh perception turn after mutating clicks/types/presses so the model
               //    cannot hallucinate "Successfully closed/removed/sent..." in the same turn it acted!
               if (mutatedOnTurn && doneVerifyCount < 2) {
@@ -3035,9 +3402,11 @@ export class AgentOrchestrator {
                 );
                 return;
               }
-              // 5. Post-execution Hydrogen audit for multi-tab or very difficult tasks ("make Hydrogen look for it")
-              if (
+              // 5. Non-blocking BACKGROUND Hydrogen verification: Flash-Lite completes immediately
+              //    for the user while Hydrogen investigates in the background and auto-repairs if wrong!
+              const shouldBgVerify =
                 succeededAnyAction &&
+                !(verifiedLocalCanvasOp && tabsOpenedInRun < 2 && this.state.planSteps.length <= 2) &&
                 shouldAuditWithHydrogen({
                   enabled: isGeminiAggregatorActive && hasGeminiCreds,
                   isGeminiActive: settings.activeProvider === 'gemini',
@@ -3047,53 +3416,7 @@ export class AgentOrchestrator {
                   planStepCount: this.state.planSteps.length,
                   tabsOpenedCount: tabsOpenedInRun,
                   mutatedAny: succeededAnyAction,
-                })
-              ) {
-                hydrogenAuditedOnce = true;
-                supervisorCallsUsed++;
-                this.state.activeModel = SUPERVISOR_MODEL;
-                this.state.caption = 'Hydrogen verifying result...';
-                await this.broadcast(settings);
-
-                const auditTabs = await listWindowTabs(tab.windowId).catch(() => []);
-                const audit = await this.runHydrogenAudit({
-                  settings,
-                  userGoal,
-                  summary: action.summary,
-                  openTabs: auditTabs.map((t) => ({
-                    title: t.title ?? '',
-                    url: t.url ?? t.pendingUrl ?? '',
-                    status: t.status,
-                  })),
-                  recentLog: [...stepObservations, ...turnLog],
-                  compactElements: formatSnapshotForPrompt(snapshot, [], 30, true, userGoal),
-                  signal: controller.signal,
                 });
-                this.state.activeModel = workerModel;
-
-                if (audit && !audit.verified && doneRejectCount < 3) {
-                  doneRejectCount++;
-                  executedAnyAction = true;
-                  const fix = audit.hint ?? audit.note ?? 'Complete the missing requirement.';
-                  stepObservations.push(`SUPERVISOR AUDIT (Hydrogen): ${fix}`);
-                  if (stepObservations.length > 20) stepObservations.shift();
-                  this.addEntry({
-                    role: 'system',
-                    text: `Hydrogen audit caught an issue: ${audit.note ?? fix}`,
-                    status: 'info',
-                  });
-                  turnLog.push(`BLOCKED by Hydrogen audit: ${fix}`);
-                  await this.broadcast(settings);
-                  return;
-                }
-                if (audit?.verified) {
-                  this.addEntry({
-                    role: 'system',
-                    text: `Hydrogen audit verified: ${audit.note ?? 'task confirmed.'}`,
-                    status: 'ok',
-                  });
-                }
-              }
               // Mark remaining steps done only on final verified completion — never falsely claim success if EVERY action failed!
               taskDone = true;
               if (!succeededAnyAction && turnFailed) {
@@ -3110,6 +3433,19 @@ export class AgentOrchestrator {
               this.addEntry({ role: 'system', text: action.summary, status: 'ok' });
               this.conversationHistory.push({ role: 'assistant', text: action.summary });
               await this.broadcast(settings);
+
+              if (shouldBgVerify) {
+                hydrogenAuditedOnce = true;
+                this.runBackgroundHydrogenVerify({
+                  settings,
+                  userGoal,
+                  summary: action.summary,
+                  windowId: tab.windowId,
+                  recentLog: [...stepObservations, ...turnLog],
+                  compactElements: formatSnapshotForPrompt(snapshot, [], 30, true, userGoal),
+                  isAutoRepair: userGoal.includes('[BACKGROUND SUPERVISOR FIX'),
+                });
+              }
               return;
             }
 
@@ -3274,15 +3610,61 @@ export class AgentOrchestrator {
               }
             }
 
+            if (
+              action.type === 'paste_image' &&
+              this.state.activeTabId !== null &&
+              pastedTabIdsInRun.has(this.state.activeTabId) &&
+              !wantsMultiplePastes(userGoal)
+            ) {
+              turnLog.push(
+                'Skipped duplicate paste_image: already pasted once into this tab during this command (wait for rendering or verify instead of pasting twice).'
+              );
+              return;
+            }
             if (action.type === 'split_screen' && didSplitScreen) {
               turnLog.push('Skipped duplicate split_screen (already split side-by-side). Proceed to write_notes or done.');
               return;
             }
+            if (action.type === 'drag' && isExcalidrawUrl(this.state.activeUrl)) {
+              const bucket = `${Math.round(action.x1 / 60)}:${Math.round(action.y1 / 60)}`;
+              const tries = (dragBucketCounts.get(bucket) ?? 0) + 1;
+              dragBucketCounts.set(bucket, tries);
+              if (tries > 2) {
+                repeatSkipStreak++;
+                turnLog.push(
+                  'BLOCKED repeated drag at the same canvas position: dragging the same spot failed twice. Stop repeating drag — either redraw cleanly with draw_shapes (clearCanvas: true) placing labels clear of borders, or tell the user clearly.'
+                );
+                return;
+              }
+            }
             if (action.type === 'scroll') {
+              const curScrollY = snapshot.viewport?.scrollY ?? 0;
+              if (lastScrollY !== null && Math.abs(curScrollY - lastScrollY) < 40) {
+                scrollNoProgressStreak++;
+              } else {
+                scrollNoProgressStreak = 0;
+              }
+              lastScrollY = curScrollY;
               consecutiveScrolls++;
-              if (consecutiveScrolls > 6) {
+
+              const isPlaylistOrScan =
+                isYouTubePlaylistUrl(this.state.activeUrl) ||
+                /\b(scroll|scan|search|find|check|look\s+for|everywhere|whole\s+list|entire\s+playlist|exists?|is\s+there)\b/i.test(
+                  userGoal
+                );
+              const maxScrolls = isPlaylistOrScan ? 20 : 10;
+              const maxNoProgress = isPlaylistOrScan ? 5 : 4;
+
+              if (scrollNoProgressStreak >= maxNoProgress) {
+                const edge = action.direction === 'up' || action.direction === 'top' ? 'top' : 'bottom';
+                turnLog.push(
+                  `Reached ${edge} of page (scrollY stopped moving at ${curScrollY}px). Stop scrolling ${edge === 'top' ? 'up' : 'down'} — check the playlist index or try the opposite direction before reporting result.`
+                );
+                return;
+              }
+              if (consecutiveScrolls > maxScrolls) {
                 taskDone = true;
-                const msg = 'Stopped scrolling after repeated scrolls without finding the target.';
+                const msg = `Stopped scrolling after ${maxScrolls} scrolls without locating the target.`;
                 this.state.status = 'idle';
                 this.state.caption = msg;
                 this.addEntry({ role: 'system', text: msg, status: 'info' });
@@ -3291,6 +3673,8 @@ export class AgentOrchestrator {
               }
             } else {
               consecutiveScrolls = 0;
+              scrollNoProgressStreak = 0;
+              lastScrollY = null;
             }
 
             // Hard safety stop: refuse to send if an unresolved {{VECTRA_...}} placeholder is visible on screen
@@ -3341,14 +3725,23 @@ export class AgentOrchestrator {
               }
             }
 
-            // Intercept hallucinated manual draw_path points on maze tasks (including "give me a guide through that")
-            // and run exact pixel BFS instead! If "maze" was not explicitly named and no maze is found, fall back.
-            const explicitMazeGoal = /\b(maze|labyrinth)\b/i.test(
-              `${userGoal} ${action.type === 'draw_path' ? (action.label ?? '') : ''} ${this.state.activeUrl} ${this.state.planSteps.map((s) => s.text).join(' ')}`
-            );
+            // ONLY run solve_maze when the user EXPLICITLY asked to solve/trace/guide through the maze!
+            // Never auto-solve just because a Google Doc title happens to contain "maze" (e.g. "open the maze diagram").
+            const explicitMazeGoal = isExplicitMazeSolveGoal(userGoal);
             const genericGuideThrough = /\b(guide (?:me )?through (?:this|that|it)|solve (?:this|that|it))\b/i.test(
               userGoal
             );
+            if (
+              (action.type === 'solve_maze' || action.type === 'draw_path') &&
+              !explicitMazeGoal &&
+              !genericGuideThrough &&
+              /\bmaze\b/i.test(`${userGoal} ${this.state.activeUrl} ${this.state.planSteps.map((s) => s.text).join(' ')}`)
+            ) {
+              turnLog.push(
+                'BLOCKED unrequested solve_maze: the user only asked to open/view/zoom the document, NOT to solve the maze. Do NOT solve it — emit done.'
+              );
+              return;
+            }
             const actionStartMs = performance.now();
             let execResult: ActionExecResult;
             // When the user asks to "point out" / "where is" / "arrow" and the model emits highlight,
@@ -3488,6 +3881,9 @@ export class AgentOrchestrator {
                 (action.type === 'draw_diagram' && action.paste !== false && /pasted/i.test(execResult.message))
               ) {
                 imagePastedSuccessfully = true;
+                if (action.type === 'paste_image' && this.state.activeTabId !== null) {
+                  pastedTabIdsInRun.add(this.state.activeTabId);
+                }
                 if (action.type === 'attach_file' || action.type === 'paste_image') {
                   this.clearUserAttachments();
                 }
@@ -3521,8 +3917,14 @@ export class AgentOrchestrator {
               action.type === 'solve_maze'
             ) {
               this.state.annotationsCount++;
+              if (action.type === 'solve_maze' && execResult.ok) {
+                mazeSolvedSuccessfully = true;
+              }
             } else if (action.type === 'clear_annotations') {
               this.state.annotationsCount = 0;
+            } else if ((action.type === 'draw_shapes' || action.type === 'clear_canvas') && execResult.ok) {
+              verifiedLocalCanvasOp = true;
+              canvasVerifiedOnTurn = true;
             }
 
             this.addEntry({
@@ -3599,6 +4001,9 @@ export class AgentOrchestrator {
             }
             if (candTimedOut && !executedAnyAction) {
               const timeoutMsg = `${candidate.model} timed out after ${Math.round(candidateTimeoutMs / 1000)}s`;
+              const entry = this.modelCooldowns.markTimedOut(candCoolKey);
+              const rem = Math.max(1, Math.ceil((entry.untilMs - Date.now()) / 1000));
+              this.state.downgradedModelNote = `${candidate.model} timed out (${rem}s)`;
               lastTurnErr = new Error(timeoutMsg);
               if (ci < fallbackChain.length - 1) {
                 prevCandidateTimedOut = true;
@@ -3610,7 +4015,7 @@ export class AgentOrchestrator {
               throw err;
             }
             lastTurnErr = err;
-            if (!executedAnyAction && isRateLimitOrTransientError(err)) {
+            if (!executedAnyAction && isFallbackableModelError(err)) {
               const entry = this.modelCooldowns.markRateLimited(
                 candCoolKey,
                 err instanceof Error ? err.message : String(err)
@@ -3628,11 +4033,21 @@ export class AgentOrchestrator {
           }
         }
         if (!result) {
-          throw lastTurnErr instanceof Error ? lastTurnErr : new Error(String(lastTurnErr ?? 'All models failed'));
+          if (isGeminiAggregatorActive) {
+            this.state.activeModel = workerModel;
+          }
+          const rawErr = lastTurnErr instanceof Error ? lastTurnErr : new Error(String(lastTurnErr ?? 'All models failed'));
+          if (isRateLimitOrTransientError(rawErr)) {
+            throw new Error(
+              `Google Gemini API is temporarily overloaded or rate-limited (${rawErr.message.slice(0, 140)}). Wait a few seconds and retry, or switch provider/model in Settings.`
+            );
+          }
+          throw rawErr;
         }
 
         // Universal PII-free state verification after mutating turns
-        if (!isRestricted && beforeSig && executedAnyAction && mutatedOnTurn && !controller.signal.aborted) {
+        // (skip extra DOM re-scan when Excalidraw pixel-fingerprint already verified the canvas op!)
+        if (!isRestricted && beforeSig && executedAnyAction && mutatedOnTurn && !canvasVerifiedOnTurn && !controller.signal.aborted) {
           try {
             const afterCap = await captureTabPerception(tab, settings, false);
             const afterSig = computeStateSignature(afterCap.snapshot);
@@ -3688,6 +4103,19 @@ export class AgentOrchestrator {
       }
 
       if (!controller.signal.aborted && this.state.status !== 'idle' && !this.pausedFlag) {
+        const stepsDoneCount = this.state.planSteps.filter((p) => p.done).length;
+        const avgMs =
+          this.state.step > 0 ? Math.round((Date.now() - runStartedAt) / Math.max(1, this.state.step)) : undefined;
+        const updatedEta = estimateTaskEta({
+          goal: userGoal,
+          archetype: classifyWebArchetype(this.state.activeUrl),
+          stepCount: Math.max(this.state.planSteps.length, this.state.step + 1),
+          stepsDone: stepsDoneCount > 0 ? stepsDoneCount : Math.min(this.state.step, Math.max(1, this.state.planSteps.length)),
+          avgStepMs: avgMs,
+        });
+        this.state.etaTotalMs = updatedEta.totalMs;
+        this.state.etaText = updatedEta.label;
+
         if (settings.tuning.maxSteps > 0 && this.state.step >= settings.tuning.maxSteps) {
           const msg = `Reached step limit (${settings.tuning.maxSteps}). Say "continue" to keep going.`;
           this.state.caption = msg;
@@ -3732,99 +4160,21 @@ export class AgentOrchestrator {
     step: number;
     compact: boolean;
   }): LlmMessage[] {
-    const messages: LlmMessage[] = [
-      {
-        role: 'system',
-        text: buildSystemPrompt(
-          opts.mode,
-          opts.settings.customSystemPrompt,
-          opts.compact,
-          formatHostOsLabel(this.hostOs)
-        ),
-      },
-    ];
-
-    // Only carry prior conversation turns for short follow-ups (avoids stale goals polluting new site commands on 3B models)
-    const isShortFollowUp =
-      opts.userGoal.trim().split(/\s+/).length <= 3 ||
-      /^(yes|no|continue|next|again|try again|more|scroll|back|retry)\b/i.test(opts.userGoal.trim());
-    if (isShortFollowUp) {
-      const prior = this.conversationHistory.slice(opts.compact ? -3 : -7, -1);
-      for (const h of prior) {
-        messages.push({ role: h.role, text: h.text });
-      }
-    }
-
-    const obsBlock =
-      opts.stepObservations.length > 0
-        ? `\n\nCOMPLETED SO FAR:\n${opts.stepObservations.slice(opts.compact ? -5 : -18).join('\n')}`
-        : '';
-
-    const notesBlock = this.savedNotes
-      ? `\n\nSAVED NOTES IN MEMORY (${this.savedNotes.length} chars):\n${this.savedNotes.slice(0, 1600)}`
-      : '';
-
-    const queuedAtts =
-      this.userAttachments.length > 0
-        ? this.userAttachments
-        : this.lastAttachment &&
-            /\b(attached|uploaded|that\s+(?:photo|image|pic|picture|pdf|file|video|clip)|paste\s+it|send\s+it|attach\s+it)\b/i.test(
-              opts.userGoal
-            )
-          ? [this.lastAttachment]
-          : [];
-    const attachBlock =
-      queuedAtts.length > 0
-        ? `\n\nQUEUED USER ATTACHMENTS (${queuedAtts.length}):\n${queuedAtts
-            .map((a, idx) => `  ${idx + 1}. ${a.kind} "${a.name}" (${a.mimeType})`)
-            .join('\n')}\n-> Emit {"type":"attach_file","reason":"attach user file"} to upload/attach/drop these directly into Gmail compose, WhatsApp, Excalidraw, Docs, or any <input type="file">! Do NOT click Send until attach_file succeeds.`
-        : '';
-
-    const planBlock =
-      this.state.planSteps.length > 0
-        ? `\n\n${formatPlanForPrompt(this.state.planSteps, (s) => inferStepMode(s, this.state.activeUrl))}`
-        : '';
-
-    const memContext = formatPersonalMemoryContext(this.state.activeUrl, this.personalMemory);
-    const memBlock = memContext ? `\n\n${memContext}` : '';
-    const activeSkills = matchSkillsForPrompt(opts.userGoal, this.state.activeUrl, this.skills);
-    const skillContext = formatActiveSkillsContext(activeSkills);
-    const skillBlock = skillContext ? `\n\n${skillContext}` : '';
-
-    // Do NOT attach the live webcam frame during Gesture Control mode or workflow self-healing
-    // (otherwise an "Open palm" gesture used to trigger a workflow hijacks the task into "count 5 fingers"!).
-    const includeCamFrame = Boolean(
-      this.latestCameraFrameUrl &&
-        (isCameraReadTask(opts.userGoal) ||
-          (this.state.actionCameraActive &&
-            !this.state.controlModeEnabled &&
-            !opts.userGoal.startsWith('Continue workflow "')))
-    );
-    const camBlock = includeCamFrame
-      ? `\n\nLIVE WEBCAM CAMERA FRAME ATTACHED (Image #2 — user's real MacBook camera right now):\nInspect Image #2 carefully whenever the user asks about fingers, gestures, numbers, objects, or text shown to the camera. Read the exact count/value from Image #2 and complete the task directly on the page (e.g. on Excalidraw emit {"type":"type","text":"<exact answer>"} without a toolbar button id!).`
-      : '';
-
-    // Internal turn counter helps the model keep sequence; planBlock shows real dynamic k/N progress
-    const userText = opts.compact
-      ? `GOAL: ${opts.userGoal}\nTURN: ${opts.step}${planBlock}${skillBlock}${memBlock}${camBlock}${attachBlock}${obsBlock}${notesBlock}\n\n${opts.snapshotText}\n\nReply with JSON action line(s) only:`
-      : `USER REQUEST: ${opts.userGoal}
-TURN: ${opts.step}${planBlock}${skillBlock}${memBlock}${camBlock}${attachBlock}${obsBlock}${notesBlock}
-
-CURRENT PAGE STATE:
-${opts.snapshotText}
-
-Respond with strict NDJSON action line(s).`;
-
-    messages.push({
-      role: 'user',
-      text: userText,
-      imageDataUrl: opts.screenshotDataUrl,
-      ...(includeCamFrame && this.latestCameraFrameUrl
-        ? { extraMediaDataUrls: [this.latestCameraFrameUrl] }
-        : {}),
+    return buildAgentMessages({
+      ...opts,
+      hostOs: this.hostOs,
+      activeUrl: this.state.activeUrl,
+      conversationHistory: this.conversationHistory,
+      savedNotes: this.savedNotes,
+      userAttachments: this.userAttachments,
+      lastAttachment: this.lastAttachment,
+      planSteps: this.state.planSteps,
+      personalMemory: this.personalMemory,
+      skills: this.skills,
+      latestCameraFrameUrl: this.latestCameraFrameUrl,
+      actionCameraActive: this.state.actionCameraActive,
+      controlModeEnabled: this.state.controlModeEnabled,
     });
-
-    return messages;
   }
 
   private async requestConfirmation(
@@ -4076,20 +4426,25 @@ Respond with strict NDJSON action line(s).`;
 
     if (action.type === 'zoom') {
       if (tabId === null) return { ok: false, message: 'No active tab' };
-      // On Excalidraw, zoom/fit the CANVAS itself instead of shrinking Chrome's UI toolbars!
-      if (
+      // On Excalidraw and Google Docs, zoom/fit the CANVAS or DOCUMENT toolbar itself —
+      // NEVER shrink Chrome's whole browser tab to 67%/69%!
+      const isCanvasOrDocs =
         isExcalidrawUrl(this.state.activeUrl) ||
+        isGoogleDocsUrl(this.state.activeUrl) ||
+        /(?:^|\.)google\.[a-z.]+\/maps|maps\.google\.|openstreetmap\.org/i.test(this.state.activeUrl);
+      if (
+        isCanvasOrDocs ||
         action.direction === 'fit' ||
         action.direction === 'selection'
       ) {
         await ensureContentScript(tabId, this.state.activeUrl);
-        const canvasRes = await sendToTab<ActionExecResult>(tabId, {
+        const viewRes = await sendToTab<ActionExecResult>(tabId, {
           type: 'CONTENT_EXEC_ACTION',
           action,
           mode,
         });
-        if (canvasRes?.ok || action.direction === 'fit' || action.direction === 'selection') {
-          return canvasRes ?? { ok: false, message: 'Could not adjust Excalidraw canvas view.' };
+        if (viewRes?.ok || isCanvasOrDocs || action.direction === 'fit' || action.direction === 'selection') {
+          return viewRes ?? { ok: false, message: 'Could not adjust canvas/document view (browser tab zoom unchanged).' };
         }
       }
       const ladder = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3];
@@ -4110,16 +4465,35 @@ Respond with strict NDJSON action line(s).`;
 
     if (action.type === 'generate_image') {
       const settings = await loadSettings();
-      const apiKey = settings.providers.gemini.apiKey.trim();
-      const model = settings.tuning.imageModel || 'gemini-nano-banana-3';
+      const caps = resolveLiveCapabilities(settings);
       try {
-        const gen = await generateNanoBananaImage({
-          apiKey,
-          baseUrl: settings.providers.gemini.baseUrl,
-          model,
-          prompt: action.prompt,
-          signal,
-        });
+        let gen;
+        let modelLabel: string;
+        if (caps.imageGenProvider === 'gemini') {
+          modelLabel = settings.tuning.imageModel || 'gemini-nano-banana-3';
+          gen = await generateNanoBananaImage({
+            apiKey: settings.providers.gemini.apiKey.trim(),
+            baseUrl: settings.providers.gemini.baseUrl,
+            model: modelLabel,
+            prompt: action.prompt,
+            signal,
+          });
+        } else if (caps.imageGenProvider === 'openai') {
+          modelLabel = 'gpt-image-1';
+          gen = await generateOpenAiImage({
+            apiKey: settings.providers.openai.apiKey.trim(),
+            baseUrl: settings.providers.openai.baseUrl,
+            model: modelLabel,
+            prompt: action.prompt,
+            signal,
+          });
+        } else {
+          return {
+            ok: false,
+            message:
+              'Photo generation requires a Gemini (Nano Banana) or OpenAI (gpt-image-1) API key in Settings. Diagrams and flowcharts still render via free SVG offline.',
+          };
+        }
         this.state.lastGeneratedMedia = {
           dataUrl: gen.dataUrl,
           prompt: action.prompt,
@@ -4135,19 +4509,19 @@ Respond with strict NDJSON action line(s).`;
             const pasted = await sendToTab<ActionExecResult>(tabId, {
               type: 'CONTENT_PASTE_IMAGE',
               dataUrl: gen.dataUrl,
-              filename: 'vectra-nano-banana.png',
+              filename: caps.imageGenProvider === 'openai' ? 'vectra-openai-image.png' : 'vectra-nano-banana.png',
             });
             if (pasted?.ok) {
               return {
                 ok: true,
-                message: `Generated image via ${model} — ${pasted.message}`,
+                message: `Generated image via ${modelLabel} — ${pasted.message}`,
               };
             }
           }
         }
         return {
           ok: true,
-          message: `Generated image via ${model} — use Copy, Paste, or Download in the Side Panel card`,
+          message: `Generated image via ${modelLabel} — use Copy, Paste, or Download in the Side Panel card`,
         };
       } catch (err) {
         return {
@@ -4360,7 +4734,10 @@ Respond with strict NDJSON action line(s).`;
           return await this.executeAction({ type: 'attach_file' }, mode, signal);
         }
       }
-      return await this.pasteLastGeneratedImage();
+      return await this.pasteLastGeneratedImage({
+        placement: action.placement ?? inferPastePlacementFromGoal(this.lastRunGoal),
+        maxWidth: action.maxWidth,
+      });
     }
 
     // Content-script actions (click, type, select, hover, scroll, press, write_notes, highlight, arrow, annotate, clear_annotations)
@@ -4808,6 +5185,22 @@ Respond with strict NDJSON action line(s).`;
       case 'clear_annotations':
         action = { type: 'clear_annotations' };
         break;
+      case 'clear_canvas': {
+        const liveTab = await getActiveTab();
+        if (liveTab?.id && !isRestrictedBrowserUrl(liveTab.url)) {
+          this.state.activeTabId = liveTab.id;
+          this.state.activeUrl = liveTab.url ?? '';
+          if (!isExcalidrawUrl(liveTab.url)) {
+            return {
+              ok: false,
+              message: 'No Excalidraw whiteboard on this tab — use delegate_task to delete the item on this webpage.',
+            };
+          }
+          await ensureContentScript(liveTab.id, liveTab.url);
+        }
+        action = { type: 'clear_canvas' };
+        break;
+      }
       case 'split_screen':
         action = { type: 'split_screen' };
         break;
@@ -4871,6 +5264,8 @@ Respond with strict NDJSON action line(s).`;
     const res = await this.executeAction(action, effectiveMode, execController.signal);
     if (action.type === 'clear_annotations') {
       this.state.annotationsCount = 0;
+    } else if (action.type === 'clear_canvas' && this.state.annotationsCount > 0) {
+      await this.clearAnnotations();
     }
     this.addEntry({
       role: 'action',
@@ -4888,65 +5283,7 @@ Respond with strict NDJSON action line(s).`;
   }
 
   private describeAction(action: AgentAction, el?: DomElementInfo): string {
-    const actionLabel = 'label' in action && typeof action.label === 'string' ? action.label : '';
-    const label = el?.text || el?.ariaLabel || el?.placeholder || actionLabel || '';
-    const short = label ? `"${label.slice(0, 42)}"` : 'id' in action && action.id !== undefined ? `#${action.id}` : '';
-    switch (action.type) {
-      case 'click':
-        return `Clicking ${short || 'element'}...`;
-      case 'double_click':
-        return `Double-clicking ${short || 'element'}...`;
-      case 'type':
-        return `Typing into ${short || 'field'}...`;
-      case 'select':
-        return `Selecting "${action.value}" in ${short}...`;
-      case 'hover':
-        return `Hovering over ${short}...`;
-      case 'scroll':
-        return `Scrolling ${action.direction}...`;
-      case 'zoom':
-        return `Zooming ${action.direction ?? `${Math.round((action.factor ?? 1) * 100)}%`}...`;
-      case 'press':
-        return `Pressing ${action.key}...`;
-      case 'highlight':
-        return `Highlighting ${action.label || short}...`;
-      case 'arrow':
-        return `Pointing to ${action.label || short}...`;
-      case 'annotate':
-        return `Annotating: ${(action.title || action.text).slice(0, 48)}`;
-      case 'find_text':
-        return `Locating "${action.text.slice(0, 36)}" on page...`;
-      case 'draw_path':
-        return `Drawing directional path${action.label ? `: ${action.label}` : ''}...`;
-      case 'solve_maze':
-        return 'Solving maze accurately...';
-      case 'clear_annotations':
-        return 'Clearing visual guides...';
-      case 'split_screen':
-        return 'Splitting tabs side-by-side...';
-      case 'write_notes':
-        return 'Inserting notes into document...';
-      case 'save_notes':
-        return 'Saving notes...';
-      case 'drag':
-        return `Drawing ${action.tool ?? 'stroke'} on canvas...`;
-      case 'draw_stroke':
-        return `Drawing ${action.tool ?? 'pen'} stroke...`;
-      case 'draw_shapes':
-        return `Drawing ${action.shapes.length} shape(s) on canvas...`;
-      case 'generate_image':
-        return 'Generating image via Gemini Nano Banana...';
-      case 'draw_diagram':
-        return `Drawing diagram${action.title ? `: ${action.title.slice(0, 36)}` : ''}...`;
-      case 'copy_image':
-        return 'Copying image from page...';
-      case 'paste_image':
-        return 'Pasting image onto page...';
-      case 'attach_file':
-        return `Attaching ${this.userAttachments[0]?.name || action.name || 'file'}...`;
-      default:
-        return action.type;
-    }
+    return describeAgentAction(action, el, this.userAttachments[0]?.name);
   }
 
   private fail(message: string): void {

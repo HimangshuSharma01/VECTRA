@@ -25,7 +25,7 @@ export type ProviderId =
 
 export type ApiStyle = 'openai' | 'anthropic' | 'gemini';
 
-export type SttEngine = 'webspeech' | 'whisper' | 'gemini-live';
+export type SttEngine = 'webspeech' | 'whisper' | 'gemini-live' | 'openai-realtime';
 export type TtsEngine = 'browser' | 'openai' | 'off';
 
 export type ActionRiskCategory =
@@ -63,6 +63,8 @@ export interface VoiceSettings {
   ttsRate: number;
   openaiTtsVoice: 'alloy' | 'ash' | 'ballad' | 'coral' | 'echo' | 'fable' | 'nova' | 'onyx' | 'sage' | 'shimmer';
   openaiTtsModel: string;
+  openaiRealtimeModel: string;
+  openaiRealtimeEnabled: boolean;
   whisperModel: string;
   geminiLiveModel: string;
   geminiLiveVoice: string;
@@ -267,7 +269,8 @@ export type AgentAction =
   | { type: 'generate_image'; prompt: string; paste?: boolean; reason?: string }
   | { type: 'draw_diagram'; title?: string; svg: string; paste?: boolean }
   | { type: 'copy_image'; id?: number; label?: string; x?: number; y?: number; reason?: string }
-  | { type: 'paste_image'; reason?: string }
+  | { type: 'paste_image'; placement?: 'end' | 'start' | 'cursor'; maxWidth?: number; reason?: string }
+  | { type: 'resize_image'; direction?: 'smaller' | 'larger' | 'fit'; widthInches?: number; percent?: number; reason?: string }
   | { type: 'attach_file'; name?: string; reason?: string }
   | { type: 'wait'; ms?: number; reason?: string }
   | {
@@ -318,6 +321,7 @@ export type AgentAction =
       label?: string;
     }
   | { type: 'clear_annotations' }
+  | { type: 'clear_canvas' }
   | { type: 'plan'; steps: string[] }
   | { type: 'complete_step'; step: number; note?: string }
   | { type: 'ask_user'; question: string }
@@ -411,6 +415,8 @@ export interface SessionState {
   step: number;
   maxSteps: number;
   planSteps: PlanStep[];
+  etaText?: string;
+  etaTotalMs?: number;
   overlayVisible: boolean;
   lastError: string | null;
   isVoiceActive: boolean;
@@ -582,7 +588,15 @@ export type ExtMessage =
   | { type: 'CONTENT_EXEC_ACTION'; action: AgentAction; mode: AgentMode }
   | { type: 'CONTENT_CLEAR_ANNOTATIONS' }
   | { type: 'CONTENT_FIND_IMAGE_URL'; id?: number; label?: string; x?: number; y?: number }
-  | { type: 'CONTENT_PASTE_IMAGE'; dataUrl: string; filename: string; svg?: string; copyOnly?: boolean }
+  | {
+      type: 'CONTENT_PASTE_IMAGE';
+      dataUrl: string;
+      filename: string;
+      svg?: string;
+      copyOnly?: boolean;
+      placement?: 'end' | 'start' | 'cursor';
+      maxWidth?: number;
+    }
   | { type: 'CONTENT_ATTACH_FILE'; attachments: MediaAttachment[] }
   | { type: 'CONTENT_VOICE_CONTROL'; command: 'start' | 'stop' }
   | { type: 'SIDEPANEL_VOICE_CONTROL'; command: 'start' | 'stop' }
@@ -608,6 +622,22 @@ export type ExtMessage =
       lang?: string;
     }
   | { type: 'OFFSCREEN_STOP_WHISPER' }
+  | {
+      type: 'OFFSCREEN_START_OPENAI_REALTIME';
+      apiKey: string;
+      baseUrl: string;
+      model: string;
+      voiceName: string;
+      systemInstruction: string;
+      enableTools?: boolean;
+    }
+  | { type: 'OFFSCREEN_STOP_OPENAI_REALTIME' }
+  | {
+      type: 'OFFSCREEN_OPENAI_RT_TOOL_RESPONSE';
+      callId: string;
+      response: Record<string, unknown>;
+    }
+  | { type: 'OFFSCREEN_OPENAI_RT_SEND_TEXT'; text: string }
   | {
       type: 'OFFSCREEN_START_GEMINI_LIVE';
       apiKey: string;
@@ -659,6 +689,13 @@ export type OffscreenEvent =
   | { kind: 'gemini_action'; raw: string }
   | { kind: 'gemini_tool_call'; id: string; name: string; args: Record<string, unknown> }
   | { kind: 'gemini_error'; error: string }
+  | { kind: 'openai_rt_connected' }
+  | { kind: 'openai_rt_disconnected'; reason?: string }
+  | { kind: 'openai_rt_transcript_in'; text: string }
+  | { kind: 'openai_rt_transcript_out'; text: string }
+  | { kind: 'openai_rt_interrupted' }
+  | { kind: 'openai_rt_tool_call'; id: string; name: string; args: Record<string, unknown> }
+  | { kind: 'openai_rt_error'; error: string }
   | { kind: 'camera_started' }
   | { kind: 'camera_stopped' }
   | { kind: 'camera_frame'; dataUrl: string }

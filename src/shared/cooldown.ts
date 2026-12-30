@@ -7,6 +7,7 @@ export interface CooldownEntry {
 
 const BASE_COOLDOWN_MS = 60_000;
 const MAX_COOLDOWN_MS = 300_000;
+const TIMEOUT_COOLDOWN_MS = 45_000;
 
 /**
  * Extracts an explicit retry delay (in ms) from provider rate-limit error messages
@@ -59,6 +60,19 @@ export class ModelCooldownTracker {
       hits,
       loggedForWindow: false,
       reason: (reason ?? 'rate limit (429)').slice(0, 90),
+    };
+    this.entries.set(modelKey, entry);
+    return entry;
+  }
+
+  markTimedOut(modelKey: string, durationMs = TIMEOUT_COOLDOWN_MS, now = Date.now()): CooldownEntry {
+    const prev = this.entries.get(modelKey);
+    const hits = prev ? prev.hits + 1 : 1;
+    const entry: CooldownEntry = {
+      untilMs: now + Math.max(10_000, Math.min(MAX_COOLDOWN_MS, durationMs)),
+      hits,
+      loggedForWindow: false,
+      reason: 'timed out',
     };
     this.entries.set(modelKey, entry);
     return entry;

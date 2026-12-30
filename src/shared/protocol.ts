@@ -75,7 +75,8 @@ Available actions:
 - {"type":"generate_image","prompt":"detailed image description","paste":true,"reason":"generate a photo/painting/artwork via Gemini Nano Banana, copy as PNG, and paste into the active canvas/editor/chat"}
 - {"type":"draw_diagram","title":"diagram title","svg":"<svg xmlns=\\"http://www.w3.org/2000/svg\\" viewBox=\\"0 0 1200 720\\">...</svg>","paste":true}
 - {"type":"copy_image","id":12,"reason":"copy an existing/generated image directly from this webpage (e.g. Gemini web app, Google Images) into VECTRA memory & clipboard so it can be pasted into Gmail/Docs/WhatsApp"}
-- {"type":"paste_image","reason":"paste the last generated or copied image into the active canvas/editor/email body"}
+- {"type":"paste_image","placement":"end|start|cursor","maxWidth":620,"reason":"paste the last generated or copied image into the active canvas/editor/doc (use placement=\"end\" when asked to paste below/at bottom; emit ONCE per paste!)"}
+- {"type":"resize_image","direction":"smaller|larger|fit","widthInches":4.5,"percent":70,"reason":"resize the selected image inside Google Docs via Image options -> Size & rotation"}
 - {"type":"attach_file","name":"optional filename","reason":"attach, upload, drop, or paste the user's queued photo/Lens snap/PDF/file/video directly into Gmail, WhatsApp, Excalidraw, Docs, or any <input type=\"file\">"}
 - {"type":"wait","ms":800,"reason":"why"}
 - {"type":"highlight","id":12,"label":"Short title","detail":"Optional helpful popup explanation","step":1}  (or exact visible text in "label", or x,y,width,height in 0..1000)
@@ -85,6 +86,7 @@ Available actions:
 - {"type":"draw_path","points":[[230,120],[230,260],[310,260]],"label":"Path","arrows":true}  (draw a high-contrast directional polyline overlay with arrowheads directly over any video, image, or page — coords 0..1000)
 - {"type":"solve_maze","label":"Solved Maze"}  (EXACT pixel-level BFS maze solver — ALWAYS use this instead of guessing draw_path points for ANY maze on screen!)
 - {"type":"clear_annotations"}
+- {"type":"clear_canvas"}  (select-all & delete shapes/drawings on Excalidraw or active whiteboard canvas)
 - {"type":"plan","steps":["step 1","step 2","..."]}  (define or refine your checklist of ALL real sub-steps on Turn 1)
 - {"type":"complete_step","step":1,"note":"brief proof seen on screen"}  (mark step N done ONLY after verifying it actually succeeded!)
 - {"type":"ask_user","question":"Clear concise question if truly ambiguous"}
@@ -112,19 +114,23 @@ RELIABILITY RULES:
    - Call {"type":"complete_step","step":k} ONLY after the action succeeded and you verified it on screen.
    - DO NOT emit "done" while ANY step is pending or after a failed action — keep going until ALL N steps are completed and verified!
 8. DRAWING, DIAGRAMS & PHOTOS (NEVER refuse or leave a blank canvas!):
-   - When the user asks to **draw a diagram, flowchart, boxes, arrows, labels, or shapes on a drawing/whiteboard canvas** (Excalidraw, tldraw, Miro, Sketch, Paint, etc.): try **{"type":"draw_shapes","shapes":[...]}** FIRST (real editable vector shapes, arrows, and text directly on the canvas!). VECTRA automatically centers and zooms-to-fit the whole drawing after placing it.
+   - When the user asks to **draw a diagram, flowchart, boxes, arrows, labels, logic gate, or shapes on a drawing/whiteboard canvas** (Excalidraw, **draw.io / diagrams.net**, tldraw, Miro, Sketch, Paint, etc.): try **{"type":"draw_shapes","shapes":[...]}** FIRST (on Excalidraw it pastes native editable JSON; on **draw.io / diagrams.net** it pastes native editable \`<mxGraphModel>\` vector shapes & logic gates — NEVER paste flat PNG images from draw_diagram onto draw.io!). VECTRA automatically centers and zooms-to-fit the whole drawing after placing it.
+   - On **mermaid.js.org** (docs homepage — the \`deploy.mmd\` preview is NOT an editable IDE!), **navigate to \`https://mermaid.live/edit\` FIRST** before editing Mermaid code! On \`mermaid.live/edit\`, target the left \`role="code_editor"\` (Monaco) with atomic \`clear: true\`.
      Keep coordinates comfortably inside the open canvas area (normalized 0..1000: roughly x=160..900, y=180..820 so nothing sits behind sidebars or top floating bars), make boxes wide enough for their label text (e.g. width 160..240, height 90..110), and connect arrows cleanly from edge-to-edge.
    - On Excalidraw, when the user asks to **see the whole drawing, fit everything, drag it into view, reset zoom, or go to/focus a pasted image (like Mona Lisa)**, emit **{"type":"zoom","direction":"fit"}** (or **"selection"** / **"reset"**) — NEVER tell the user you cannot control Excalidraw zoom!
    - On Excalidraw, to **add/write standalone text** (e.g. "open a text and write 'two'"), emit **{"type":"type","text":"<exact text>"}** directly without an id — VECTRA automatically selects the Text tool, clicks the open canvas, mounts the wysiwyg textarea, types it, and commits it! NEVER pass the toolbar "Text" <button> id into "type"!
    - If a **LIVE WEBCAM CAMERA FRAME** is attached as Image #2, read fingers/numbers/objects/text directly from Image #2 and complete the task on the active page!
    - Wait before pasting an image onto Excalidraw: VECTRA automatically resets tiny zoom (e.g. 10%) and centers/zooms-to-selection after pasting so the image is crisp and visible.
    - If replacing, updating, fixing, or converting an existing diagram on Excalidraw (e.g. square -> Venn diagram), ALWAYS set "clearCanvas": true on draw_shapes so the new diagram never overlaps the old one!
+   - When moving ONLY ONE label or shape on Excalidraw (e.g. "move Matrix down"), pass a specific single-element reason (never say "whole diagram") and drag from the center of that label — VECTRA automatically presses Escape first to clear any multi-selection group. If a label still overlaps its line after 1–2 drags, redraw cleanly with draw_shapes (clearCanvas=true) instead of repeating drags!
+   - Place standalone bottom caption labels well BELOW outer shapes (y >= outer.y2 + 45) — never directly on top of an ellipse or rectangle border.
    - If the user asks to remove/clear/delete everything from Excalidraw, emit press meta+a (or ctrl+a on non-Mac) followed by press Backspace.
    - For **nested/Venn diagrams** (like P inside NP), make the outer ellipse/box generous (e.g. x=240..760, y=180..800) and the inner shape smaller near the lower center (e.g. x=380..620, y=440..680) — VECTRA automatically places the outer label near the top so it is never hidden behind the inner shape!
    - If **draw_shapes** returns FAIL (e.g. canvas pixels did not update or no canvas exists), OR on document/chat apps (Google Docs, Notion, WhatsApp), OR when the user explicitly asks to generate/create a diagram image or SVG: **immediately emit {"type":"draw_diagram","title":"...","svg":"<svg xmlns=\\"http://www.w3.org/2000/svg\\" viewBox=\\"0 0 1200 720\\">...</svg>","paste":true}** — free, instant, crisp vector SVG diagram with Copy/Paste/Download!
    - For **photos, portraits, paintings, illustrations, or complex realistic art** (e.g. "Mona Lisa", "logo", "sunset"): emit **{"type":"generate_image","prompt":"rich detailed prompt","paste":true}** — VECTRA calls Gemini Nano Banana, copies the PNG, and pastes it!
-   - To **copy an image already shown on a webpage** (e.g. an image generated inside gemini.google.com or Google Images), emit **{"type":"copy_image","reason":"copy generated image"}** — VECTRA fetches the image bytes CORS-free, saves it in memory, and copies it to clipboard!
-   - To paste the already-generated/copied image into another tab/app (Gmail compose body, Docs, WhatsApp, Excalidraw), emit **{"type":"paste_image","reason":"paste generated image"}**.
+   - To **copy an image already shown on a webpage** (e.g. an image generated inside gemini.google.com or Google Images) AND **paste it into Google Docs / Gmail / Excalidraw in one command**: (1) call **{"type":"copy_image","reason":"copy image"}**, (2) call **switch_tab** (or **navigate**) to the target doc/app, (3) wait for the doc to load on the next turn and call **{"type":"paste_image","placement":"end"}** ONCE (use "placement":"end" whenever asked to paste below/at bottom so the Docs caret jumps to the end!). NEVER call paste_image twice on the same document!
+   - On **Google Docs**, ALWAYS use **{"type":"zoom","direction":"out"|"in"|"reset"|"fit"}** to change the **document toolbar zoom** (50%–200% / Fit) — NEVER press Cmd/Ctrl+- which zooms the entire browser tab! To resize a pasted image inside Google Docs, call **{"type":"resize_image","direction":"smaller"|"larger"|"fit"}** (or explicit widthInches / percent).
+   - On **Google Docs homepage**, match the exact requested document title — NEVER click the first/unrelated recent doc (like a different subject) if the requested title is not visible; scroll down or use the Search box first! NEVER call solve_maze just because a doc title contains "maze" — only call solve_maze when the user explicitly asks to solve/trace/guide through the maze.
    - Whenever **QUEUED USER ATTACHMENTS** are listed (uploaded image, PDF, file, Lens photo, or short video), call **{"type":"attach_file","reason":"attach user file"}** to attach/upload/drop them into the active compose dialog, chat, canvas, or <input type="file">!
    - **NEVER click Send on an email/message** if copying, pasting, or attaching the requested image/file failed! Stop and tell the user clearly that the file was not attached.
 9. For multi-part note tasks (e.g. "get notes from this video/page, split the screen, and write them in a Google Doc"), extract/study the page first, call "save_notes", open "https://docs.new", call "split_screen", then call "write_notes".
@@ -339,6 +345,7 @@ const VALID_TYPES = new Set<AgentAction['type']>([
   'draw_diagram',
   'copy_image',
   'paste_image',
+  'resize_image',
   'attach_file',
   'wait',
   'highlight',
@@ -348,6 +355,7 @@ const VALID_TYPES = new Set<AgentAction['type']>([
   'draw_path',
   'solve_maze',
   'clear_annotations',
+  'clear_canvas',
   'plan',
   'complete_step',
   'ask_user',
@@ -627,8 +635,31 @@ export function validateAction(raw: unknown): AgentAction | null {
         y: toNum(obj.y),
         reason: toStr(obj.reason),
       };
-    case 'paste_image':
-      return { type: 'paste_image', reason: toStr(obj.reason) };
+    case 'paste_image': {
+      const p = toStr(obj.placement)?.toLowerCase();
+      const placement = p === 'end' || p === 'start' || p === 'cursor' ? p : undefined;
+      const maxWidth = toNum(obj.maxWidth);
+      const out: {
+        type: 'paste_image';
+        placement?: 'end' | 'start' | 'cursor';
+        maxWidth?: number;
+        reason?: string;
+      } = { type: 'paste_image', reason: toStr(obj.reason) };
+      if (placement !== undefined) out.placement = placement;
+      if (maxWidth !== undefined) out.maxWidth = maxWidth;
+      return out;
+    }
+    case 'resize_image': {
+      const d = toStr(obj.direction)?.toLowerCase();
+      const direction = d === 'smaller' || d === 'larger' || d === 'fit' ? d : undefined;
+      return {
+        type: 'resize_image',
+        direction,
+        widthInches: toNum(obj.widthInches),
+        percent: toNum(obj.percent),
+        reason: toStr(obj.reason),
+      };
+    }
     case 'attach_file':
       return { type: 'attach_file', name: toStr(obj.name)?.trim(), reason: toStr(obj.reason) };
     case 'wait':
@@ -713,6 +744,8 @@ export function validateAction(raw: unknown): AgentAction | null {
       };
     case 'clear_annotations':
       return { type: 'clear_annotations' };
+    case 'clear_canvas':
+      return { type: 'clear_canvas' };
     case 'plan': {
       const steps = Array.isArray(obj.steps)
         ? obj.steps
@@ -926,6 +959,72 @@ const KNOWN_SITE_URLS: Record<string, string> = {
   stackoverflow: 'https://stackoverflow.com',
   'stack overflow': 'https://stackoverflow.com',
   leetcode: 'https://leetcode.com',
+  excalidraw: 'https://excalidraw.com',
+  'excali draw': 'https://excalidraw.com',
+  'excalidraw.com': 'https://excalidraw.com',
+  tldraw: 'https://www.tldraw.com',
+  'tl draw': 'https://www.tldraw.com',
+  miro: 'https://miro.com',
+  'draw.io': 'https://app.diagrams.net',
+  drawio: 'https://app.diagrams.net',
+  'diagrams.net': 'https://app.diagrams.net',
+  mermaid: 'https://mermaid.live/edit',
+  'mermaid live': 'https://mermaid.live/edit',
+  'mermaid.live': 'https://mermaid.live/edit',
+  photopea: 'https://www.photopea.com',
+  pixlr: 'https://pixlr.com/editor/',
+  'three.js editor': 'https://threejs.org/editor/',
+  'threejs editor': 'https://threejs.org/editor/',
+  threejs: 'https://threejs.org/editor/',
+  spline: 'https://app.spline.design',
+  tinkercad: 'https://www.tinkercad.com',
+  shadertoy: 'https://www.shadertoy.com',
+  babylonjs: 'https://playground.babylonjs.com',
+  'method draw': 'https://editor.method.ac',
+  piskel: 'https://www.piskelapp.com/p/create/sprite/',
+  capcut: 'https://www.capcut.com',
+  clipchamp: 'https://app.clipchamp.com',
+  descript: 'https://www.descript.com',
+  bandlab: 'https://www.bandlab.com',
+  framer: 'https://www.framer.com',
+  webflow: 'https://webflow.com',
+  dillinger: 'https://dillinger.io',
+  stackedit: 'https://stackedit.io/app',
+  overleaf: 'https://www.overleaf.com',
+  hemingway: 'https://hemingwayapp.com',
+  wordcounter: 'https://wordcounter.net',
+  diffchecker: 'https://www.diffchecker.com',
+  airtable: 'https://airtable.com',
+  trello: 'https://trello.com',
+  linear: 'https://linear.app',
+  jira: 'https://www.atlassian.com/software/jira',
+  asana: 'https://app.asana.com',
+  clickup: 'https://app.clickup.com',
+  coda: 'https://coda.io',
+  substack: 'https://substack.com',
+  medium: 'https://medium.com',
+  wordpress: 'https://wordpress.com',
+  shopify: 'https://www.shopify.com',
+  stripe: 'https://dashboard.stripe.com',
+  codesandbox: 'https://codesandbox.io',
+  stackblitz: 'https://stackblitz.com',
+  jsfiddle: 'https://jsfiddle.net',
+  regex101: 'https://regex101.com',
+  jsonlint: 'https://jsonlint.com',
+  jsoncrack: 'https://jsoncrack.com',
+  'jwt.io': 'https://jwt.io',
+  huggingface: 'https://huggingface.co',
+  'hugging face': 'https://huggingface.co',
+  arxiv: 'https://arxiv.org',
+  mdn: 'https://developer.mozilla.org/en-US/',
+  desmos: 'https://www.desmos.com/calculator',
+  geogebra: 'https://www.geogebra.org/calculator',
+  lichess: 'https://lichess.org',
+  monkeytype: 'https://monkeytype.com',
+  openstreetmap: 'https://www.openstreetmap.org',
+  tradingview: 'https://www.tradingview.com',
+  'hacker news': 'https://news.ycombinator.com',
+  'google fonts': 'https://fonts.google.com',
 };
 
 export interface DirectNavTarget {
@@ -938,7 +1037,7 @@ function resolveSingleSiteTarget(rawChunk: string): DirectNavTarget | null {
   const cleaned = rawChunk
     .trim()
     .replace(/^['"`]+|['"`]+$/g, '')
-    .replace(/^(?:(?:please|also|then)\s+)?(?:open|go\s+to|goto|visit|launch)\s+/i, '')
+    .replace(/^(?:(?:please|also|then)\s+)?(?:open(?:\s+up)?|go\s+to|goto|visit|launch|pull\s+up|bring\s+up)\s+/i, '')
     .replace(/^(?:a\s+|the\s+|my\s+)?(?:website\s+(?:named|called)\s+|site\s+(?:named|called)\s+)?/i, '')
     .replace(/\s+(?:website|site|webpage|tab)$/i, '')
     .replace(/\s+in\s+(?:a\s+)?(?:separate\s+)?(?:new\s+)?tab$/i, '')
@@ -1277,7 +1376,7 @@ export function resolveDirectNavigationIntent(
 ): { url: string; newTab: boolean; label: string; isSearchFallback?: boolean } | null {
   const cleaned = prompt.trim().replace(/[.!?]+$/, '').trim();
   const cmdRe =
-    /(?:^|\b)(?:please\s+|just\s+)?(?:open|go\s+to|goto|head\s+to|head\s+over\s+to|navigate\s+to|take\s+me\s+to|visit|switch\s+to)\s+/i;
+    /(?:^|\b)(?:please\s+|just\s+)?(?:open(?:\s+up)?|launch|pull\s+up|bring\s+up|go\s+to|goto|head\s+to|head\s+over\s+to|navigate\s+to|take\s+me\s+to|visit|switch\s+to)\s+/i;
   if (!cmdRe.test(cleaned)) return null;
 
   // Detect new-tab requests anywhere in the sentence ("open a new tab and go to Amazon",
@@ -1295,7 +1394,7 @@ export function resolveDirectNavigationIntent(
   // Take the segment after the LAST navigation verb so sentences like
   // "open a new tab and go to Amazon" or "I did not say open X, just open Y" pick the real target.
   const parts = cleaned.split(
-    /(?:^|\b)(?:please\s+|just\s+)?(?:open|go\s+to|goto|head\s+to|head\s+over\s+to|navigate\s+to|take\s+me\s+to|visit|switch\s+to)\s+/i
+    /(?:^|\b)(?:please\s+|just\s+)?(?:open(?:\s+up)?|launch|pull\s+up|bring\s+up|go\s+to|goto|head\s+to|head\s+over\s+to|navigate\s+to|take\s+me\s+to|visit|switch\s+to)\s+/i
   );
   let target = (parts[parts.length - 1] ?? '').trim();
   target = target

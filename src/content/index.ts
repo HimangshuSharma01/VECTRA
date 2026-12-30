@@ -308,6 +308,7 @@ if (!window.__VECTRA_LOADED__) {
   // Message handler from background service worker
   chrome.runtime.onMessage.addListener((msg: ExtMessage, _sender, sendResponse) => {
     void (async () => {
+      try {
       switch (msg.type) {
         case 'VECTRA_PING_CONTENT':
           sendResponse({ ok: true });
@@ -393,6 +394,8 @@ if (!window.__VECTRA_LOADED__) {
             filename: msg.filename,
             svg: msg.svg,
             copyOnly: msg.copyOnly,
+            placement: msg.placement,
+            maxWidth: msg.maxWidth,
           });
           sendResponse(result);
           return;
@@ -433,6 +436,12 @@ if (!window.__VECTRA_LOADED__) {
           return;
         default:
           sendResponse({ ok: false });
+      }
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
     })();
     return true;

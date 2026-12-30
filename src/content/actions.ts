@@ -1,12 +1,7 @@
-import {
-  firstMeaningfulCodeSnippet,
-  isCodeSnippetOrIntent,
-  normalizeCodeForVerify,
-} from '../shared/coding';
+import { buildMxGraphClipboardXml, isDrawIoUrl, matchDrawIoLogicGateXml } from '../shared/drawio';
 import { buildExcalidrawClipboardPayload } from '../shared/excalidraw';
 import {
   detectHostOsFromHint,
-  getKeyDescriptor,
   normalizeModifiersForOs,
   splitCombinedShortcut,
 } from '../shared/keyboard';
@@ -20,481 +15,59 @@ import {
   removeComposeRecipient,
   type MinimalElement,
 } from '../shared/recipient-dom';
-import {
-  extractDetailTargetHints,
-  isMetricOrStatusText,
-  normalizeTextForMatch,
-  scoreVisualTextCandidate,
-} from '../shared/visual-target';
-import type { ActionExecResult, AgentAction, ElementRect, MediaAttachment } from '../shared/types';
+import { extractDetailTargetHints } from '../shared/visual-target';
+import type { ActionExecResult, AgentAction } from '../shared/types';
 import { visualGuide } from './cursor';
 import { resolveTargetElement } from './dom';
+import {
+  clearExcalidrawCanvas,
+  controlExcalidrawCanvasView,
+  dispatchCanvasWheelPan,
+  exitCanvasTextEditor,
+  findPrimaryCanvas,
+  getCanvasFingerprint,
+  makePointerInit,
+  performPointerDragPath,
+  prepareExcalidrawCanvasCenter,
+  selectCanvasTool,
+  typeCanvasLabel,
+} from './adapters/canvas-excalidraw';
+import {
+  findCodeEditorContainer,
+  findCodeEditorInput,
+  findEditableFallback,
+  insertIntoCodeEditor,
+} from './adapters/code-editors';
+import {
+  isGoogleDocsPage,
+  controlGoogleDocsZoom,
+  resizeImageInGoogleDocs,
+} from './adapters/docs-media';
+import {
+  CODE_EDITOR_SELECTOR,
+  dispatchKeyCombo,
+  isCodeIntent,
+  isEditableElement,
+  isSearchInput,
+  markAgentAction,
+  normalizedBoxToRect,
+  normToPx,
+  setNativeInputValue,
+  summarizeEl,
+} from './adapters/dom-primitives';
+import {
+  clickMapZoomButton,
+  exitVideoViewportFullscreen,
+  setVideoViewportFullscreen,
+} from './adapters/maps-video';
+import {
+  findSemanticVisualTarget,
+  findVisibleTextRects,
+  getVisibleMetricHints,
+} from './adapters/visual-query';
 
-// Used by human-override detector so synthetic actions never trigger pause
-let lastAgentActionTimestamp = 0;
-
-export function wasRecentAgentAction(windowMs = 600): boolean {
-  return performance.now() - lastAgentActionTimestamp < windowMs;
-}
-
-function markAgentAction(): void {
-  lastAgentActionTimestamp = performance.now();
-}
-
-function normalizedBoxToRect(x: number, y: number, width = 140, height = 44): ElementRect {
-  return {
-    x: (x / 1000) * window.innerWidth,
-    y: (y / 1000) * window.innerHeight,
-    w: (width / 1000) * window.innerWidth,
-    h: (height / 1000) * window.innerHeight,
-  };
-}
-
-function setNativeInputValue(el: HTMLInputElement | HTMLTextAreaElement, value: string): void {
-  const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-  const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
-  if (descriptor?.set) {
-    descriptor.set.call(el, value);
-  } else {
-    el.value = value;
-  }
-}
-
-function dispatchKeyCombo(
-  target: Element,
-  key: string,
-  modifiers: Array<'ctrl' | 'shift' | 'alt' | 'meta'> = []
-): boolean {
-  const desc = getKeyDescriptor(key);
-  const init: KeyboardEventInit = {
-    key: desc.key,
-    code: desc.code,
-    keyCode: desc.keyCode,
-    which: desc.keyCode,
-    bubbles: true,
-    cancelable: true,
-    ctrlKey: modifiers.includes('ctrl'),
-    shiftKey: modifiers.includes('shift'),
-    altKey: modifiers.includes('alt'),
-    metaKey: modifiers.includes('meta'),
-  };
-  const notCancelled = target.dispatchEvent(new KeyboardEvent('keydown', init));
-  if (desc.key.length === 1 || desc.key === 'Enter') {
-    target.dispatchEvent(new KeyboardEvent('keypress', init));
-  }
-  target.dispatchEvent(new KeyboardEvent('keyup', init));
-  return notCancelled;
-}
-
-function isEditableElement(el: Element | null): el is HTMLElement {
-  if (!el) return false;
-  if (el instanceof HTMLInputElement) {
-    const nonText = new Set(['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'hidden']);
-    return !nonText.has(el.type.toLowerCase());
-  }
-  return el instanceof HTMLTextAreaElement || (el instanceof HTMLElement && el.isContentEditable);
-}
-
-const CODE_EDITOR_SELECTOR = '.ace_editor, .monaco-editor, .cm-editor, .CodeMirror';
-
-function isSearchInput(el: Element | null): boolean {
-  if (!el) return false;
-  if (el instanceof HTMLInputElement && el.type.toLowerCase() === 'search') return true;
-  if (el.getAttribute('role') === 'searchbox') return true;
-  const meta = `${el.getAttribute('aria-label') ?? ''} ${el.getAttribute('placeholder') ?? ''} ${el.getAttribute('aria-placeholder') ?? ''} ${el.getAttribute('name') ?? ''} ${el.id}`.toLowerCase();
-  if (/\b(search|query|find)\b/.test(meta)) return true;
-  if (el.closest('[role="search"], yt-searchbox, ytd-searchbox')) return true;
-  return Boolean(el.closest('header, nav') && el instanceof HTMLInputElement);
-}
-
-function isCodeIntent(text?: string, reason?: string): boolean {
-  return isCodeSnippetOrIntent(text, reason, location.href);
-}
-
-function findCodeEditorContainer(hintEl?: Element | null): HTMLElement | null {
-  if (hintEl) {
-    if (hintEl.matches(CODE_EDITOR_SELECTOR)) return hintEl as HTMLElement;
-    const enclosing = hintEl.closest(CODE_EDITOR_SELECTOR);
-    if (enclosing instanceof HTMLElement) return enclosing;
-    const nested = hintEl.querySelector(CODE_EDITOR_SELECTOR);
-    if (nested instanceof HTMLElement) return nested;
-  }
-  const active = document.activeElement;
-  if (active) {
-    const activeEditor = active.closest(CODE_EDITOR_SELECTOR);
-    if (activeEditor instanceof HTMLElement) return activeEditor;
-  }
-  const all = Array.from(document.querySelectorAll<HTMLElement>(CODE_EDITOR_SELECTOR)).filter((el) => {
-    const r = el.getBoundingClientRect();
-    return r.width > 120 && r.height > 80 && r.bottom > 0 && r.top < window.innerHeight;
-  });
-  // Prefer the largest visible code editor on the page
-  all.sort((a, b) => {
-    const ra = a.getBoundingClientRect();
-    const rb = b.getBoundingClientRect();
-    return rb.width * rb.height - ra.width * ra.height;
-  });
-  return all[0] ?? null;
-}
-
-function getCodeEditorKind(container: HTMLElement): string {
-  if (container.matches('.ace_editor')) return 'Ace';
-  if (container.matches('.monaco-editor')) return 'Monaco';
-  if (container.matches('.cm-editor')) return 'CodeMirror 6';
-  if (container.matches('.CodeMirror')) return 'CodeMirror';
-  return 'code editor';
-}
-
-function findCodeEditorInput(container: HTMLElement): HTMLElement | null {
-  const candidates = [
-    container.querySelector<HTMLElement>('textarea.ace_text-input'),
-    container.querySelector<HTMLElement>('textarea.inputarea'),
-    container.querySelector<HTMLElement>('.cm-content[contenteditable="true"]'),
-    container.querySelector<HTMLElement>('.CodeMirror textarea, textarea'),
-    container.querySelector<HTMLElement>('[contenteditable="true"]'),
-  ];
-  return candidates.find((el): el is HTMLElement => el !== null) ?? null;
-}
-
-async function insertIntoCodeEditor(
-  container: HTMLElement,
-  text: string,
-  clear: boolean,
-  pressEnter: boolean
-): Promise<ActionExecResult> {
-  const kind = getCodeEditorKind(container);
-  container.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
-  await new Promise((r) => setTimeout(r, 120));
-
-  const viewportEl =
-    container.querySelector<HTMLElement>('.ace_content, .view-lines, .cm-content, .CodeMirror-code') ??
-    container;
-  const vr = viewportEl.getBoundingClientRect();
-  const clickX = vr.left + Math.min(80, Math.max(20, vr.width * 0.25));
-  const clickY = vr.top + Math.min(60, Math.max(20, vr.height * 0.25));
-  await visualGuide.moveTo(clickX, clickY, `Code (${kind})`);
-  markAgentAction();
-  visualGuide.typingHalo({ x: vr.left, y: vr.top, w: vr.width, h: vr.height });
-
-  const evtInit: MouseEventInit = { bubbles: true, cancelable: true, view: window, clientX: clickX, clientY: clickY, button: 0 };
-  viewportEl.dispatchEvent(new MouseEvent('mousedown', evtInit));
-  viewportEl.dispatchEvent(new MouseEvent('mouseup', evtInit));
-  viewportEl.click();
-  await new Promise((r) => setTimeout(r, 80));
-
-  const input = findCodeEditorInput(container) ?? (isEditableElement(document.activeElement) ? (document.activeElement as HTMLElement) : null);
-  if (!input) {
-    return {
-      ok: false,
-      message: `Found ${kind} container but could not locate its editable input. Click inside the editor and try again.`,
-    };
-  }
-  input.focus({ preventScroll: true });
-
-  // Always copy to clipboard as backup
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    // ignore clipboard permission errors
-  }
-
-  const isMac = /mac/i.test(navigator.platform || navigator.userAgent);
-  if (clear) {
-    markAgentAction();
-    dispatchKeyCombo(input, 'a', [isMac ? 'meta' : 'ctrl']);
-    try {
-      document.execCommand?.('selectAll', false);
-    } catch {
-      // ignore
-    }
-    await new Promise((r) => setTimeout(r, 40));
-    markAgentAction();
-    dispatchKeyCombo(input, 'Backspace');
-    await new Promise((r) => setTimeout(r, 40));
-  }
-
-  // Ace, Monaco, and CodeMirror handle synthetic paste events cleanly while preserving newlines/indentation
-  let inserted = false;
-  const snippet = firstMeaningfulCodeSnippet(text, 22);
-  try {
-    const dt = new DataTransfer();
-    dt.setData('text/plain', text);
-    const pasteEvt = new ClipboardEvent('paste', {
-      bubbles: true,
-      cancelable: true,
-      clipboardData: dt,
-    });
-    markAgentAction();
-    input.dispatchEvent(pasteEvt);
-    await new Promise((r) => setTimeout(r, 140));
-    const afterText = normalizeCodeForVerify(
-      (container.innerText ?? '') + (input instanceof HTMLTextAreaElement ? input.value : '')
-    );
-    if (snippet && afterText.includes(snippet)) inserted = true;
-  } catch {
-    // fall through to execCommand
-  }
-
-  if (!inserted) {
-    try {
-      markAgentAction();
-      input.focus({ preventScroll: true });
-      document.execCommand?.('insertText', false, text);
-      await new Promise((r) => setTimeout(r, 120));
-      const afterText = normalizeCodeForVerify(
-        (container.innerText ?? '') + (input instanceof HTMLTextAreaElement ? input.value : '')
-      );
-      if (!snippet || afterText.includes(snippet)) inserted = true;
-    } catch {
-      // ignore
-    }
-  }
-
-  if (pressEnter) {
-    markAgentAction();
-    dispatchKeyCombo(input, 'Enter');
-  }
-
-  if (!inserted) {
-    return {
-      ok: false,
-      message: `Could not verify code pasted into ${kind} editor (copied ${text.length} chars to clipboard — press ${isMac ? 'Cmd+V' : 'Ctrl+V'}).`,
-    };
-  }
-
-  return {
-    ok: true,
-    message: `Wrote ${text.length} chars into ${kind} code editor`,
-  };
-}
-
-function findEditableFallback(hintEl: Element | null, reason?: string, text?: string): HTMLElement | null {
-  const inputQuery =
-    'input:not([type="hidden"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]), textarea, [contenteditable="true"]';
-
-  // 0. If this is clearly code/IDE editing, NEVER fall back to a search bar or random header input
-  if (isCodeIntent(text, reason) || hintEl?.closest(CODE_EDITOR_SELECTOR)) {
-    const codeEditor = findCodeEditorContainer(hintEl);
-    if (codeEditor) {
-      return findCodeEditorInput(codeEditor);
-    }
-    return null;
-  }
-
-  if (hintEl) {
-    // 1. Inside the clicked element (e.g. a search box wrapper div)
-    const nested = hintEl.querySelector(inputQuery);
-    if (isEditableElement(nested)) return nested;
-
-    // 2. Inside the enclosing form or search component (e.g. user/model clicked YouTube's Search button!)
-    const container = hintEl.closest('form, [role="search"], yt-searchbox, ytd-searchbox, header, nav, #side, aside');
-    if (container) {
-      const sibling = container.querySelector(inputQuery);
-      if (isEditableElement(sibling)) return sibling;
-    }
-  }
-
-  // 3. Match message compose boxes FIRST when reason implies texting/messaging/replying
-  //    (never match "Search or start a new chat" — that belongs in search below!)
-  const hintText = `${hintEl?.getAttribute('aria-label') ?? ''} ${hintEl?.getAttribute('aria-placeholder') ?? ''} ${hintEl?.getAttribute('title') ?? ''} ${(hintEl as HTMLElement | null)?.innerText ?? ''} ${reason ?? ''}`;
-  if (/message|text|reply|compose|send|chat/i.test(hintText) && !/search|start a new chat|new chat/i.test(hintText)) {
-    const composeSelectors = [
-      'footer [contenteditable="true"]',
-      '#main [contenteditable="true"]',
-      '[contenteditable="true"][aria-placeholder*="message" i]',
-      '[contenteditable="true"][aria-label*="message" i]',
-      '[role="textbox"][aria-placeholder*="message" i]',
-      '[role="textbox"][aria-label*="type" i]',
-      'textarea[placeholder*="message" i]',
-    ];
-    for (const sel of composeSelectors) {
-      const candidate = document.querySelector(sel);
-      if (isEditableElement(candidate)) {
-        const r = candidate.getBoundingClientRect();
-        if (r.width > 20 && r.height > 10) return candidate;
-      }
-    }
-  }
-
-  // 4. Look for a visible search input on the page ONLY if the target or reason hints at searching
-  if (/search|query|find|youtube|whatsapp|start a new chat|new chat/i.test(hintText)) {
-    const searchSelectors = [
-      '[contenteditable="true"][aria-label*="Search or start a new chat" i]',
-      '[contenteditable="true"][aria-label*="Search" i]',
-      '[contenteditable="true"][title*="Search" i]',
-      '[contenteditable="true"][aria-placeholder*="Search" i]',
-      '[contenteditable="true"][data-placeholder*="Search" i]',
-      '[contenteditable="true"][data-tab="3"]',
-      '[role="textbox"][aria-label*="Search" i]',
-      '[role="textbox"][data-tab="3"]',
-      'input[aria-label*="Search or start a new chat" i]',
-      'input[placeholder*="Search or start a new chat" i]',
-      'input[name="search_query"]',
-      'input[type="search"]',
-      'input[role="combobox"]',
-      'input[aria-label*="search" i]',
-      'input[placeholder*="search" i]',
-      '#side [contenteditable="true"]',
-      '#side input[type="text"]',
-    ];
-    for (const sel of searchSelectors) {
-      const candidate = document.querySelector(sel);
-      if (isEditableElement(candidate)) {
-        const r = candidate.getBoundingClientRect();
-        if (r.width > 20 && r.height > 10) return candidate;
-      }
-    }
-  }
-
-  // 5. Last fallback: non-search visible input only (never hijack a header search bar for arbitrary typing)
-  const anyVisible = Array.from(document.querySelectorAll(inputQuery)).find((node) => {
-    if (!isEditableElement(node) || isSearchInput(node)) return false;
-    const r = node.getBoundingClientRect();
-    return r.width > 40 && r.height > 12 && r.top >= 0 && r.top < window.innerHeight;
-  });
-  return isEditableElement(anyVisible ?? null) ? (anyVisible as HTMLElement) : null;
-}
-
-function getAssociatedInputLabel(el: Element): string {
-  const labelledBy = el.getAttribute('aria-labelledby');
-  if (labelledBy) {
-    const labelText = labelledBy
-      .split(/\s+/)
-      .map((id) => document.getElementById(id)?.textContent ?? '')
-      .join(' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (labelText) return labelText.slice(0, 60);
-  }
-  if (el instanceof HTMLElement && el.id) {
-    try {
-      const forLabel = document.querySelector(`label[for="${CSS.escape(el.id)}"]`)?.textContent;
-      const cleaned = forLabel?.replace(/\s+/g, ' ').trim();
-      if (cleaned) return cleaned.slice(0, 60);
-    } catch {
-      // ignore selector escaping errors
-    }
-  }
-  if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-    let cur: HTMLElement | null = el.parentElement;
-    for (let depth = 0; cur && depth < 2; depth++) {
-      const r = cur.getBoundingClientRect();
-      if (r.height > 0 && r.height <= 72) {
-        const cleaned = (cur.innerText ?? cur.textContent ?? '').replace(/\s+/g, ' ').trim();
-        if (cleaned && cleaned.length <= 60) return cleaned;
-      }
-      cur = cur.parentElement;
-    }
-  }
-  return '';
-}
-
-function summarizeEl(el: Element | null): string {
-  if (!el) return 'element';
-  const text = (
-    el.getAttribute('aria-label') ||
-    el.getAttribute('aria-placeholder') ||
-    el.getAttribute('data-placeholder') ||
-    el.getAttribute('placeholder') ||
-    el.getAttribute('title') ||
-    getAssociatedInputLabel(el) ||
-    (el as HTMLElement).innerText ||
-    el.tagName
-  )
-    .replace(/\s+/g, ' ')
-    .trim();
-  return text.slice(0, 60) || el.tagName.toLowerCase();
-}
-
-const VIDEO_FS_STYLE_ID = 'vectra-video-fs-style';
-let videoFsEscWired = false;
-
-function getFullscreenVideoHost(): HTMLElement | null {
-  const yt = document.querySelector<HTMLElement>('#movie_player, .html5-video-player');
-  if (yt) return yt;
-  const videos = Array.from(document.querySelectorAll<HTMLVideoElement>('video'))
-    .filter((v) => {
-      const r = v.getBoundingClientRect();
-      return r.width >= 180 && r.height >= 100;
-    })
-    .sort((a, b) => {
-      const ra = a.getBoundingClientRect();
-      const rb = b.getBoundingClientRect();
-      return rb.width * rb.height - ra.width * ra.height;
-    });
-  const best = videos[0];
-  if (!best) return null;
-  return (best.closest('[data-a-target="video-player"], .video-player, .vp-video-wrapper') as HTMLElement | null) ?? best;
-}
-
-function exitVideoViewportFullscreen(): boolean {
-  const hadStyle = Boolean(document.getElementById(VIDEO_FS_STYLE_ID));
-  document.getElementById(VIDEO_FS_STYLE_ID)?.remove();
-  document.querySelectorAll('[data-vectra-video-fs]').forEach((el) => {
-    el.removeAttribute('data-vectra-video-fs');
-  });
-  return hadStyle;
-}
-
-function setVideoViewportFullscreen(mode: 'enter' | 'exit' | 'toggle'): {
-  ok: boolean;
-  active: boolean;
-  message: string;
-} {
-  const currentlyActive = Boolean(document.getElementById(VIDEO_FS_STYLE_ID));
-  const wantEnter = mode === 'enter' ? true : mode === 'exit' ? false : !currentlyActive;
-  if (!wantEnter) {
-    exitVideoViewportFullscreen();
-    return { ok: true, active: false, message: 'Exited video full screen (vectra-fs:off)' };
-  }
-  const host = getFullscreenVideoHost();
-  if (!host) {
-    return { ok: false, active: false, message: 'No video player found on this page.' };
-  }
-  exitVideoViewportFullscreen();
-  host.setAttribute('data-vectra-video-fs', '1');
-  const style = document.createElement('style');
-  style.id = VIDEO_FS_STYLE_ID;
-  style.textContent = `
-    html, body { overflow: hidden !important; }
-    ytd-masthead, #masthead-container, #secondary, #below, tp-yt-app-drawer, #guide { display: none !important; }
-    [data-vectra-video-fs="1"] {
-      position: fixed !important;
-      inset: 0 !important;
-      width: 100vw !important;
-      height: 100vh !important;
-      max-width: none !important;
-      max-height: none !important;
-      margin: 0 !important;
-      padding: 0 !important;
-      z-index: 2147483640 !important;
-      background: #000000 !important;
-    }
-    [data-vectra-video-fs="1"] .html5-video-container,
-    [data-vectra-video-fs="1"] video,
-    video[data-vectra-video-fs="1"] {
-      width: 100vw !important;
-      height: 100vh !important;
-      left: 0 !important;
-      top: 0 !important;
-      object-fit: contain !important;
-    }
-  `;
-  document.documentElement.appendChild(style);
-  if (!videoFsEscWired) {
-    videoFsEscWired = true;
-    window.addEventListener(
-      'keydown',
-      (ev) => {
-        if (ev.isTrusted && ev.key === 'Escape' && document.getElementById(VIDEO_FS_STYLE_ID)) {
-          exitVideoViewportFullscreen();
-        }
-      },
-      true
-    );
-  }
-  return { ok: true, active: true, message: 'Entered video full screen (vectra-fs:on)' };
-}
+export { wasRecentAgentAction } from './adapters/dom-primitives';
+export { attachFilesIntoPage, findTargetImageInfo, pasteImageIntoPage } from './adapters/docs-media';
 
 export async function executeContentAction(action: AgentAction): Promise<ActionExecResult> {
   markAgentAction();
@@ -1370,11 +943,27 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
 
     case 'zoom': {
       const excaliCanvas = document.querySelector<HTMLCanvasElement>('canvas.excalidraw__canvas');
-      if (!excaliCanvas) {
-        return { ok: false, message: 'No Excalidraw canvas on this page.' };
+      if (excaliCanvas) {
+        const dir = action.direction ?? 'fit';
+        return await controlExcalidrawCanvasView(excaliCanvas, dir);
       }
-      const dir = action.direction ?? 'fit';
-      return await controlExcalidrawCanvasView(excaliCanvas, dir);
+      if (isGoogleDocsPage()) {
+        return await controlGoogleDocsZoom(action.direction ?? 'out', action.factor);
+      }
+      const mapZoomRes = await clickMapZoomButton(action.direction);
+      if (mapZoomRes) return mapZoomRes;
+      return { ok: false, message: 'No Excalidraw canvas, Google Docs zoom bar, or map zoom widget on this page.' };
+    }
+
+    case 'resize_image': {
+      if (isGoogleDocsPage()) {
+        return await resizeImageInGoogleDocs({
+          direction: action.direction,
+          widthInches: action.widthInches,
+          percent: action.percent,
+        });
+      }
+      return { ok: false, message: 'Image resizing is supported on Google Docs (select the image first).' };
     }
 
     case 'press': {
@@ -2111,11 +1700,35 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
       const query = action.text.trim();
       if (!query) return { ok: false, message: 'No text provided to locate.' };
       const maxMatches = Math.max(1, Math.min(12, action.maxMatches ?? 6));
-      const rects = findVisibleTextRects(query, maxMatches);
+      let rects = findVisibleTextRects(query, maxMatches);
+      // On YouTube playlists/courses, jump straight to off-screen matching video titles (above OR below viewport)
+      if (rects.length === 0 && /(?:^|\.)youtube\.com$/i.test(location.hostname)) {
+        const qLow = query.toLowerCase();
+        const anchors = Array.from(
+          document.querySelectorAll<HTMLAnchorElement>(
+            'ytd-playlist-video-renderer a#video-title, ytd-playlist-panel-video-renderer a#wc-endpoint, a.yt-lockup-metadata-view-model__title, a.yt-lockup-metadata-view-model-wiz__title, ytd-rich-item-renderer a#video-title-link'
+          )
+        );
+        const matchEl = anchors.find((a) => {
+          const t = (a.getAttribute('title') || a.textContent || '').toLowerCase();
+          return t.includes(qLow);
+        });
+        if (matchEl) {
+          matchEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          await new Promise((r) => setTimeout(r, 380));
+          rects = findVisibleTextRects(query, maxMatches);
+          if (rects.length === 0) {
+            const mr = matchEl.getBoundingClientRect();
+            if (mr.width > 0 && mr.height > 0) {
+              rects = [{ x: mr.left, y: mr.top, w: mr.width, h: mr.height }];
+            }
+          }
+        }
+      }
       if (rects.length === 0) {
         return {
           ok: false,
-          message: `Could not find "${query}" visible on this page. Try scrolling or checking spelling.`,
+          message: `Could not find "${query}" on this page. Check the full playlist index or try scrolling up/down.`,
         };
       }
       const first = rects[0]!;
@@ -2268,6 +1881,20 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
       visualGuide.clearAnnotations();
       return { ok: true, message: 'Cleared visual annotations' };
 
+    case 'clear_canvas': {
+      const canvas = findPrimaryCanvas();
+      if (!canvas) {
+        return {
+          ok: false,
+          message: 'No whiteboard canvas found on this page.',
+        };
+      }
+      const cleared = await clearExcalidrawCanvas(canvas);
+      return cleared.ok
+        ? { ok: true, message: cleared.alreadyEmpty ? 'Canvas is already clear.' : 'Cleared Excalidraw canvas.' }
+        : { ok: false, message: 'Could not clear the canvas — click the canvas and try again.' };
+    }
+
     case 'drag': {
       const canvas = findPrimaryCanvas();
       if (!canvas) {
@@ -2285,6 +1912,19 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
           : action.tool;
       if (effectiveTool && effectiveTool !== 'none') {
         await selectCanvasTool(effectiveTool);
+      }
+      // On Excalidraw, newly pasted diagrams remain group-selected as ONE block!
+      // When moving a single element/label (e.g. "move Matrix down"), press Escape first
+      // so we deselect the group instead of dragging the entire diagram together!
+      const isExcaliDrag = canvas.classList.contains('excalidraw__canvas');
+      const dragDesc = `${action.reason ?? ''} ${action.label ?? ''}`.toLowerCase();
+      const wantsWholeGroup = /\b(whole|entire|all|everything|group|full\s+diagram|all\s+shapes|entire\s+drawing)\b/.test(
+        dragDesc
+      );
+      if (isExcaliDrag && effectiveTool === 'select' && !wantsWholeGroup) {
+        markAgentAction();
+        dispatchKeyCombo(document.activeElement ?? canvas, 'Escape');
+        await new Promise((r) => setTimeout(r, 60));
       }
       if (action.tool === 'text') {
         if (action.label) {
@@ -2345,29 +1985,80 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
     }
 
     case 'draw_shapes': {
+      // Native editable vector shapes on draw.io / diagrams.net via `<mxGraphModel>` XML clipboard paste!
+      // (draw.io uses mxGraph SVG rather than HTML <canvas>, so never fall back to pasting flat PNG images.)
+      const drawIoContainer =
+        isDrawIoUrl(location.href) || Boolean(document.querySelector('.geDiagramContainer'))
+          ? document.querySelector<HTMLElement>('.geDiagramContainer, .mxGraphContainer') ?? document.body
+          : null;
+      if (drawIoContainer && !document.querySelector('canvas.excalidraw__canvas')) {
+        const dr = drawIoContainer.getBoundingClientRect();
+        const cx = Math.max(80, Math.round(dr.left + dr.width / 2));
+        const cy = Math.max(80, Math.round(dr.top + dr.height / 2));
+        await visualGuide.moveTo(cx, cy, 'Draw on draw.io');
+        markAgentAction();
+        drawIoContainer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
+        drawIoContainer.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
+        drawIoContainer.focus?.({ preventScroll: true });
+        await new Promise((r) => setTimeout(r, 80));
+
+        if (action.clearCanvas) {
+          const isMac = /mac/i.test(navigator.platform || navigator.userAgent);
+          dispatchKeyCombo(document.activeElement ?? drawIoContainer, 'a', [isMac ? 'meta' : 'ctrl']);
+          await new Promise((r) => setTimeout(r, 60));
+          dispatchKeyCombo(document.activeElement ?? drawIoContainer, 'Backspace');
+          await new Promise((r) => setTimeout(r, 90));
+        }
+
+        const beforeSvgNodes = drawIoContainer.querySelectorAll('svg g').length;
+        const logicGate = matchDrawIoLogicGateXml(`${action.reason ?? ''} ${action.shapes.map((s) => s.label ?? '').join(' ')}`);
+        const built = logicGate
+          ? { xml: logicGate.xml, cellCount: 1, label: logicGate.label }
+          : { ...buildMxGraphClipboardXml(action.shapes, Math.max(800, dr.width || 1200), Math.max(520, dr.height || 720)), label: `${action.shapes.length} shape(s)` };
+
+        const mxfileXml = `<mxfile><diagram name="Page-1">${built.xml}</diagram></mxfile>`;
+        const dt = new DataTransfer();
+        dt.items.add(new File([mxfileXml], 'vectra-diagram.drawio', { type: 'application/xml' }));
+        markAgentAction();
+        drawIoContainer.dispatchEvent(
+          new DragEvent('dragover', {
+            bubbles: true,
+            cancelable: true,
+            clientX: cx,
+            clientY: cy,
+            dataTransfer: dt,
+          })
+        );
+        drawIoContainer.dispatchEvent(
+          new DragEvent('drop', {
+            bubbles: true,
+            cancelable: true,
+            clientX: cx,
+            clientY: cy,
+            dataTransfer: dt,
+          })
+        );
+        await new Promise((r) => setTimeout(r, 420));
+        const afterSvgNodes = drawIoContainer.querySelectorAll('svg g').length;
+        if (afterSvgNodes > beforeSvgNodes) {
+          return {
+            ok: true,
+            message: `Placed editable native draw.io ${built.label} (${afterSvgNodes - beforeSvgNodes} new mxGraph group(s), verified vector shapes)`,
+          };
+        }
+        return {
+          ok: false,
+          message: `draw.io did not render the dropped XML (${built.label}) — make sure a blank diagram tab is active and unlocked.`,
+        };
+      }
+
       const canvas = findPrimaryCanvas();
       if (!canvas) {
         return { ok: false, message: 'No drawing canvas found on this page — emit draw_diagram (SVG) instead.' };
       }
 
       if (action.clearCanvas) {
-        await exitCanvasTextEditor();
-        const cr = canvas.getBoundingClientRect();
-        const ccx = cr.left + cr.width / 2;
-        const ccy = cr.top + cr.height / 2;
-        markAgentAction();
-        canvas.dispatchEvent(new PointerEvent('pointerdown', makePointerInit(ccx, ccy, 1)));
-        canvas.dispatchEvent(new MouseEvent('mousedown', makePointerInit(ccx, ccy, 1)));
-        canvas.dispatchEvent(new PointerEvent('pointerup', makePointerInit(ccx, ccy, 0)));
-        canvas.dispatchEvent(new MouseEvent('mouseup', makePointerInit(ccx, ccy, 0)));
-        await new Promise((r) => setTimeout(r, 60));
-        const isMac = /mac/i.test(navigator.platform || navigator.userAgent);
-        markAgentAction();
-        dispatchKeyCombo(document.activeElement ?? canvas, 'a', [isMac ? 'meta' : 'ctrl']);
-        await new Promise((r) => setTimeout(r, 50));
-        markAgentAction();
-        dispatchKeyCombo(document.activeElement ?? canvas, 'Backspace');
-        await new Promise((r) => setTimeout(r, 110));
+        await clearExcalidrawCanvas(canvas);
       }
 
       const beforeFp = getCanvasFingerprint(canvas);
@@ -2402,6 +2093,11 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
               await exitCanvasTextEditor();
               await selectCanvasTool('select');
               const fitRes = await controlExcalidrawCanvasView(canvas, 'fit');
+              // Deselect newly pasted group so a follow-up single-label drag ("move Matrix down")
+              // moves ONLY that element instead of dragging the entire diagram!
+              markAgentAction();
+              dispatchKeyCombo(document.activeElement ?? canvas, 'Escape');
+              await new Promise((r) => setTimeout(r, 50));
               return {
                 ok: true,
                 message: `${action.clearCanvas ? 'Cleared canvas & pasted' : 'Placed'} ${payload.elements.length} editable Excalidraw element(s) (${fitRes.ok ? 'auto-fitted to view' : 'verified native scene'})`,
@@ -2475,6 +2171,9 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
       if (canvas.classList.contains('excalidraw__canvas')) {
         await selectCanvasTool('select');
         await controlExcalidrawCanvasView(canvas, 'fit');
+        markAgentAction();
+        dispatchKeyCombo(document.activeElement ?? canvas, 'Escape');
+        await new Promise((r) => setTimeout(r, 50));
       }
 
       const afterFp = getCanvasFingerprint(canvas);
@@ -2496,1135 +2195,5 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
 
     default:
       return { ok: false, message: `Action ${action.type} is handled by background worker` };
-  }
-}
-
-function findVisibleTextRects(query: string, maxMatches: number): ElementRect[] {
-  const lowerQ = query.toLowerCase();
-  const useWordBoundary = query.length <= 5 && /^[a-z0-9]+$/i.test(query);
-  const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const wordRe = useWordBoundary ? new RegExp(`\\b${escaped}\\b`, 'i') : null;
-  const results: ElementRect[] = [];
-
-  const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT, {
-    acceptNode(node) {
-      const parent = node.parentElement;
-      if (!parent) return NodeFilter.FILTER_REJECT;
-      const tag = parent.tagName;
-      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'SVG' || tag === 'TEXTAREA') {
-        return NodeFilter.FILTER_REJECT;
-      }
-      if (parent.closest('#vectra-overlay-root, #vectra-annotations-root, #vectra-mask-root')) {
-        return NodeFilter.FILTER_REJECT;
-      }
-      const style = window.getComputedStyle(parent);
-      if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
-        return NodeFilter.FILTER_REJECT;
-      }
-      const val = node.nodeValue ?? '';
-      if (!val.toLowerCase().includes(lowerQ)) return NodeFilter.FILTER_REJECT;
-      if (wordRe && !wordRe.test(val)) return NodeFilter.FILTER_REJECT;
-      return NodeFilter.FILTER_ACCEPT;
-    },
-  });
-
-  let node: Node | null;
-  while ((node = walker.nextNode()) && results.length < maxMatches) {
-    const val = node.nodeValue ?? '';
-    const lowerVal = val.toLowerCase();
-    let searchFrom = 0;
-    while (searchFrom < val.length && results.length < maxMatches) {
-      const idx = lowerVal.indexOf(lowerQ, searchFrom);
-      if (idx === -1) break;
-      searchFrom = idx + Math.max(1, query.length);
-      if (wordRe) {
-        const before = idx > 0 ? val[idx - 1]! : ' ';
-        const after = idx + query.length < val.length ? val[idx + query.length]! : ' ';
-        if (/[a-z0-9]/i.test(before) || /[a-z0-9]/i.test(after)) continue;
-      }
-      try {
-        const range = document.createRange();
-        range.setStart(node, idx);
-        range.setEnd(node, idx + query.length);
-        const rects = range.getClientRects();
-        for (const r of rects) {
-          if (r.width >= 4 && r.height >= 4 && r.right > 0 && r.left < window.innerWidth) {
-            results.push({ x: r.left, y: r.top, w: r.width, h: r.height });
-            break;
-          }
-        }
-      } catch {
-        // ignore invalid range
-      }
-    }
-  }
-  // Split-node fallback: match phrases spanning inline tags (e.g. <span>0%</span> of <span>15 GB</span> used)
-  if (results.length === 0 && lowerQ.length >= 3) {
-    const els = document.querySelectorAll('a, button, span, div, p, h1, h2, h3, h4, h5, h6, label, td, th, li, time');
-    let bestEl: Element | null = null;
-    let bestLen = Infinity;
-    for (const el of els) {
-      if (el.closest('#vectra-overlay-root, #vectra-annotations-root, #vectra-mask-root')) continue;
-      const r = el.getBoundingClientRect();
-      if (r.width < 4 || r.height < 4 || r.width > 460 || r.height > 120) continue;
-      if (r.right <= 0 || r.left >= window.innerWidth || r.bottom <= 0 || r.top >= window.innerHeight) continue;
-      const style = window.getComputedStyle(el);
-      if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) continue;
-      const norm = normalizeTextForMatch(el.textContent ?? '');
-      if (!norm || !norm.includes(lowerQ)) continue;
-      if (norm.length < bestLen) {
-        bestLen = norm.length;
-        bestEl = el;
-      }
-    }
-    if (bestEl) {
-      const r = bestEl.getBoundingClientRect();
-      results.push({ x: r.left, y: r.top, w: r.width, h: r.height });
-    }
-  }
-  return results;
-}
-
-function findSemanticVisualTarget(
-  query: string,
-  contextText: string
-): { el: Element; rect: ElementRect; label: string } | null {
-  const selector =
-    'a, button, span, div, p, h1, h2, h3, h4, h5, h6, label, td, th, li, time, progress, meter, [role="progressbar"], [role="meter"], [role="status"], [aria-label]';
-  const viewport = { width: window.innerWidth, height: window.innerHeight };
-  let best: { el: Element; rect: ElementRect; label: string; score: number } | null = null;
-
-  for (const el of document.querySelectorAll(selector)) {
-    if (el.closest('#vectra-overlay-root, #vectra-annotations-root, #vectra-mask-root')) continue;
-    const r = el.getBoundingClientRect();
-    if (r.width < 8 || r.height < 8 || r.width > 460 || r.height > 140) continue;
-    if (r.right <= 0 || r.left >= viewport.width) continue;
-    const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) continue;
-
-    const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 140);
-    const ariaLabel = el.getAttribute('aria-label') ?? undefined;
-    const title = el.getAttribute('title') ?? el.getAttribute('data-tooltip') ?? undefined;
-    const href = el instanceof HTMLAnchorElement ? el.href : undefined;
-    const role = el.getAttribute('role') ?? (el.tagName === 'PROGRESS' || el.tagName === 'METER' ? el.tagName.toLowerCase() : undefined);
-    if (!text && !ariaLabel && !title && role !== 'progressbar' && role !== 'meter') continue;
-
-    const isLeaf = el.children.length === 0 || el.tagName === 'A' || el.tagName === 'BUTTON' || role === 'progressbar' || role === 'meter';
-    const score = scoreVisualTextCandidate(
-      query,
-      {
-        text,
-        ariaLabel,
-        title,
-        href,
-        role,
-        tag: el.tagName.toLowerCase(),
-        rect: { x: r.left, y: r.top, w: r.width, h: r.height },
-        viewport,
-        isLeaf,
-      },
-      contextText
-    );
-    if (score >= 48 && (!best || score > best.score)) {
-      best = {
-        el,
-        rect: { x: r.left, y: r.top, w: r.width, h: r.height },
-        label: (text || ariaLabel || title || role || 'element').slice(0, 60),
-        score,
-      };
-    }
-  }
-  return best ? { el: best.el, rect: best.rect, label: best.label } : null;
-}
-
-function getVisibleMetricHints(): string[] {
-  const hints: string[] = [];
-  const seen = new Set<string>();
-  for (const el of document.querySelectorAll('a, button, span, div, [role="progressbar"], [role="meter"]')) {
-    if (hints.length >= 6) break;
-    if (el.closest('#vectra-overlay-root, #vectra-annotations-root, #vectra-mask-root')) continue;
-    const r = el.getBoundingClientRect();
-    if (r.width < 12 || r.height < 10 || r.width > 340 || r.height > 72) continue;
-    if (r.bottom <= 0 || r.top >= window.innerHeight || r.right <= 0 || r.left >= window.innerWidth) continue;
-    const t = (el.textContent || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
-    if (!t || t.length > 50 || seen.has(t) || !isMetricOrStatusText(t)) continue;
-    seen.add(t);
-    hints.push(`"${t}"`);
-  }
-  return hints;
-}
-
-function normToPx(x: number, y: number): { x: number; y: number } {
-  return {
-    x: Math.max(4, Math.min(window.innerWidth - 4, (x / 1000) * window.innerWidth)),
-    y: Math.max(4, Math.min(window.innerHeight - 4, (y / 1000) * window.innerHeight)),
-  };
-}
-
-function getCanvasFingerprint(canvas: HTMLCanvasElement): string | null {
-  try {
-    // Excalidraw renders committed shapes on the static canvas underneath the interactive overlay.
-    // Use 256x256 so even small standalone text labels like "NP" produce a distinct hash!
-    const renderCanvas =
-      document.querySelector<HTMLCanvasElement>('canvas.excalidraw__canvas.static') ?? canvas;
-    if (renderCanvas.width === 0 || renderCanvas.height === 0) return null;
-    const probe = document.createElement('canvas');
-    probe.width = 256;
-    probe.height = 256;
-    const ctx = probe.getContext('2d');
-    if (!ctx) return null;
-    ctx.drawImage(renderCanvas, 0, 0, 256, 256);
-    const data = ctx.getImageData(0, 0, 256, 256).data;
-    let hash = 2166136261;
-    for (let i = 0; i < data.length; i += 4) {
-      hash ^= (data[i]! << 16) ^ (data[i + 1]! << 8) ^ data[i + 2]! ^ (data[i + 3]! << 24);
-      hash = Math.imul(hash, 16777619);
-    }
-    return `${hash >>> 0}:${data.length}`;
-  } catch {
-    return null;
-  }
-}
-
-function findPrimaryCanvas(): HTMLCanvasElement | null {
-  const interactiveExcali = document.querySelector<HTMLCanvasElement>(
-    'canvas.excalidraw__canvas.interactive'
-  );
-  if (interactiveExcali) {
-    const r = interactiveExcali.getBoundingClientRect();
-    if (r.width > 120 && r.height > 120) return interactiveExcali;
-  }
-  const canvases = Array.from(
-    document.querySelectorAll<HTMLCanvasElement>('canvas.excalidraw__canvas, canvas')
-  ).filter((c) => {
-    const r = c.getBoundingClientRect();
-    return r.width > 160 && r.height > 120 && r.bottom > 0 && r.top < window.innerHeight;
-  });
-  canvases.sort((a, b) => {
-    const ra = a.getBoundingClientRect();
-    const rb = b.getBoundingClientRect();
-    return rb.width * rb.height - ra.width * ra.height;
-  });
-  return canvases[0] ?? null;
-}
-
-const TOOL_SPEC: Record<string, { labelRe: RegExp; key: string }> = {
-  select: { labelRe: /\bselection\b|\bselect\b/i, key: 'v' },
-  hand: { labelRe: /\bhand\b|\bpan\b/i, key: 'h' },
-  rectangle: { labelRe: /\brectangle\b/i, key: 'r' },
-  ellipse: { labelRe: /\bellipse\b|\bcircle\b/i, key: 'o' },
-  diamond: { labelRe: /\bdiamond\b/i, key: 'd' },
-  arrow: { labelRe: /\barrow\b/i, key: 'a' },
-  line: { labelRe: /\bline\b/i, key: 'l' },
-  pen: { labelRe: /\bfreedraw\b|\bdraw\b|\bpencil\b|\bpen\b/i, key: 'p' },
-  text: { labelRe: /\btext\b/i, key: 't' },
-};
-
-async function dispatchCanvasWheelPan(
-  canvas: HTMLCanvasElement,
-  totalDeltaX: number,
-  totalDeltaY: number
-): Promise<void> {
-  const r = canvas.getBoundingClientRect();
-  const cx = r.left + r.width / 2;
-  const cy = r.top + r.height / 2;
-  const steps = 6;
-  const stepX = totalDeltaX / steps;
-  const stepY = totalDeltaY / steps;
-  markAgentAction();
-  for (let i = 0; i < steps; i++) {
-    canvas.dispatchEvent(
-      new WheelEvent('wheel', {
-        bubbles: true,
-        cancelable: true,
-        composed: true,
-        clientX: cx,
-        clientY: cy,
-        deltaX: stepX,
-        deltaY: stepY,
-        deltaMode: WheelEvent.DOM_DELTA_PIXEL,
-      })
-    );
-    await new Promise((res) => setTimeout(res, 18));
-  }
-  await new Promise((res) => setTimeout(res, 80));
-}
-
-function findExcalidrawZoomButton(kind: 'in' | 'out' | 'reset'): HTMLButtonElement | null {
-  const selectors: Record<'in' | 'out' | 'reset', string[]> = {
-    in: ['button[aria-label*="Zoom in" i]', '[data-testid="zoom-in-button"]', 'button[title*="Zoom in" i]'],
-    out: ['button[aria-label*="Zoom out" i]', '[data-testid="zoom-out-button"]', 'button[title*="Zoom out" i]'],
-    reset: ['button[aria-label*="Reset zoom" i]', '[data-testid="reset-zoom-button"]', 'button[title*="Reset zoom" i]'],
-  };
-  for (const sel of selectors[kind]) {
-    const btn = document.querySelector<HTMLButtonElement>(sel);
-    if (btn) return btn;
-  }
-  if (kind === 'reset') {
-    const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('button'));
-    const pctBtn = buttons.find((b) => {
-      const r = b.getBoundingClientRect();
-      if (r.width < 20 || r.height < 16 || r.top < window.innerHeight * 0.65) return false;
-      return /^\d{1,3}%$/.test((b.innerText ?? '').trim());
-    });
-    if (pctBtn) return pctBtn;
-  }
-  return null;
-}
-
-function readExcalidrawZoomPct(): number | null {
-  const resetBtn = findExcalidrawZoomButton('reset');
-  const txt = `${resetBtn?.innerText ?? ''} ${resetBtn?.getAttribute('aria-label') ?? ''}`;
-  const m = /(\d{1,4})\s*%/.exec(txt);
-  return m?.[1] ? Number(m[1]) : null;
-}
-
-async function prepareExcalidrawCanvasCenter(canvas: HTMLCanvasElement): Promise<{ cx: number; cy: number }> {
-  const zoomPct = readExcalidrawZoomPct();
-  // Never paste images or diagrams onto a tiny 10% zoomed-out or overly zoomed-in canvas
-  if (zoomPct !== null && (zoomPct < 45 || zoomPct > 180)) {
-    const resetBtn = findExcalidrawZoomButton('reset');
-    if (resetBtn) {
-      markAgentAction();
-      resetBtn.click();
-      await new Promise((r) => setTimeout(r, 110));
-    }
-  }
-  const r = canvas.getBoundingClientRect();
-  const cx = r.left + r.width / 2;
-  const cy = r.top + r.height / 2;
-  // Excalidraw pastes clipboard images & scenes at the last pointermove position (defaults to 0,0!)
-  markAgentAction();
-  canvas.dispatchEvent(new PointerEvent('pointermove', makePointerInit(cx, cy, 0)));
-  canvas.dispatchEvent(new MouseEvent('mousemove', makePointerInit(cx, cy, 0)));
-  await new Promise((r) => setTimeout(r, 30));
-  return { cx, cy };
-}
-
-async function clickExcalidrawContextMenuItem(
-  canvas: HTMLCanvasElement,
-  labelPattern: RegExp
-): Promise<boolean> {
-  const r = canvas.getBoundingClientRect();
-  const cx = r.left + r.width / 2;
-  const cy = r.top + r.height / 2;
-  markAgentAction();
-  canvas.dispatchEvent(
-    new MouseEvent('contextmenu', {
-      bubbles: true,
-      cancelable: true,
-      view: window,
-      clientX: cx,
-      clientY: cy,
-      button: 2,
-    })
-  );
-  await new Promise((res) => setTimeout(res, 110));
-
-  const items = Array.from(
-    document.querySelectorAll<HTMLElement>(
-      '.context-menu button, .context-menu [role="menuitem"], .context-menu-item, [role="menuitem"]'
-    )
-  ).filter((el) => !el.closest('#vectra-overlay-root, #vectra-annotations-root, #vectra-mask-root'));
-  const target = items.find((el) => labelPattern.test((el.innerText ?? el.textContent ?? '').replace(/\s+/g, ' ').trim()));
-  if (target) {
-    markAgentAction();
-    target.click();
-    await new Promise((res) => setTimeout(res, 140));
-    return true;
-  }
-  markAgentAction();
-  dispatchKeyCombo(document.activeElement ?? canvas, 'Escape');
-  await new Promise((res) => setTimeout(res, 60));
-  return false;
-}
-
-function dispatchShiftDigitShortcut(canvas: HTMLCanvasElement, digit: '1' | '2'): void {
-  const key = digit === '1' ? '!' : '@';
-  const keyCode = digit === '1' ? 49 : 50;
-  const init: KeyboardEventInit = {
-    key,
-    code: `Digit${digit}`,
-    keyCode,
-    which: keyCode,
-    shiftKey: true,
-    bubbles: true,
-    cancelable: true,
-  };
-  markAgentAction();
-  canvas.dispatchEvent(new KeyboardEvent('keydown', init));
-  canvas.dispatchEvent(new KeyboardEvent('keyup', init));
-}
-
-async function controlExcalidrawCanvasView(
-  canvas: HTMLCanvasElement,
-  mode: 'in' | 'out' | 'reset' | 'fit' | 'selection'
-): Promise<ActionExecResult> {
-  await exitCanvasTextEditor();
-  const beforePct = readExcalidrawZoomPct();
-  const beforeFp = getCanvasFingerprint(canvas);
-
-  if (mode === 'reset') {
-    const btn = findExcalidrawZoomButton('reset');
-    if (btn) {
-      markAgentAction();
-      btn.click();
-      await new Promise((r) => setTimeout(r, 120));
-      const pct = readExcalidrawZoomPct();
-      return { ok: true, message: `Reset Excalidraw canvas zoom to ${pct ?? 100}%` };
-    }
-    const isMac = /mac/i.test(navigator.platform || navigator.userAgent);
-    markAgentAction();
-    dispatchKeyCombo(canvas, '0', [isMac ? 'meta' : 'ctrl']);
-    await new Promise((r) => setTimeout(r, 120));
-    return { ok: true, message: `Reset Excalidraw canvas zoom (${readExcalidrawZoomPct() ?? 100}%)` };
-  }
-
-  if (mode === 'in' || mode === 'out') {
-    const btn = findExcalidrawZoomButton(mode);
-    if (btn) {
-      markAgentAction();
-      btn.click();
-      await new Promise((r) => setTimeout(r, 100));
-      return {
-        ok: true,
-        message: `Zoomed Excalidraw canvas ${mode} (${readExcalidrawZoomPct() ?? '?'}%)`,
-      };
-    }
-    const r = canvas.getBoundingClientRect();
-    markAgentAction();
-    canvas.dispatchEvent(
-      new WheelEvent('wheel', {
-        bubbles: true,
-        cancelable: true,
-        composed: true,
-        clientX: r.left + r.width / 2,
-        clientY: r.top + r.height / 2,
-        ctrlKey: true,
-        deltaY: mode === 'in' ? -240 : 240,
-        deltaMode: WheelEvent.DOM_DELTA_PIXEL,
-      })
-    );
-    await new Promise((r) => setTimeout(r, 120));
-    return { ok: true, message: `Zoomed Excalidraw canvas ${mode} (${readExcalidrawZoomPct() ?? '?'}%)` };
-  }
-
-  const changedSinceStart = () => {
-    const afterPct = readExcalidrawZoomPct();
-    const afterFp = getCanvasFingerprint(canvas);
-    return (
-      (beforePct !== null && afterPct !== null && afterPct !== beforePct) ||
-      Boolean(beforeFp && afterFp && afterFp !== beforeFp)
-    );
-  };
-
-  if (mode === 'selection') {
-    dispatchShiftDigitShortcut(canvas, '2');
-    await new Promise((r) => setTimeout(r, 140));
-    if (changedSinceStart()) {
-      return {
-        ok: true,
-        message: `Focused selected object on Excalidraw (${readExcalidrawZoomPct() ?? '?'}% zoom)`,
-      };
-    }
-    const clickedSel = await clickExcalidrawContextMenuItem(canvas, /^zoom\s+to\s+selection$/i);
-    if (clickedSel && changedSinceStart()) {
-      return {
-        ok: true,
-        message: `Focused selected object on Excalidraw (${readExcalidrawZoomPct() ?? '?'}% zoom)`,
-      };
-    }
-    // Nothing selected or already centered — fall back automatically to Zoom to Fit so all content is visible!
-  }
-
-  dispatchShiftDigitShortcut(canvas, '1');
-  await new Promise((r) => setTimeout(r, 150));
-  if (!changedSinceStart()) {
-    await clickExcalidrawContextMenuItem(canvas, /^zoom\s+to\s+fit$/i);
-    await new Promise((r) => setTimeout(r, 120));
-  }
-  const finalPct = readExcalidrawZoomPct();
-  return {
-    ok: true,
-    message:
-      mode === 'selection'
-        ? `Centered canvas content in view${finalPct !== null ? ` (${finalPct}% zoom)` : ''}`
-        : `Fitted entire Excalidraw drawing into view${finalPct !== null ? ` (${finalPct}% zoom)` : ''}`,
-  };
-}
-
-async function exitCanvasTextEditor(): Promise<void> {
-  const excaliTa = document.querySelector<HTMLTextAreaElement>('textarea.excalidraw-wysiwyg');
-  const active = document.activeElement;
-  const target =
-    excaliTa ??
-    (active instanceof HTMLTextAreaElement ||
-    active instanceof HTMLInputElement ||
-    (active instanceof HTMLElement && active.isContentEditable)
-      ? active
-      : null);
-  if (target) {
-    markAgentAction();
-    dispatchKeyCombo(target, 'Escape');
-    target.blur();
-    await new Promise((r) => setTimeout(r, 90));
-  }
-}
-
-async function selectCanvasTool(tool: string): Promise<void> {
-  const spec = TOOL_SPEC[tool];
-  if (!spec) return;
-  await exitCanvasTextEditor();
-
-  // 1. Prefer Excalidraw's exact toolbar test-id / radio input when present
-  const testIdMatch = document.querySelector<HTMLElement>(
-    `[data-testid="toolbar-${tool}"], input[type="radio"][aria-label*="${tool}" i]`
-  );
-  if (testIdMatch) {
-    markAgentAction();
-    testIdMatch.click();
-    await new Promise((r) => setTimeout(r, 60));
-    const selected =
-      testIdMatch.getAttribute('aria-checked') === 'true' ||
-      testIdMatch.classList.contains('active') ||
-      (testIdMatch instanceof HTMLInputElement && testIdMatch.checked);
-    if (selected) return;
-  }
-
-  // 2. Prefer clicking the real toolbar button/radio (works even if synthetic keydown is ignored)
-  const controls = Array.from(
-    document.querySelectorAll<HTMLElement>('button, [role="radio"], [role="button"], label')
-  );
-  const match = controls.find((el) => {
-    const r = el.getBoundingClientRect();
-    if (r.width < 16 || r.height < 16 || r.width > 120 || r.height > 80) return false;
-    if (r.bottom <= 0 || r.top >= window.innerHeight) return false;
-    const hint = `${el.getAttribute('aria-label') ?? ''} ${el.getAttribute('title') ?? ''}`;
-    return spec.labelRe.test(hint);
-  });
-  if (match) {
-    markAgentAction();
-    match.click();
-    await new Promise((r) => setTimeout(r, 60));
-    return;
-  }
-
-  // 3. Fallback to Excalidraw keyboard shortcut — NEVER fire single-letter hotkey while text editor is still open!
-  if (document.querySelector('textarea.excalidraw-wysiwyg')) {
-    return;
-  }
-  markAgentAction();
-  dispatchKeyCombo(document.body, spec.key);
-  await new Promise((r) => setTimeout(r, 60));
-}
-
-function makePointerInit(x: number, y: number, buttons: number): PointerEventInit {
-  return {
-    bubbles: true,
-    cancelable: true,
-    view: window,
-    clientX: x,
-    clientY: y,
-    screenX: Math.round(x + window.screenX),
-    screenY: Math.round(y + window.screenY),
-    button: 0,
-    buttons,
-    width: 1,
-    height: 1,
-    pressure: buttons > 0 ? 0.5 : 0,
-    pointerId: 1,
-    pointerType: 'mouse',
-    isPrimary: true,
-  };
-}
-
-async function performPointerDragPath(
-  canvas: HTMLCanvasElement,
-  points: Array<{ x: number; y: number }>,
-  stepsPerSegment = 12
-): Promise<void> {
-  if (points.length < 2) return;
-  const first = points[0]!;
-  await visualGuide.moveTo(first.x, first.y, 'Draw');
-  markAgentAction();
-
-  canvas.dispatchEvent(new PointerEvent('pointermove', makePointerInit(first.x, first.y, 0)));
-  canvas.dispatchEvent(new MouseEvent('mousemove', makePointerInit(first.x, first.y, 0)));
-  canvas.dispatchEvent(new PointerEvent('pointerdown', makePointerInit(first.x, first.y, 1)));
-  canvas.dispatchEvent(new MouseEvent('mousedown', makePointerInit(first.x, first.y, 1)));
-  await new Promise((r) => setTimeout(r, 18));
-
-  for (let i = 0; i < points.length - 1; i++) {
-    const a = points[i]!;
-    const b = points[i + 1]!;
-    const segSteps = Math.max(2, Math.min(24, stepsPerSegment));
-    for (let s = 1; s <= segSteps; s++) {
-      const t = s / segSteps;
-      const px = a.x + (b.x - a.x) * t;
-      const py = a.y + (b.y - a.y) * t;
-      markAgentAction();
-      canvas.dispatchEvent(new PointerEvent('pointermove', makePointerInit(px, py, 1)));
-      canvas.dispatchEvent(new MouseEvent('mousemove', makePointerInit(px, py, 1)));
-      if (s % 2 === 0 || s === segSteps) {
-        await new Promise((r) => setTimeout(r, 10));
-      }
-    }
-  }
-
-  const last = points[points.length - 1]!;
-  markAgentAction();
-  canvas.dispatchEvent(new PointerEvent('pointerup', makePointerInit(last.x, last.y, 0)));
-  canvas.dispatchEvent(new MouseEvent('mouseup', makePointerInit(last.x, last.y, 0)));
-  await visualGuide.moveTo(last.x, last.y, '');
-  await new Promise((r) => setTimeout(r, 70));
-}
-
-async function typeCanvasLabel(
-  canvas: HTMLCanvasElement,
-  cx: number,
-  cy: number,
-  label: string,
-  isStandaloneText: boolean
-): Promise<boolean> {
-  const findEditor = (): HTMLElement | null => {
-    const excaliTa = document.querySelector<HTMLTextAreaElement>('textarea.excalidraw-wysiwyg');
-    if (excaliTa) return excaliTa;
-    const active = document.activeElement;
-    if (
-      active instanceof HTMLTextAreaElement ||
-      active instanceof HTMLInputElement ||
-      (active instanceof HTMLElement && active.isContentEditable)
-    ) {
-      return active;
-    }
-    return null;
-  };
-
-  const waitForEditor = async (timeoutMs = 360): Promise<HTMLElement | null> => {
-    const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
-      const ed = findEditor();
-      if (ed) return ed;
-      await new Promise((r) => setTimeout(r, 45));
-    }
-    return findEditor();
-  };
-
-  let editor: HTMLElement | null = null;
-  if (isStandaloneText) {
-    markAgentAction();
-    canvas.dispatchEvent(new PointerEvent('pointermove', makePointerInit(cx, cy, 0)));
-    canvas.dispatchEvent(new PointerEvent('pointerdown', makePointerInit(cx, cy, 1)));
-    canvas.dispatchEvent(new MouseEvent('mousedown', makePointerInit(cx, cy, 1)));
-    canvas.dispatchEvent(new PointerEvent('pointerup', makePointerInit(cx, cy, 0)));
-    canvas.dispatchEvent(new MouseEvent('mouseup', makePointerInit(cx, cy, 0)));
-    canvas.dispatchEvent(new MouseEvent('click', makePointerInit(cx, cy, 0)));
-    editor = await waitForEditor(360);
-    if (!editor) {
-      // Retry once with double-click in case Excalidraw ignored the first single click
-      markAgentAction();
-      canvas.dispatchEvent(new MouseEvent('click', { ...makePointerInit(cx, cy, 0), detail: 1 }));
-      canvas.dispatchEvent(new MouseEvent('click', { ...makePointerInit(cx, cy, 0), detail: 2 }));
-      canvas.dispatchEvent(new MouseEvent('dblclick', { ...makePointerInit(cx, cy, 0), detail: 2 }));
-      editor = await waitForEditor(260);
-    }
-  } else {
-    // Excalidraw opens bound text inside the just-drawn shape on Enter
-    markAgentAction();
-    dispatchKeyCombo(document.activeElement ?? canvas, 'Enter');
-    editor = await waitForEditor(180);
-    if (!editor) {
-      markAgentAction();
-      canvas.dispatchEvent(new PointerEvent('pointermove', makePointerInit(cx, cy, 0)));
-      canvas.dispatchEvent(new PointerEvent('pointerdown', makePointerInit(cx, cy, 1)));
-      canvas.dispatchEvent(new MouseEvent('mousedown', makePointerInit(cx, cy, 1)));
-      canvas.dispatchEvent(new PointerEvent('pointerup', makePointerInit(cx, cy, 0)));
-      canvas.dispatchEvent(new MouseEvent('mouseup', makePointerInit(cx, cy, 0)));
-      canvas.dispatchEvent(new MouseEvent('click', { ...makePointerInit(cx, cy, 0), detail: 1 }));
-      canvas.dispatchEvent(new MouseEvent('click', { ...makePointerInit(cx, cy, 0), detail: 2 }));
-      canvas.dispatchEvent(new MouseEvent('dblclick', { ...makePointerInit(cx, cy, 0), detail: 2 }));
-      editor = await waitForEditor(280);
-    }
-  }
-
-  if (!editor) return false;
-  markAgentAction();
-  editor.focus({ preventScroll: true });
-  if (editor instanceof HTMLTextAreaElement || editor instanceof HTMLInputElement) {
-    setNativeInputValue(editor, label);
-    editor.dispatchEvent(new Event('input', { bubbles: true }));
-    editor.dispatchEvent(new Event('change', { bubbles: true }));
-  } else {
-    document.execCommand?.('insertText', false, label);
-    editor.dispatchEvent(new Event('input', { bubbles: true }));
-  }
-  await new Promise((r) => setTimeout(r, 60));
-  markAgentAction();
-  dispatchKeyCombo(editor, 'Escape');
-  editor.blur();
-  await new Promise((r) => setTimeout(r, 60));
-  return true;
-}
-
-async function dataUrlToPngBlob(dataUrl: string, svgFallback?: string): Promise<Blob> {
-  // Rasterize SVGs (or non-PNG images) via an HTML canvas so ClipboardItem('image/png') & Excalidraw accept them universally
-  const needsRasterize =
-    dataUrl.startsWith('data:image/svg+xml') ||
-    !dataUrl.startsWith('data:image/png');
-
-  if (!needsRasterize) {
-    const resp = await fetch(dataUrl);
-    return await resp.blob();
-  }
-
-  return await new Promise<Blob>((resolve, reject) => {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
-      const w = Math.max(1, img.naturalWidth || 1200);
-      const h = Math.max(1, img.naturalHeight || 720);
-      const canvas = document.createElement('canvas');
-      canvas.width = w;
-      canvas.height = h;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        reject(new Error('Could not create canvas context for PNG conversion'));
-        return;
-      }
-      if (dataUrl.startsWith('data:image/svg+xml')) {
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, w, h);
-      }
-      ctx.drawImage(img, 0, 0, w, h);
-      canvas.toBlob((blob) => {
-        if (blob) resolve(blob);
-        else reject(new Error('Canvas PNG export returned empty blob'));
-      }, 'image/png');
-    };
-    img.onerror = () => {
-      if (svgFallback) {
-        resolve(new Blob([svgFallback], { type: 'image/svg+xml' }));
-      } else {
-        reject(new Error('Failed to decode generated image for pasting'));
-      }
-    };
-    img.src = dataUrl;
-  });
-}
-
-export function findTargetImageInfo(target: {
-  id?: number;
-  label?: string;
-  x?: number;
-  y?: number;
-}): { ok: boolean; url?: string; alt?: string; message?: string } {
-  const resolved = resolveTargetElement(target);
-  let img: HTMLImageElement | null = null;
-  if (resolved.element instanceof HTMLImageElement) {
-    img = resolved.element;
-  } else if (resolved.element) {
-    img = resolved.element.querySelector('img');
-  }
-  if (!img) {
-    // Pick the largest visible non-icon image on the page (prefers the latest generated image in Gemini/ChatGPT!)
-    const imgs = Array.from(document.querySelectorAll<HTMLImageElement>('img')).filter((el) => {
-      if (!el.currentSrc && !el.src) return false;
-      const r = el.getBoundingClientRect();
-      return r.width >= 120 && r.height >= 120 && r.bottom > 0 && r.top < window.innerHeight;
-    });
-    imgs.sort((a, b) => {
-      const ra = a.getBoundingClientRect();
-      const rb = b.getBoundingClientRect();
-      return rb.width * rb.height - ra.width * ra.height;
-    });
-    img = imgs[0] ?? null;
-  }
-  const url = img?.currentSrc || img?.src || '';
-  if (!img || !url) {
-    return { ok: false, message: 'No visible image found on this page to copy.' };
-  }
-  return { ok: true, url, alt: img.alt || 'image' };
-}
-
-/**
- * Copies a generated/fetched image or SVG diagram to the clipboard as PNG and (unless copyOnly)
- * dispatches a native ClipboardEvent('paste') into Excalidraw / Google Docs / Gmail / chat composers.
- */
-export async function pasteImageIntoPage(opts: {
-  dataUrl: string;
-  filename: string;
-  svg?: string;
-  copyOnly?: boolean;
-}): Promise<ActionExecResult> {
-  let blob: Blob;
-  try {
-    blob = await dataUrlToPngBlob(opts.dataUrl, opts.svg);
-  } catch (err) {
-    return {
-      ok: false,
-      message: err instanceof Error ? err.message : 'Could not prepare image for pasting.',
-    };
-  }
-
-  const isPng = blob.type === 'image/png';
-  // Do NOT call navigator.clipboard.write() on the webpage origin during copy/paste —
-  // that triggers Chrome's per-site "Copy to clipboard: Allow / Deny" popup!
-  // Instead, VECTRA stores the image in extension memory (Side Panel Copy uses chrome-extension://
-  // with "clipboardWrite" permission) and pastes directly via synthetic ClipboardEvent('paste').
-  if (opts.copyOnly) {
-    return {
-      ok: true,
-      message: 'Copied image into VECTRA memory (no site clipboard prompt) — ready to paste into Gmail, Docs, or any app.',
-    };
-  }
-
-  // Pick the best paste destination (never hijack a header search input)
-  let targetEl: HTMLElement | null = null;
-  let targetLabel = 'page';
-
-  const docsIframe = document.querySelector<HTMLIFrameElement>('iframe.docs-texteventtarget-iframe');
-  if (docsIframe?.contentDocument) {
-    targetEl =
-      (docsIframe.contentDocument.querySelector('[contenteditable="true"]') as HTMLElement | null) ??
-      docsIframe.contentDocument.body;
-    targetLabel = 'Google Docs';
-  } else {
-    const gmailBody = document.querySelector<HTMLElement>(
-      '[role="textbox"][aria-label*="Message Body" i], [contenteditable="true"][aria-label*="Message Body" i], [contenteditable="true"][g_editable="true"]'
-    );
-    const bestCanvas = gmailBody ? null : findPrimaryCanvas();
-    if (gmailBody) {
-      gmailBody.focus({ preventScroll: true });
-      targetEl = gmailBody;
-      targetLabel = 'Gmail message body';
-    } else if (bestCanvas) {
-      const isExcaliPaste = bestCanvas.classList.contains('excalidraw__canvas');
-      let cx: number;
-      let cy: number;
-      if (isExcaliPaste) {
-        // Reset tiny zoom (e.g. 10%) and fire pointermove at center so Excalidraw never pastes at (0,0)!
-        const center = await prepareExcalidrawCanvasCenter(bestCanvas);
-        cx = center.cx;
-        cy = center.cy;
-      } else {
-        const r = bestCanvas.getBoundingClientRect();
-        cx = r.left + r.width / 2;
-        cy = r.top + r.height / 2;
-      }
-      await visualGuide.moveTo(cx, cy, 'Paste Image');
-      markAgentAction();
-      bestCanvas.dispatchEvent(new PointerEvent('pointermove', makePointerInit(cx, cy, 0)));
-      bestCanvas.dispatchEvent(new MouseEvent('mousemove', makePointerInit(cx, cy, 0)));
-      bestCanvas.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
-      bestCanvas.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
-      bestCanvas.focus?.({ preventScroll: true });
-      targetEl = bestCanvas;
-      targetLabel = isExcaliPaste ? 'Excalidraw canvas' : 'canvas';
-    } else if (isEditableElement(document.activeElement) && !isSearchInput(document.activeElement)) {
-      targetEl = document.activeElement as HTMLElement;
-      targetLabel = summarizeEl(targetEl);
-    } else {
-      const editor = Array.from(
-        document.querySelectorAll<HTMLElement>('[contenteditable="true"], textarea')
-      ).find((el) => {
-        if (isSearchInput(el)) return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 60 && r.height > 20 && r.bottom > 0 && r.top < window.innerHeight;
-      });
-      if (editor) {
-        editor.focus({ preventScroll: true });
-        targetEl = editor;
-        targetLabel = summarizeEl(editor);
-      } else {
-        targetEl = (document.activeElement as HTMLElement | null) ?? document.body;
-      }
-    }
-  }
-
-  try {
-    const dt = new DataTransfer();
-    const fileName = isPng ? opts.filename.replace(/\.svg$/i, '.png') : opts.filename;
-    dt.items.add(new File([blob], fileName, { type: blob.type || 'image/png' }));
-    if (opts.svg) {
-      dt.setData('image/svg+xml', opts.svg);
-    }
-    const pasteEvt = new ClipboardEvent('paste', {
-      bubbles: true,
-      cancelable: true,
-      clipboardData: dt,
-    });
-    markAgentAction();
-    targetEl.dispatchEvent(pasteEvt);
-    await new Promise((r) => setTimeout(r, targetLabel === 'Excalidraw canvas' ? 280 : 180));
-  } catch (err) {
-    return {
-      ok: false,
-      message: err instanceof Error ? err.message : 'Could not dispatch paste event.',
-    };
-  }
-
-  if (targetLabel === 'Excalidraw canvas' && targetEl instanceof HTMLCanvasElement) {
-    const focusRes = await controlExcalidrawCanvasView(targetEl, 'selection');
-    return {
-      ok: true,
-      message: `Pasted image centered in Excalidraw (${focusRes.message})`,
-    };
-  }
-
-  return {
-    ok: true,
-    message: `Pasted image into ${targetLabel} (also available in Side Panel Copy/Download card)`,
-  };
-}
-
-function attachmentToFile(att: MediaAttachment): File | null {
-  const safeName = (att.name || `vectra-${att.kind}`).replace(/[\\/:*?"<>|]+/g, '_');
-  const dataUrl =
-    att.dataUrl ||
-    (att.kind === 'video' && att.frames?.[0] ? att.frames[0] : undefined);
-  if (dataUrl) {
-    const match = /^data:([^;,]+)?(?:;base64)?,(.*)$/i.exec(dataUrl);
-    if (!match) return null;
-    const mime = match[1] || att.mimeType || 'application/octet-stream';
-    const raw = match[2] ?? '';
-    const binary = atob(raw);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    const extFallback =
-      mime.includes('png')
-        ? '.png'
-        : mime.includes('jpeg') || mime.includes('jpg')
-          ? '.jpg'
-          : mime.includes('pdf')
-            ? '.pdf'
-            : mime.includes('webm')
-              ? '.webm'
-              : '';
-    const finalName = /\.[a-z0-9]{2,5}$/i.test(safeName) ? safeName : `${safeName}${extFallback}`;
-    return new File([bytes], finalName, { type: mime });
-  }
-  if (att.textContent !== undefined) {
-    const mime = att.mimeType || 'text/plain';
-    const finalName = /\.[a-z0-9]{2,5}$/i.test(safeName) ? safeName : `${safeName}.txt`;
-    return new File([att.textContent], finalName, { type: mime });
-  }
-  return null;
-}
-
-function fileMatchesAccept(file: File, acceptAttr: string): number {
-  const acc = acceptAttr.trim().toLowerCase();
-  if (!acc || acc === '*' || acc === '*/*') return 1;
-  const parts = acc.split(',').map((p) => p.trim()).filter(Boolean);
-  const type = (file.type || '').toLowerCase();
-  const ext = `.${(file.name.split('.').pop() || '').toLowerCase()}`;
-  let best = 0;
-  for (const part of parts) {
-    if (part === type || part === ext) return 4;
-    if (part.endsWith('/*') && type.startsWith(part.slice(0, -1))) best = Math.max(best, 3);
-    if (part === '*' || part === '*/*') best = Math.max(best, 1);
-  }
-  return best;
-}
-
-function assignFilesToInput(input: HTMLInputElement, files: File[]): boolean {
-  try {
-    const dt = new DataTransfer();
-    for (const f of files) dt.items.add(f);
-    input.files = dt.files;
-    markAgentAction();
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Universally attaches, uploads, pastes, or drops user-provided files (images, Lens snaps,
- * PDFs, text docs, and short video clips) into Gmail, WhatsApp, Excalidraw, Google Docs,
- * Slack, Discord, Notion, or any page containing an <input type="file"> or dropzone.
- */
-export async function attachFilesIntoPage(
-  attachments: MediaAttachment[]
-): Promise<ActionExecResult> {
-  if (!attachments.length) {
-    return { ok: false, message: 'No uploaded or captured file is queued to attach.' };
-  }
-
-  const files = attachments
-    .map(attachmentToFile)
-    .filter((f): f is File => f !== null);
-  if (files.length === 0) {
-    return { ok: false, message: 'Could not convert the queued attachment(s) into uploadable files.' };
-  }
-  const namesSummary = files.map((f) => f.name).join(', ');
-  const host = location.hostname.toLowerCase();
-  const allImages = files.every((f) => f.type.startsWith('image/'));
-
-  // 1. Excalidraw: paste images directly centered onto the canvas (with 10% zoom reset + focus!)
-  if (host.includes('excalidraw.com') && allImages && attachments[0]?.dataUrl) {
-    return await pasteImageIntoPage({
-      dataUrl: attachments[0].dataUrl,
-      filename: files[0]!.name,
-    });
-  }
-
-  // 2. Gmail Compose: prefer the real <input type="file"> inside the open compose dialog so ANY
-  //    image, PDF, doc, or video attaches as a genuine Gmail attachment with chip verification!
-  if (host.includes('mail.google.com')) {
-    const composeDialogs = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"], .M9, .AD'))
-      .filter((d) => {
-        const r = d.getBoundingClientRect();
-        return r.width > 200 && r.height > 150;
-      });
-    const composeScope = composeDialogs[composeDialogs.length - 1] ?? document.body;
-    const beforeChipCount = composeScope.querySelectorAll(
-      '[aria-label*="Remove attachment" i], .vI, .dL, .a1'
-    ).length;
-    const firstStem = files[0]!.name.replace(/\.[^.]+$/, '').toLowerCase().slice(0, 14);
-    const beforeBodyText = (composeScope.innerText ?? '').toLowerCase();
-    // Guard against attaching the exact same file twice if already present in compose!
-    if (firstStem && beforeChipCount > 0 && beforeBodyText.includes(firstStem)) {
-      return {
-        ok: true,
-        message: `Already attached "${files[0]!.name}" in Gmail compose — skipping duplicate upload`,
-      };
-    }
-
-    const gmailInputs = Array.from(
-      composeScope.querySelectorAll<HTMLInputElement>('input[type="file"]')
-    );
-    const preferred =
-      gmailInputs.find((i) => /filedata/i.test(i.name)) ??
-      gmailInputs[0] ??
-      document.querySelector<HTMLInputElement>('input[type="file"][name="Filedata"]');
-    if (preferred && assignFilesToInput(preferred, files)) {
-      // Poll up to 2.5s for Gmail's attachment chip/progress bar to appear — NEVER fall back to
-      // pasting inline after assignFilesToInput already fired change, or Gmail attaches it TWICE!
-      const deadline = Date.now() + 2500;
-      let confirmed = false;
-      while (Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 250));
-        const afterChipCount = composeScope.querySelectorAll(
-          '[aria-label*="Remove attachment" i], .vI, .dL, .a1, [role="progressbar"]'
-        ).length;
-        const bodyText = (composeScope.innerText ?? '').toLowerCase();
-        if (afterChipCount > beforeChipCount || (firstStem && bodyText.includes(firstStem))) {
-          confirmed = true;
-          break;
-        }
-      }
-      return {
-        ok: true,
-        message: confirmed
-          ? `Attached ${files.length} file(s) to Gmail email (${namesSummary})`
-          : `Uploaded ${files.length} file(s) to Gmail compose (${namesSummary}) — wait a moment for chip before sending`,
-      };
-    }
-    if (allImages && attachments[0]?.dataUrl) {
-      return await pasteImageIntoPage({
-        dataUrl: attachments[0].dataUrl,
-        filename: files[0]!.name,
-      });
-    }
-  }
-
-  // 3. WhatsApp Web: match the file MIME type to WhatsApp's photo/video vs document file input
-  if (host.includes('web.whatsapp.com')) {
-    const waInputs = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="file"]'));
-    if (waInputs.length > 0) {
-      const scored = waInputs
-        .map((input) => ({
-          input,
-          score: fileMatchesAccept(files[0]!, input.getAttribute('accept') ?? ''),
-        }))
-        .sort((a, b) => b.score - a.score);
-      const chosen = scored[0]?.input;
-      if (chosen && assignFilesToInput(chosen, files)) {
-        await new Promise((r) => setTimeout(r, 600));
-        return {
-          ok: true,
-          message: `Loaded ${namesSummary} into WhatsApp preview — verify before sending`,
-        };
-      }
-    }
-  }
-
-  // 4. Google Docs: paste images directly into the editor iframe
-  if (host.includes('docs.google.com') && allImages && attachments[0]?.dataUrl) {
-    return await pasteImageIntoPage({
-      dataUrl: attachments[0].dataUrl,
-      filename: files[0]!.name,
-    });
-  }
-
-  // 5. Generic <input type="file"> on any website (Slack, Discord, GitHub, Forms, etc.)
-  const allFileInputs = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="file"]'))
-    .filter((el) => !el.disabled);
-  if (allFileInputs.length > 0) {
-    const activeModal = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"], [aria-modal="true"]')).pop();
-    const ranked = allFileInputs
-      .map((input) => {
-        const acceptScore = fileMatchesAccept(files[0]!, input.getAttribute('accept') ?? '');
-        const modalBoost = activeModal?.contains(input) ? 5 : 0;
-        const multiBoost = files.length > 1 && input.multiple ? 2 : 0;
-        return { input, score: acceptScore + modalBoost + multiBoost };
-      })
-      .sort((a, b) => b.score - a.score);
-    const targetInput = ranked[0]?.input;
-    if (targetInput && ranked[0]!.score > 0 && assignFilesToInput(targetInput, files)) {
-      await new Promise((r) => setTimeout(r, 500));
-      return {
-        ok: true,
-        message: `Uploaded ${files.length} file(s) via page file input (${namesSummary})`,
-      };
-    }
-  }
-
-  // 6. Universal paste + drag-and-drop fallback (Discord, Slack, Notion, Excalidraw-likes, dropzones)
-  const dropTarget =
-    findPrimaryCanvas() ??
-    (isEditableElement(document.activeElement) && !isSearchInput(document.activeElement)
-      ? (document.activeElement as HTMLElement)
-      : null) ??
-    Array.from(
-      document.querySelectorAll<HTMLElement>('[contenteditable="true"], textarea, main, [role="main"]')
-    ).find((el) => {
-      if (isSearchInput(el)) return false;
-      const r = el.getBoundingClientRect();
-      return r.width > 80 && r.height > 40 && r.bottom > 0 && r.top < window.innerHeight;
-    }) ??
-    document.body;
-
-  try {
-    const dt = new DataTransfer();
-    for (const f of files) dt.items.add(f);
-    dropTarget.focus?.({ preventScroll: true });
-    markAgentAction();
-    dropTarget.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
-    await new Promise((r) => setTimeout(r, 120));
-    const r = dropTarget.getBoundingClientRect();
-    const dragInit: DragEventInit = {
-      bubbles: true,
-      cancelable: true,
-      dataTransfer: dt,
-      clientX: r.left + r.width / 2,
-      clientY: r.top + r.height / 2,
-    };
-    markAgentAction();
-    dropTarget.dispatchEvent(new DragEvent('dragenter', dragInit));
-    dropTarget.dispatchEvent(new DragEvent('dragover', dragInit));
-    dropTarget.dispatchEvent(new DragEvent('drop', dragInit));
-    await new Promise((r) => setTimeout(r, 250));
-    return {
-      ok: true,
-      message: `Dropped/pasted ${files.length} file(s) (${namesSummary}) onto ${summarizeEl(dropTarget)}`,
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      message: `Could not attach ${namesSummary}: ${err instanceof Error ? err.message : String(err)}`,
-    };
   }
 }

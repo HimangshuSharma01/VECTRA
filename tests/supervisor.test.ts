@@ -2,15 +2,23 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildLlmRequest } from '../src/shared/llm';
 import { isPureMultiTabOpenGoal, resolveMultiTabIntent } from '../src/shared/protocol';
+import { ModelCooldownTracker } from '../src/shared/cooldown';
 import {
+  BG_AUDIT_TIMEOUT_MS,
+  CODING_FIRST_TRY_TIMEOUT_MS,
+  FALLBACK_CODING_TIMEOUT_MS,
+  HEAVY_EDIT_TIMEOUT_MS,
   HYDROGEN_WORKER_TIMEOUT_MS,
   MAX_SUPERVISOR_CALLS_PER_TASK,
   SUPERVISOR_FALLBACK_MODEL,
   SUPERVISOR_MODEL,
   SUPERVISOR_TIMEOUT_MS,
+  WORKER_TURN_TIMEOUT_MS,
   buildSupervisorAuditMessages,
   buildSupervisorCorrectionMessages,
   buildSupervisorPlanMessages,
+  isHeavyDiagramOrCodeEdit,
+  isHydrogenWorkerAllowed,
   isVeryDifficultTask,
   parseSupervisorAudit,
   parseSupervisorReply,
@@ -82,6 +90,14 @@ test('shouldCallSupervisor skips simple and multi-tab Turn 1, plans only very di
       ...BASE_OPTS,
       userGoal: 'Write a complete Python algorithm in the IDE and debug it',
     }),
+    null
+  );
+  assert.equal(
+    shouldCallSupervisor({
+      ...BASE_OPTS,
+      userGoal: 'Write a complete Python algorithm in the IDE and debug it',
+      allowUpfrontPlan: true,
+    }),
     'plan'
   );
   assert.equal(
@@ -89,9 +105,15 @@ test('shouldCallSupervisor skips simple and multi-tab Turn 1, plans only very di
       ...BASE_OPTS,
       userGoal: 'Navigate across apps and save notes',
       planStepCount: 4,
+      allowUpfrontPlan: true,
     }),
     'plan'
   );
+  assert.equal(isHydrogenWorkerAllowed({ onProblemEditor: false, isHeavyEdit: false, flashFailed: true }), false);
+  assert.equal(isHydrogenWorkerAllowed({ onProblemEditor: false, isHeavyEdit: true, flashFailed: false }), false);
+  assert.equal(isHydrogenWorkerAllowed({ onProblemEditor: false, isHeavyEdit: true, flashFailed: true }), true);
+  assert.equal(isHydrogenWorkerAllowed({ onProblemEditor: true, isHeavyEdit: false, flashFailed: false }), true);
+  assert.ok(BG_AUDIT_TIMEOUT_MS >= 15_000);
   assert.equal(isVeryDifficultTask('Open YouTube, Gmail, and GitHub', 4), false);
 });
 
@@ -272,7 +294,21 @@ test('buildLlmRequest honors thinkingLevelOverride and explicit maxTokens for Hy
   };
   assert.equal(gen.maxOutputTokens, 320);
   assert.equal(gen.thinkingConfig?.thinkingLevel, 'low');
-  assert.ok(SUPERVISOR_TIMEOUT_MS <= 5_000);
+  assert.ok(SUPERVISOR_TIMEOUT_MS <= 2_500);
   assert.ok(HYDROGEN_WORKER_TIMEOUT_MS <= 8_000);
+  assert.ok(CODING_FIRST_TRY_TIMEOUT_MS <= 16_000);
+  assert.ok(FALLBACK_CODING_TIMEOUT_MS <= 10_000);
+  assert.ok(WORKER_TURN_TIMEOUT_MS <= 6_500);
+  assert.ok(HEAVY_EDIT_TIMEOUT_MS >= 20_000);
+  assert.equal(isHeavyDiagramOrCodeEdit('https://mermaid.live/edit', 'update diagram'), true);
+  assert.equal(isHeavyDiagramOrCodeEdit('https://app.diagrams.net/', 'draw AND gate'), true);
+  assert.equal(isHeavyDiagramOrCodeEdit('https://example.com', 'Pause the video'), false);
   assert.equal(SUPERVISOR_FALLBACK_MODEL, 'gemini-3.5-flash');
+  assert.equal(isVeryDifficultTask('open the maze diagram', 1), false);
+  assert.equal(isVeryDifficultTask('open Google Docs and open the maze thumbnail document', 2), false);
+
+  const cooldown = new ModelCooldownTracker();
+  cooldown.markTimedOut('gemini:gemini-4-hydrogen', 45_000, 1_000);
+  assert.equal(cooldown.isCoolingDown('gemini:gemini-4-hydrogen', 30_000), true);
+  assert.equal(cooldown.isCoolingDown('gemini:gemini-4-hydrogen', 50_000), false);
 });

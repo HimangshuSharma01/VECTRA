@@ -45,7 +45,8 @@ export function mergeSettings(raw: unknown): VectraSettings {
     if (
       raw.voice.sttEngine === 'webspeech' ||
       raw.voice.sttEngine === 'whisper' ||
-      raw.voice.sttEngine === 'gemini-live'
+      raw.voice.sttEngine === 'gemini-live' ||
+      raw.voice.sttEngine === 'openai-realtime'
     ) {
       voice.sttEngine = raw.voice.sttEngine;
     }
@@ -65,6 +66,12 @@ export function mergeSettings(raw: unknown): VectraSettings {
     }
     if (typeof raw.voice.openaiTtsModel === 'string' && raw.voice.openaiTtsModel.trim()) {
       voice.openaiTtsModel = raw.voice.openaiTtsModel.trim();
+    }
+    if (typeof raw.voice.openaiRealtimeModel === 'string' && raw.voice.openaiRealtimeModel.trim()) {
+      voice.openaiRealtimeModel = raw.voice.openaiRealtimeModel.trim();
+    }
+    if (typeof raw.voice.openaiRealtimeEnabled === 'boolean') {
+      voice.openaiRealtimeEnabled = raw.voice.openaiRealtimeEnabled;
     }
     if (typeof raw.voice.whisperModel === 'string' && raw.voice.whisperModel.trim()) {
       voice.whisperModel = raw.voice.whisperModel.trim();

@@ -1,4 +1,5 @@
 import { pickNaturalVoice } from '../content/voice';
+import { resolveLiveCapabilities } from '../shared/live-provider';
 import { createDefaultSettings, PROVIDER_ORDER, PROVIDER_PRESETS } from '../shared/providers';
 import { exportSettingsJson, loadSettings, mergeSettings, saveSettings } from '../shared/storage';
 import type { VectraSettings, ProviderId } from '../shared/types';
@@ -20,6 +21,12 @@ const geminiLiveDuplexInput = $<HTMLInputElement>('geminiLiveDuplexInput');
 const geminiLiveDuplexModelInput = $<HTMLInputElement>('geminiLiveDuplexModelInput');
 const geminiLiveIntervalInput = $<HTMLInputElement>('geminiLiveIntervalInput');
 const geminiImageModelInput = $<HTMLInputElement>('geminiImageModelInput');
+const providerLivePanel = $('providerLivePanel');
+const providerLiveTitle = $('providerLiveTitle');
+const providerLiveDesc = $('providerLiveDesc');
+const openaiRealtimeControls = $('openaiRealtimeControls');
+const openaiRealtimeEnabledInput = $<HTMLInputElement>('openaiRealtimeEnabledInput');
+const openaiRealtimeModelInput = $<HTMLInputElement>('openaiRealtimeModelInput');
 const testConnBtn = $<HTMLButtonElement>('testConnBtn');
 const testResult = $('testResult');
 
@@ -148,6 +155,15 @@ function renderProviderEditor(): void {
   geminiLiveDuplexModelInput.value = settings.voice.geminiLiveModel;
   geminiLiveIntervalInput.value = String(settings.voice.geminiLiveFrameIntervalMs);
   geminiImageModelInput.value = settings.tuning.imageModel || 'gemini-nano-banana-3';
+
+  const caps = resolveLiveCapabilities(settings);
+  providerLivePanel.classList.toggle('hidden', id === 'gemini');
+  providerLiveTitle.textContent = caps.badgeLabel;
+  providerLiveDesc.textContent = caps.description;
+  openaiRealtimeControls.classList.toggle('hidden', id !== 'openai');
+  openaiRealtimeEnabledInput.checked = settings.voice.openaiRealtimeEnabled;
+  openaiRealtimeModelInput.value = settings.voice.openaiRealtimeModel || 'gpt-4o-realtime-preview';
+
   testResult.className = 'test-result';
   testResult.textContent = '';
 }
@@ -284,6 +300,26 @@ function bindEvents(): void {
   });
   geminiImageModelInput.addEventListener('input', () => {
     settings.tuning.imageModel = geminiImageModelInput.value.trim() || 'gemini-nano-banana-3';
+    scheduleSave();
+  });
+  openaiRealtimeEnabledInput.addEventListener('change', () => {
+    settings.voice.openaiRealtimeEnabled = openaiRealtimeEnabledInput.checked;
+    if (settings.activeProvider === 'openai') {
+      if (openaiRealtimeEnabledInput.checked) {
+        settings.voice.sttEngine = 'openai-realtime';
+        sttEngineSelect.value = 'openai-realtime';
+      } else if (settings.voice.sttEngine === 'openai-realtime') {
+        settings.voice.sttEngine = 'webspeech';
+        sttEngineSelect.value = 'webspeech';
+      }
+    }
+    const caps = resolveLiveCapabilities(settings);
+    providerLiveTitle.textContent = caps.badgeLabel;
+    providerLiveDesc.textContent = caps.description;
+    scheduleSave();
+  });
+  openaiRealtimeModelInput.addEventListener('input', () => {
+    settings.voice.openaiRealtimeModel = openaiRealtimeModelInput.value.trim() || 'gpt-4o-realtime-preview';
     scheduleSave();
   });
 

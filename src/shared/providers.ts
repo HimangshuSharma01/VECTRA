@@ -181,6 +181,8 @@ export function createDefaultSettings(): VectraSettings {
       ttsRate: 1.05,
       openaiTtsVoice: 'coral',
       openaiTtsModel: 'gpt-4o-mini-tts',
+      openaiRealtimeModel: 'gpt-4o-realtime-preview',
+      openaiRealtimeEnabled: true,
       whisperModel: 'whisper-1',
       geminiLiveModel: 'gemini-live-1',
       geminiLiveVoice: 'Puck',

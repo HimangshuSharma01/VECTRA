@@ -13,13 +13,32 @@ import { isPureMultiTabOpenGoal } from './protocol';
 import type { LlmMessage } from './types';
 
 export const SUPERVISOR_MODEL = 'gemini-4-hydrogen';
+export const SUPERVISOR_HELIUM_MODEL = 'gemini-helium';
 export const SUPERVISOR_FALLBACK_MODEL = 'gemini-3.5-flash';
-export const SUPERVISOR_TIMEOUT_MS = 4_500;
+export const SUPERVISOR_TIMEOUT_MS = 2_500;
+export const BG_AUDIT_TIMEOUT_MS = 18_000;
+export const ADVISOR_CODING_TIMEOUT_MS = 22_000;
+export const ADVISOR_CODING_MAX_TOKENS = 4_096;
 export const HYDROGEN_WORKER_TIMEOUT_MS = 7_500;
+export const CODING_FIRST_TRY_TIMEOUT_MS = 16_000;
 export const CODING_WORKER_TIMEOUT_MS = 30_000;
-export const FALLBACK_CODING_TIMEOUT_MS = 18_000;
-export const WORKER_TURN_TIMEOUT_MS = 12_000;
+export const HEAVY_EDIT_TIMEOUT_MS = 24_000;
+export const FALLBACK_CODING_TIMEOUT_MS = 10_000;
+export const WORKER_TURN_TIMEOUT_MS = 6_500;
 export const MAX_SUPERVISOR_CALLS_PER_TASK = 2;
+
+const HEAVY_DIAGRAM_OR_CODE_HOST_RE =
+  /(?:mermaid\.live|diagrams\.net|draw\.io|excalidraw\.com|tldraw\.com|codepen\.io|jsfiddle\.net|dillinger\.io|stackedit\.io|regex101\.com|jsonlint\.com|jsoncrack\.com|typescriptlang\.org\/play|play\.rust-lang\.org|go\.dev\/play|babylonjs\.com|threejs\.org\/editor|photopea\.com)/i;
+
+const HEAVY_DIAGRAM_OR_CODE_GOAL_RE =
+  /\b(mermaid|architecture|comprehensive|e-?commerce|flowchart|sequence\s+diagram|er\s+diagram|uml|circuit|logic\s+gate|(?:and|or|not|nand|nor|xor)\s+gate|svg|draw\s+(?:a|the|an)|update\s+(?:the\s+)?(?:mermaid|code|diagram)|entire\s+(?:code|diagram|editor|file))\b/i;
+
+/** Returns true for complex code/Mermaid/diagram generation turns that genuinely need >8s. */
+export function isHeavyDiagramOrCodeEdit(url?: string | null, goal?: string | null): boolean {
+  if (url && HEAVY_DIAGRAM_OR_CODE_HOST_RE.test(url)) return true;
+  if (goal && HEAVY_DIAGRAM_OR_CODE_GOAL_RE.test(goal)) return true;
+  return false;
+}
 
 export interface SupervisorAdvice {
   steps?: string[];
@@ -35,18 +54,41 @@ export interface SupervisorAuditResult {
 const VERY_DIFFICULT_TASK_RE =
   /\b(leetcode|neetcode|hackerrank|codeforces|geeksforgeeks|codewars|atcoder|codechef|coding\s+problem|dynamic\s+programming|(?:medium|hard)\s+problem|debug|refactor|compile|algorithm|full[\s-]?stack|architecture|flowchart|venn|mind\s*map|svg|diagram|split[\s-]?screen|cross[\s-]?tab|spreadsheet\s+formula|regex|sql\s+query|fix\s+(?:the\s+|this\s+)?bug|write\s+(?:a\s+|the\s+)?(?:complete\s+)?(?:script|program|code|function|class|solution)|copy\b.{0,40}\bpaste\b.{0,40}\b(?:send|email|mail|submit|run))\b/i;
 
+const SIMPLE_OPEN_OR_VIEW_RE =
+  /^\s*(?:(?:hey|hi|ok|okay|please|can\s+you|could\s+you|just|first|now|then|vectra)\s+)*(?:open|go\s+to|click|show|view|find|zoom|resize|minimize|fit|scroll|switch\s+to)\b/i;
+
+const CREATION_OR_HARD_VERB_RE =
+  /\b(draw|create|sketch|build|design|generate|write|solve|debug|refactor|compile|export|split|svg|copy\b.{0,40}\bpaste|leetcode|hackerrank|codeforces|neetcode|coding\s+problem|medium\s+problem|hard\s+problem|algorithm|sql|regex|formula)\b/i;
+
 /**
  * Stricter than the old aggregator check: reserves upfront Hydrogen planning strictly for
- * VERY difficult tasks. Everyday clicks, searches, single/multi-tab opening, and simple Guide
- * highlights execute instantaneously with ZERO upfront Hydrogen call.
+ * VERY difficult tasks. Everyday clicks, searches, single/multi-tab opening, zooming, and
+ * opening a doc named "maze diagram" execute instantaneously with ZERO upfront Hydrogen call.
  */
 export function isVeryDifficultTask(goal: string, planStepCount: number): boolean {
   const clean = goal.trim();
   if (!clean) return false;
   if (isPureMultiTabOpenGoal(clean)) return false;
+  // Opening/viewing/zooming a file or doc (e.g. "open the maze diagram") is NEVER a hard task!
+  if (SIMPLE_OPEN_OR_VIEW_RE.test(clean) && !CREATION_OR_HARD_VERB_RE.test(clean) && planStepCount <= 3) {
+    return false;
+  }
   if (VERY_DIFFICULT_TASK_RE.test(clean)) return true;
   if (planStepCount >= 4) return true;
   return clean.split(/\s+/).length >= 36;
+}
+
+/**
+ * Hydrogen stays strictly as a backend supervisor/verifier and only steps into the
+ * foreground worker seat for coding problem editors or when Flash-Lite already stumbled
+ * on a heavy editing/diagram task.
+ */
+export function isHydrogenWorkerAllowed(opts: {
+  onProblemEditor: boolean;
+  isHeavyEdit: boolean;
+  flashFailed: boolean;
+}): boolean {
+  return opts.onProblemEditor || (opts.isHeavyEdit && opts.flashFailed);
 }
 
 export function shouldCallSupervisor(opts: {
@@ -60,6 +102,7 @@ export function shouldCallSupervisor(opts: {
   noActionStreak: number;
   doneRejectCount: number;
   repeatSkipStreak: number;
+  allowUpfrontPlan?: boolean;
 }): 'plan' | 'correct' | null {
   if (!opts.enabled || !opts.isGeminiActive) return null;
   if (opts.callsUsed >= MAX_SUPERVISOR_CALLS_PER_TASK) return null;
@@ -74,8 +117,9 @@ export function shouldCallSupervisor(opts: {
     return 'correct';
   }
 
-  // Upfront planning on Turn 1 ONLY for very difficult tasks
-  if (opts.step === 1 && isVeryDifficultTask(opts.userGoal, opts.planStepCount)) {
+  // Upfront Turn 1 Hydrogen planning is disabled by default so Flash-Lite always starts immediately;
+  // Hydrogen supervises asynchronously in the background once work completes.
+  if (opts.allowUpfrontPlan && opts.step === 1 && isVeryDifficultTask(opts.userGoal, opts.planStepCount)) {
     return 'plan';
   }
 
@@ -119,6 +163,36 @@ export function buildSupervisorPlanMessages(opts: {
     {
       role: 'user',
       text: `GOAL: ${opts.userGoal}\nPAGE: ${opts.title} (${opts.url})\nELEMENTS:\n${opts.compactElements.slice(0, 1400)}`,
+    },
+  ];
+}
+
+/**
+ * Text-only advisor prompt sent to Helium/Hydrogen ONLY when Flash-Lite's coding solution
+ * failed test cases or errored. The advisor returns the diagnosed bug + complete corrected
+ * code so Flash-Lite can paste it back into the editor and re-verify.
+ */
+export function buildCodingAdvisorMessages(opts: {
+  userGoal: string;
+  url: string;
+  problemExcerpt: string;
+  recentLog: string[];
+}): LlmMessage[] {
+  return [
+    {
+      role: 'system',
+      text: 'You are VECTRA\'s backend coding advisor (Helium/Hydrogen). The fast Flash-Lite worker attempted the problem and hit failing tests or an error. Diagnose the exact bug or complexity bottleneck and return concise reasoning PLUS the complete corrected code (exact class/method signature and language required). Output plain text — Flash-Lite will paste it into the editor and re-run the tests.',
+    },
+    {
+      role: 'user',
+      text: [
+        `GOAL: ${opts.userGoal}`,
+        `URL: ${opts.url}`,
+        opts.recentLog.length ? `RECENT ATTEMPTS:\n${opts.recentLog.slice(-6).join('\n')}` : '',
+        `PROBLEM & TEST OUTPUT:\n${opts.problemExcerpt.slice(0, 7500)}`,
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
     },
   ];
 }

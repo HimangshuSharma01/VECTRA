@@ -3,8 +3,10 @@ import test from 'node:test';
 import {
   buildExcalidrawClipboardPayload,
   buildPresetShapes,
+  isCanvasClearIntent,
   isCanvasViewFitIntent,
   isExcalidrawUrl,
+  matchPresetDiagramIntent,
 } from '../src/shared/excalidraw';
 import { validateAction } from '../src/shared/protocol';
 
@@ -75,4 +77,51 @@ test('isCanvasViewFitIntent, isExcalidrawUrl, and zoom fit/selection validation 
     factor: undefined,
     reason: undefined,
   });
+});
+
+test('isCanvasClearIntent, matchPresetDiagramIntent, and single outer boundary transparency work cleanly', () => {
+  assert.equal(isCanvasClearIntent('delete it'), true);
+  assert.equal(isCanvasClearIntent('clear it'), true);
+  assert.equal(isCanvasClearIntent('Clear the canvas'), true);
+  assert.equal(isCanvasClearIntent('erase everything'), true);
+  assert.equal(isCanvasClearIntent('delete this email'), false);
+  assert.equal(isCanvasClearIntent('delete the workflow'), false);
+  assert.equal(isCanvasClearIntent('close the tab'), false);
+
+  assert.equal(matchPresetDiagramIntent('draw P vs NP diagram'), 'p-vs-np');
+  assert.equal(matchPresetDiagramIntent('make a P versus NP Venn diagram'), 'p-vs-np');
+  assert.equal(matchPresetDiagramIntent('draw types of machine learning'), 'ml-types');
+  assert.equal(matchPresetDiagramIntent('add another circle next to it'), null);
+
+  // A single large enclosing boundary added over an existing drawing MUST stay transparent
+  // with its label placed near the top edge so it never covers inner shapes underneath!
+  const singleOuter = buildExcalidrawClipboardPayload(
+    [{ kind: 'rectangle', x1: 120, y1: 120, x2: 880, y2: 820, label: 'NP' }],
+    1280,
+    720
+  );
+  const rect = singleOuter.elements.find((e) => e.type === 'rectangle');
+  const txt = singleOuter.elements.find((e) => e.type === 'text');
+  assert.ok(rect && txt);
+  assert.equal(rect.backgroundColor, 'transparent');
+  assert.equal(txt.containerId, null);
+  assert.ok(txt.y < rect.y + rect.height * 0.25, `Expected NP near top edge, got y=${txt.y} vs rect ${rect.y}..${rect.y + rect.height}`);
+  assert.deepEqual(validateAction({ type: 'clear_canvas' }), { type: 'clear_canvas' });
+
+  // Standalone bottom label (like "Matrix") placed right on an ellipse rim MUST be nudged cleanly below!
+  const mito = buildExcalidrawClipboardPayload(
+    [
+      { kind: 'ellipse', x1: 180, y1: 300, x2: 820, y2: 780, label: 'Outer membrane' },
+      { kind: 'ellipse', x1: 280, y1: 420, x2: 720, y2: 700, label: 'Inner membrane' },
+      { kind: 'text', x1: 500, y1: 780, label: 'Matrix' },
+    ],
+    1280,
+    720
+  );
+  const outerEl = mito.elements.find((e) => e.type === 'ellipse' && e.width > 700);
+  const matrixTxt = mito.elements.find((e) => e.type === 'text' && e.text === 'Matrix');
+  const outerLbl = mito.elements.find((e) => e.type === 'text' && e.text === 'Outer membrane');
+  assert.ok(outerEl && matrixTxt && outerLbl);
+  assert.ok(matrixTxt.y > outerEl.y + outerEl.height, `Expected Matrix below outer rim, got ${matrixTxt.y} <= ${outerEl.y + outerEl.height}`);
+  assert.ok(outerLbl.y >= outerEl.y + 12, `Expected Outer membrane clear of top rim, got ${outerLbl.y} vs ${outerEl.y}`);
 });

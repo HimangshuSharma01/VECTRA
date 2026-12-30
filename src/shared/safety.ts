@@ -169,6 +169,7 @@ export function classifyActionRisk(
     action.type === 'draw_path' ||
     action.type === 'solve_maze' ||
     action.type === 'clear_annotations' ||
+    action.type === 'clear_canvas' ||
     action.type === 'scroll' ||
     action.type === 'zoom' ||
     action.type === 'hover' ||
@@ -181,6 +182,7 @@ export function classifyActionRisk(
     action.type === 'draw_diagram' ||
     action.type === 'copy_image' ||
     action.type === 'paste_image' ||
+    action.type === 'resize_image' ||
     action.type === 'attach_file' ||
     action.type === 'plan' ||
     action.type === 'complete_step' ||

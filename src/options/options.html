@@ -80,6 +80,25 @@
               Uses your Google Gemini API key above to generate photos/artworks (e.g. <code>gemini-nano-banana-3</code> or <code>gemini-nano-banana-2.1</code>), copy as PNG, and paste into Excalidraw, Docs, or chats. Note: Nano Banana requires Tier 1 billing (free tier quota is <code>0/0</code>); diagrams/flowcharts render via free SVG automatically.
             </div>
           </div>
+          <div class="inset-panel span-2 hidden" id="providerLivePanel">
+            <div class="inset-title" id="providerLiveTitle">Adaptive Live &amp; Voice Mode</div>
+            <div class="hint" id="providerLiveDesc"></div>
+            <div id="openaiRealtimeControls" class="hidden" style="margin-top: 10px;">
+              <label class="checkbox-row">
+                <input id="openaiRealtimeEnabledInput" type="checkbox" />
+                <span>Enable OpenAI Realtime full-duplex voice with barge-in and live tool calling</span>
+              </label>
+              <div class="form-grid inset-grid">
+                <label class="field span-2">
+                  <span>OpenAI Realtime Model ID</span>
+                  <input id="openaiRealtimeModelInput" type="text" placeholder="gpt-4o-realtime-preview" />
+                </label>
+              </div>
+              <div class="hint">
+                Uses your OpenAI API key above for Realtime voice, Whisper transcription, live translated captions, Vision Lens snapshots, and <code>gpt-image-1</code> image generation.
+              </div>
+            </div>
+          </div>
           <div class="action-row span-2">
             <button type="button" class="btn-primary" id="testConnBtn">Test Connection</button>
             <span id="testResult" class="test-result"></span>
@@ -95,7 +114,8 @@
             <select id="sttEngineSelect">
               <option value="webspeech">Browser Web Speech API (Free, zero key)</option>
               <option value="whisper">OpenAI Whisper API (Works in all browsers)</option>
-              <option value="gemini-live">Gemini Live Full-Duplex Audio (Opt-in barge-in)</option>
+              <option value="gemini-live">Gemini Live Full-Duplex Audio (Gemini key)</option>
+              <option value="openai-realtime">OpenAI Realtime Full-Duplex Audio (OpenAI key)</option>
             </select>
           </label>
           <label class="field">

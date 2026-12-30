@@ -166,6 +166,13 @@ test('coding context bypasses compact truncation and triggers Gemini 4 high thin
   assert.equal(gen.thinkingConfig?.thinkingLevel, 'high');
   assert.equal(isVeryDifficultTask('Solve this LeetCode hard problem', 1), true);
   assert.ok(CODING_WORKER_TIMEOUT_MS >= 30_000);
+  assert.equal(
+    isCodingProblemTask(
+      "Click on '23. Merge k Sorted Lists' to open the problem, write the solution in the code editor, run the test cases, verify they pass, and submit the solution.",
+      'https://leetcode.com/problemset/'
+    ),
+    true
+  );
 });
 
 test('resolveLiveToolRoute keeps set_action_mode and set_translate_language direct', () => {

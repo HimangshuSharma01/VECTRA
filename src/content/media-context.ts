@@ -17,7 +17,7 @@ function extractBalancedJson(source: string, marker: string): Record<string, unk
   let depth = 0;
   let inStr = false;
   let escaped = false;
-  for (let i = start; i < source.length && i < start + 650_000; i++) {
+  for (let i = start; i < source.length && i < start + 3_500_000; i++) {
     const ch = source[i]!;
     if (inStr) {
       if (escaped) {
@@ -220,11 +220,11 @@ function collectPlaylistItemsFromObject(
   out: Array<{ title: string; href: string }>,
   seen: Set<string>
 ): void {
-  if (!node || typeof node !== 'object' || out.length >= 150) return;
+  if (!node || typeof node !== 'object' || out.length >= 300) return;
   if (Array.isArray(node)) {
     for (const item of node) {
       collectPlaylistItemsFromObject(item, out, seen);
-      if (out.length >= 150) return;
+      if (out.length >= 300) return;
     }
     return;
   }
@@ -251,17 +251,23 @@ function collectPlaylistItemsFromObject(
   for (const val of Object.values(obj)) {
     if (val && typeof val === 'object') {
       collectPlaylistItemsFromObject(val, out, seen);
-      if (out.length >= 150) return;
+      if (out.length >= 300) return;
     }
   }
 }
 
-  // Playlist videos (works both on /playlist and watch sidebar playlists)
+  // Playlist videos (works both on /playlist, courses, and watch sidebar playlists)
   if (isPlaylist) {
     const listId = u.searchParams.get('list') ?? '';
+    const plHeader = document.querySelector(
+      'ytd-playlist-header-renderer, yt-page-header-renderer, yt-content-metadata-view-model'
+    );
+    const plHeaderText = (plHeader?.textContent ?? '').replace(/\s+/g, ' ').trim();
+    const declaredCountMatch = plHeaderText.match(/\b(\d{1,4})\s+videos?\b/i);
+    const declaredCount = declaredCountMatch?.[1] ? Number(declaredCountMatch[1]) : 0;
     const plTitle =
       document.querySelector(
-        'ytd-playlist-header-renderer #title, yt-dynamic-sizing-formatted-string#container, h1.style-scope.ytd-playlist-header-renderer, h1#title'
+        'ytd-playlist-header-renderer #title, yt-dynamic-sizing-formatted-string#container, h1.style-scope.ytd-playlist-header-renderer, h1#title, yt-page-header-view-model h1'
       )?.textContent?.replace(/\s+/g, ' ').trim() ||
       document.title.replace(/\s*-\s*YouTube$/i, '').trim();
     const plDesc =
@@ -273,7 +279,7 @@ function collectPlaylistItemsFromObject(
     const seenIds = new Set<string>();
     for (const a of Array.from(
       document.querySelectorAll<HTMLAnchorElement>(
-        'ytd-playlist-video-renderer a#video-title, ytd-playlist-panel-video-renderer a#wc-endpoint'
+        'ytd-playlist-video-renderer a#video-title, ytd-playlist-panel-video-renderer a#wc-endpoint, a.yt-lockup-metadata-view-model__title, a.yt-lockup-metadata-view-model-wiz__title, ytd-rich-item-renderer a#video-title-link'
       )
     )) {
       const title = (a.getAttribute('title') || a.textContent || '').replace(/\s+/g, ' ').trim();
@@ -289,31 +295,36 @@ function collectPlaylistItemsFromObject(
         seenIds.add(vid);
         domItems.push({ title, href });
       }
-      if (domItems.length >= 150) break;
+      if (domItems.length >= 300) break;
     }
 
-    // Fallback: parse fresh playlist ytInitialData if YouTube hasn't hydrated all rows yet
-    if (listId && domItems.length < 15) {
+    // Fetch fresh playlist ytInitialData whenever DOM rows are missing or lazy-loaded below declared count
+    // (YouTube typically hydrates only the first ~100 rows in a 131-video course/playlist!).
+    const needsFullFetch = Boolean(
+      listId && (domItems.length < 20 || (declaredCount > 0 && domItems.length < declaredCount))
+    );
+    if (needsFullFetch) {
       let initData: Record<string, unknown> | null = null;
-      for (const s of Array.from(document.querySelectorAll('script'))) {
-        const txt = s.textContent ?? '';
-        if (txt.includes('ytInitialData') && txt.includes('playlistVideoRenderer')) {
-          initData = extractBalancedJson(txt, 'ytInitialData =');
-          if (initData) break;
+      // Prefer fresh fetch when inline ytInitialData might be stale from an earlier SPA route
+      try {
+        const plRes = await fetch(
+          `https://www.youtube.com/playlist?list=${encodeURIComponent(listId)}`,
+          { credentials: 'include' }
+        );
+        if (plRes.ok) {
+          const html = await plRes.text();
+          initData = extractBalancedJson(html, 'ytInitialData =');
         }
+      } catch {
+        // fallback to inline script below
       }
       if (!initData) {
-        try {
-          const plRes = await fetch(
-            `https://www.youtube.com/playlist?list=${encodeURIComponent(listId)}`,
-            { credentials: 'include' }
-          );
-          if (plRes.ok) {
-            const html = await plRes.text();
-            initData = extractBalancedJson(html, 'ytInitialData =');
+        for (const s of Array.from(document.querySelectorAll('script'))) {
+          const txt = s.textContent ?? '';
+          if (txt.includes('ytInitialData') && txt.includes('playlistVideoRenderer') && txt.includes(listId)) {
+            initData = extractBalancedJson(txt, 'ytInitialData =');
+            if (initData) break;
           }
-        } catch {
-          // ignore network errors
         }
       }
       if (initData) {
@@ -322,11 +333,15 @@ function collectPlaylistItemsFromObject(
     }
 
     if (plTitle || plDesc || domItems.length > 0) {
+      const countLabel =
+        declaredCount > domItems.length
+          ? `${domItems.length}/${declaredCount}`
+          : `${domItems.length}`;
       const header = [
         plTitle ? `YOUTUBE PLAYLIST: ${plTitle}` : '',
         plDesc ? `PLAYLIST DESCRIPTION:\n${plDesc}` : '',
         domItems.length > 0
-          ? `PLAYLIST VIDEOS (${domItems.length}):\n${domItems
+          ? `PLAYLIST VIDEOS (${countLabel}):\n${domItems
               .map((it, idx) => `${idx + 1}. [${it.title}](${it.href})`)
               .join('\n')}`
           : '',

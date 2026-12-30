@@ -90,6 +90,17 @@ export function planCanvasShapesLayout(shapes: DrawShapeSpec[]): PlannedShapeDra
           order: 0,
           area: b.area,
         });
+      } else if (shapes.length === 1 && b.area >= 180_000 && shape.label?.trim()) {
+        // Single large boundary shape added over an existing drawing (e.g. outer "NP" around existing "P"):
+        // place the label near the top edge so it never covers whatever is already drawn in the center.
+        planned.push({
+          shape,
+          labelMode: 'top_standalone',
+          labelX: Math.round(b.cx),
+          labelY: Math.round(b.top + Math.max(36, Math.min(64, b.h * 0.1))),
+          order: 0,
+          area: b.area,
+        });
       } else {
         planned.push({
           shape,
@@ -254,4 +265,80 @@ export async function generateNanoBananaImage(opts: {
     mimeType,
     textNote: textNote || undefined,
   };
+}
+
+/**
+ * Generates an image using OpenAI's Images endpoint (default: gpt-image-1) when OpenAI is
+ * the active provider (or when no Gemini key is configured).
+ */
+export async function generateOpenAiImage(opts: {
+  apiKey: string;
+  baseUrl?: string;
+  model?: string;
+  prompt: string;
+  signal?: AbortSignal;
+}): Promise<NanoBananaResult> {
+  const key = opts.apiKey.trim();
+  if (!key) {
+    throw new Error('OpenAI image generation requires an OpenAI API key in Settings -> OpenAI.');
+  }
+  const cleanPrompt = opts.prompt.trim();
+  if (!cleanPrompt) {
+    throw new Error('Image prompt cannot be empty.');
+  }
+  const base = (opts.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
+  const model = (opts.model || 'gpt-image-1').trim();
+  const resp = await fetch(`${base}/images/generations`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${key}`,
+    },
+    signal: opts.signal,
+    body: JSON.stringify({
+      model,
+      prompt: cleanPrompt,
+      size: '1024x1024',
+    }),
+  });
+  if (!resp.ok) {
+    let detail = '';
+    try {
+      const errJson = (await resp.json()) as { error?: { message?: string } };
+      detail = errJson.error?.message ?? '';
+    } catch {
+      detail = await resp.text().catch(() => '');
+    }
+    throw new Error(
+      `OpenAI image generation (${model}) error (${resp.status})${detail ? `: ${detail.slice(0, 200)}` : ''}`
+    );
+  }
+  const json = (await resp.json()) as {
+    data?: Array<{ b64_json?: string; url?: string; revised_prompt?: string }>;
+  };
+  const item = json.data?.[0];
+  if (item?.b64_json) {
+    return {
+      dataUrl: `data:image/png;base64,${item.b64_json}`,
+      mimeType: 'image/png',
+      textNote: item.revised_prompt || undefined,
+    };
+  }
+  if (item?.url) {
+    const imgResp = await fetch(item.url, { signal: opts.signal });
+    if (!imgResp.ok) {
+      throw new Error(`Failed to fetch generated OpenAI image (${imgResp.status}).`);
+    }
+    const blob = await imgResp.blob();
+    const buf = new Uint8Array(await blob.arrayBuffer());
+    let bin = '';
+    for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]!);
+    const mimeType = blob.type || 'image/png';
+    return {
+      dataUrl: `data:${mimeType};base64,${btoa(bin)}`,
+      mimeType,
+      textNote: item.revised_prompt || undefined,
+    };
+  }
+  throw new Error(`OpenAI image generation (${model}) returned no image data.`);
 }

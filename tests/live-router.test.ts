@@ -27,6 +27,10 @@ test('resolveLiveToolRoute keeps easy, unambiguous tools directly on Gemini Live
     kind: 'direct',
     name: 'clear_annotations',
   });
+  assert.deepEqual(resolveLiveToolRoute('clear_canvas', {}), {
+    kind: 'direct',
+    name: 'clear_canvas',
+  });
 });
 
 test('resolveLiveToolRoute routes inspect_page to read-only inspection', () => {
