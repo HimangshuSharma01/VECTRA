@@ -4,6 +4,7 @@ import {
   mapMediaPipeGestureToKind,
 } from '../shared/local-gesture';
 import { mapGeminiToolsToOpenAiRealtime, type GeminiToolDecl } from '../shared/live-provider';
+import { processLocalMediaJob } from './local-media-processor';
 import type { ExtMessage, OffscreenEvent } from '../shared/types';
 
 function emit(event: OffscreenEvent): void {
@@ -1138,8 +1139,18 @@ async function snapGlobalCamera(opts: { prompt?: string; attachOnly?: boolean })
   }
 }
 
-chrome.runtime.onMessage.addListener((msg: ExtMessage) => {
+chrome.runtime.onMessage.addListener((msg: ExtMessage, _sender, sendResponse) => {
   switch (msg.type) {
+    case 'OFFSCREEN_PROCESS_MEDIA_JOB':
+      void processLocalMediaJob(msg.job, msg.attachments)
+        .then((res) => sendResponse(res))
+        .catch((err) =>
+          sendResponse({
+            ok: false,
+            message: `Local processing failed: ${err instanceof Error ? err.message : String(err)}`,
+          })
+        );
+      return true;
     case 'OFFSCREEN_START_CAMERA':
       void startGlobalCamera();
       break;

@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   computeDocsTargetWidth,
   inferPastePlacementFromGoal,
+  isDirectMazeSolveRequest,
   isDocsDocumentZoomIntent,
   isExplicitMazeSolveGoal,
   isGoogleDocsUrl,
@@ -61,10 +62,27 @@ test('isGoogleDocsUrl, isExplicitMazeSolveGoal, and isDocsDocumentZoomIntent gua
 
   assert.equal(isExplicitMazeSolveGoal('open the maze diagram'), false);
   assert.equal(isExplicitMazeSolveGoal('go to the maze thumbnail document'), false);
+  assert.equal(isExplicitMazeSolveGoal('zoom out to see the whole maze'), false);
   assert.equal(isExplicitMazeSolveGoal('solve the maze'), true);
+  assert.equal(isExplicitMazeSolveGoal('draw the maze'), true);
+  assert.equal(isExplicitMazeSolveGoal('draw this maze'), true);
+  assert.equal(isExplicitMazeSolveGoal('map out the maze'), true);
+  assert.equal(isExplicitMazeSolveGoal('map this maze'), true);
+  assert.equal(isExplicitMazeSolveGoal('map it out'), false);
+  assert.equal(isExplicitMazeSolveGoal('complete the maze'), true);
   assert.equal(isExplicitMazeSolveGoal('guide me through this maze'), true);
   assert.equal(isExplicitMazeSolveGoal('trace the path out of the maze'), true);
   assert.equal(isExplicitMazeSolveGoal('Trace the exact, correct path from the outer entrance to the center'), true);
+
+  assert.equal(isDirectMazeSolveRequest('draw the maze'), true);
+  assert.equal(isDirectMazeSolveRequest('please map out this maze'), true);
+  assert.equal(isDirectMazeSolveRequest('can you solve the maze?'), true);
+  assert.equal(isDirectMazeSolveRequest('open the maze diagram'), false);
+  assert.equal(isDirectMazeSolveRequest('open google docs and solve the maze'), false);
+  assert.equal(isDirectMazeSolveRequest('zoom out and draw the maze'), false);
+  assert.equal(isDirectMazeSolveRequest('how do I solve a maze?'), false);
+  assert.equal(isDirectMazeSolveRequest('draw a maze', { isDrawingCanvas: true }), false);
+  assert.equal(isDirectMazeSolveRequest('solve this maze', { isDrawingCanvas: true }), true);
 
   assert.deepEqual(isDocsDocumentZoomIntent('minimize the screen to see the whole diagram'), {
     direction: 'fit',

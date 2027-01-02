@@ -281,6 +281,16 @@ async function main() {
     const pageCdp = new CdpClient(pageTarget.webSocketDebuggerUrl);
     console.log('[e2e] connected to sw + page; syncing overlay state...');
 
+    // Warm up the newly-loaded MV3 service worker CDP context so the first async eval never stalls.
+    for (let i = 0; i < 10; i++) {
+      try {
+        const pong = await swCdp.eval('typeof chrome !== "undefined" && Boolean(chrome.tabs)', 3_000);
+        if (pong === true) break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    }
+
     // 1. Ensure content script is ready and open overlay Mini Chat through the real background service worker
     await swCdp.eval(`
       (async () => {

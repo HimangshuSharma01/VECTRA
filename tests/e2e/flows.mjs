@@ -56,11 +56,15 @@ function startMultiSiteServer() {
       <input aria-label="To recipients" placeholder="To" style="width:100%;padding:8px;margin-bottom:8px;" />
       <input aria-label="Subject" placeholder="Subject" style="width:100%;padding:8px;margin-bottom:8px;" />
       <div contenteditable="true" aria-label="Message Body" role="textbox" style="min-height:120px;border:1px solid #ccc;padding:8px;"></div>
-      <div role="button" aria-label="Send (⌘Enter)" tabindex="0" style="margin-top:10px;display:inline-block;padding:8px 16px;background:#0b57d0;color:#fff;border-radius:20px;cursor:pointer;">Send</div>
+      <div role="button" class="aoO" id="sendBtn" aria-label="Send &#x202a;(⌘Enter)&#x202c;" tabindex="0" style="margin-top:10px;display:inline-block;padding:8px 16px;background:#0b57d0;color:#fff;border-radius:20px;cursor:pointer;">Send</div>
     </div>
     <script>
+      window.__sentClicked = false;
       document.getElementById('composeBtn').addEventListener('click', () => {
         document.getElementById('composeDialog').style.display = 'block';
+      });
+      document.getElementById('sendBtn').addEventListener('click', () => {
+        window.__sentClicked = true;
       });
     </script>
   </body>
@@ -327,6 +331,15 @@ async function main() {
     const swCdp = new CdpClient(swTarget.webSocketDebuggerUrl);
     const pageCdp = new CdpClient(ytTarget.webSocketDebuggerUrl);
 
+    for (let i = 0; i < 10; i++) {
+      try {
+        const pong = await swCdp.eval('typeof chrome !== "undefined" && Boolean(chrome.tabs)', 3_000);
+        if (pong === true) break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    }
+
     // 1. Flow A: YouTube edge-to-edge fullscreen + in-video HUD marking (ignores decoy DOM "1")
     await ensureContentReady(swCdp);
     const ytRes = await swCdp.eval(`
@@ -421,44 +434,42 @@ async function main() {
     assert.equal(shieldDom.overlayCount, 1, 'Expected strictly 1 overlay root');
     assert.ok(shieldDom.shieldPill?.includes('Tab protected'), `Unexpected shield pill: ${shieldDom.shieldPill}`);
 
-    // 2. Flow B: Gmail compose durable-label workflow replay (no numeric IDs!)
+    // 2. Flow B: Gmail instant 0-token compose + send adapter (works identically on fresh computers!)
     await pageCdp.send('Page.navigate', { url: gmailUrl });
     await new Promise((r) => setTimeout(r, 450));
     await ensureContentReady(swCdp);
-    const gmailRes = await swCdp.eval(`
+    const gmailFastRes = await swCdp.eval(`
       (async () => {
         const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-        const c = await chrome.tabs.sendMessage(tab.id, {
-          type: 'CONTENT_EXEC_ACTION', mode: 'drive', action: { type: 'click', label: 'Compose' }
+        const t0 = Date.now();
+        const fill = await chrome.tabs.sendMessage(tab.id, {
+          type: 'CONTENT_GMAIL_COMPOSE',
+          to: 'manager@example.com',
+          subject: 'Status Update',
+          body: 'Completed the work.',
         });
-        const to = await chrome.tabs.sendMessage(tab.id, {
-          type: 'CONTENT_EXEC_ACTION', mode: 'drive', action: { type: 'type', label: 'To recipients', text: 'manager@example.com' }
-        });
-        const subj = await chrome.tabs.sendMessage(tab.id, {
-          type: 'CONTENT_EXEC_ACTION', mode: 'drive', action: { type: 'type', label: 'Subject', text: 'Status Update' }
-        });
-        const body = await chrome.tabs.sendMessage(tab.id, {
-          type: 'CONTENT_EXEC_ACTION', mode: 'drive', action: { type: 'type', label: 'Message Body', text: 'Completed the work.' }
-        });
-        return { c, to, subj, body };
+        const fillMs = Date.now() - t0;
+        const send = await chrome.tabs.sendMessage(tab.id, { type: 'CONTENT_GMAIL_SEND' });
+        return { fill, fillMs, send };
       })()
     `);
-    assert.equal(gmailRes.c?.ok, true, `Compose click failed: ${JSON.stringify(gmailRes.c)}`);
-    assert.equal(gmailRes.to?.ok, true, `To type failed: ${JSON.stringify(gmailRes.to)}`);
-    assert.equal(gmailRes.subj?.ok, true, `Subject type failed: ${JSON.stringify(gmailRes.subj)}`);
-    assert.equal(gmailRes.body?.ok, true, `Body type failed: ${JSON.stringify(gmailRes.body)}`);
+    assert.equal(gmailFastRes.fill?.ok, true, `Fast Gmail compose failed: ${JSON.stringify(gmailFastRes.fill)}`);
+    assert.equal(gmailFastRes.send?.ok, true, `Fast Gmail send failed: ${JSON.stringify(gmailFastRes.send)}`);
+    assert.ok(gmailFastRes.fillMs < 2500, `Fast Gmail compose too slow: ${gmailFastRes.fillMs}ms`);
 
     const gmailVals = await pageCdp.eval(`
       (() => ({
         to: document.querySelector('input[aria-label="To recipients"]')?.value,
         subject: document.querySelector('input[aria-label="Subject"]')?.value,
         body: document.querySelector('div[aria-label="Message Body"]')?.textContent?.trim(),
+        sentClicked: Boolean(window.__sentClicked),
       }))()
     `);
     assert.deepEqual(gmailVals, {
       to: 'manager@example.com',
       subject: 'Status Update',
       body: 'Completed the work.',
+      sentClicked: true,
     });
 
     console.log('E2E multi-site flows PASSED:', {
@@ -466,6 +477,7 @@ async function main() {
       ytDom,
       shieldDom,
       gmailVals,
+      gmailFastMs: gmailFastRes.fillMs,
     });
     swCdp.close();
     pageCdp.close();

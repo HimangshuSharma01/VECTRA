@@ -195,6 +195,115 @@ export function estimateMacroTokensSaved(stepCount: number): number {
   return Math.max(0, stepCount) * 1800;
 }
 
+function normStepKey(s: string): string {
+  return s.toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Consolidates raw steps captured across an entire multi-turn chat into a clean,
+ * deduplicated end-to-end workflow (typically 5–10 steps instead of just the final 1 step).
+ * - Collapses consecutive duplicate navigations to the same URL/origin
+ * - Collapses consecutive duplicate clicks on the same button/label
+ * - Replaces repeated typing into the SAME field with the final edited text
+ */
+export function consolidateWorkflowSteps(rawSteps: MacroStep[], maxSteps = 20): MacroStep[] {
+  const out: MacroStep[] = [];
+  for (const step of rawSteps) {
+    if (!step?.action) continue;
+    const prev = out[out.length - 1];
+    const act = step.action;
+
+    if (prev) {
+      // 1. Deduplicate consecutive identical navigate / new_tab URLs
+      if (
+        (act.type === 'navigate' || act.type === 'new_tab') &&
+        (prev.action.type === 'navigate' || prev.action.type === 'new_tab') &&
+        act.url &&
+        prev.action.url &&
+        normStepKey(act.url) === normStepKey(prev.action.url)
+      ) {
+        continue;
+      }
+      // 2. Deduplicate consecutive clicks on the same label
+      if (
+        act.type === 'click' &&
+        prev.action.type === 'click' &&
+        act.label &&
+        prev.action.label &&
+        normStepKey(act.label) === normStepKey(prev.action.label)
+      ) {
+        continue;
+      }
+      // 3. Keep only the latest text when the user edited the SAME field consecutively
+      if (
+        act.type === 'type' &&
+        prev.action.type === 'type' &&
+        act.label &&
+        prev.action.label &&
+        normStepKey(act.label) === normStepKey(prev.action.label)
+      ) {
+        out[out.length - 1] = step;
+        continue;
+      }
+      // 4. Drop redundant "click field" immediately followed by "type into same field"
+      if (
+        act.type === 'type' &&
+        prev.action.type === 'click' &&
+        act.label &&
+        prev.action.label &&
+        normStepKey(act.label) === normStepKey(prev.action.label)
+      ) {
+        out[out.length - 1] = step;
+        continue;
+      }
+    }
+
+    // Also drop redundant earlier navigate to Gmail inbox if Compose URL is already there
+    out.push(step);
+  }
+  return out.slice(-maxSteps);
+}
+
+const TRIVIAL_GOAL_RE =
+  /^(?:ok|okay|yes|no|send|click\s+send|send\s+it|done|continue|next|retry|allow|go|submit)[.!?]*$/i;
+
+/**
+ * Infers a clear human-readable name for a multi-turn workflow from its consolidated steps
+ * and chat goals (never naming a full email workflow just "send").
+ */
+export function inferWorkflowName(
+  steps: MacroStep[],
+  goals: string[] = [],
+  fallbackHost = ''
+): string {
+  const isGmail = steps.some(
+    (s) =>
+      (s.recordedUrl && /mail\.google\.com/i.test(s.recordedUrl)) ||
+      ((s.action.type === 'navigate' || s.action.type === 'new_tab') &&
+        /mail\.google\.com/i.test(s.action.url ?? ''))
+  );
+  if (isGmail) {
+    const toStep = steps.find(
+      (s) => s.action.type === 'type' && /\b(to|recipient)\b/i.test(s.action.label || s.label)
+    );
+    const hasSend = steps.some(
+      (s) => s.action.type === 'click' && /\bsend\b/i.test(s.action.label || s.label)
+    );
+    const recipient =
+      toStep?.action.type === 'type' ? toStep.action.text.trim().slice(0, 36) : '';
+    const verb = hasSend ? 'Send Email' : 'Compose Email';
+    return recipient ? `${verb} to ${recipient}` : verb;
+  }
+
+  const meaningfulGoal = goals.find((g) => g.trim().length >= 6 && !TRIVIAL_GOAL_RE.test(g.trim()));
+  if (meaningfulGoal) {
+    return meaningfulGoal.trim().slice(0, 60);
+  }
+
+  if (fallbackHost) return `${fallbackHost} workflow (${steps.length} steps)`;
+  return `Saved workflow (${steps.length} steps)`;
+}
+
 export function renameWorkflowMacroInList(
   macros: WorkflowMacro[],
   id: string,

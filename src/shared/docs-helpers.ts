@@ -77,7 +77,7 @@ export function isGoogleDocsUrl(url?: string): boolean {
 }
 
 /**
- * Returns true ONLY when the user explicitly asks to solve, trace, guide through,
+ * Returns true ONLY when the user explicitly asks to solve, draw, map out, trace, guide through,
  * or find the path/exit of a maze — NEVER when they merely say "open the maze diagram",
  * "open the maze thumbnail document", or "zoom out to see the whole maze".
  */
@@ -86,10 +86,10 @@ export function isExplicitMazeSolveGoal(goal: string): boolean {
   if (!clean) return false;
   // Exclude pure open/view/zoom commands even when the document title contains "maze"
   if (
-    /^\s*(?:(?:hey|hi|ok|okay|please|can\s+you|could\s+you|just|first|now|then|vectra)\s+)*(?:open|go\s+to|click|show|view|zoom|resize|minimize|fit|scroll)\b/i.test(
+    /^\s*(?:(?:hey|hi|ok|okay|please|can\s+you|could\s+you|would\s+you|just|first|now|then|vectra)[,:\s]+)*(?:open|go\s+to|click|show|view|zoom|resize|minimize|fit|scroll)\b/i.test(
       clean
     ) &&
-    !/\b(solve|trace|escape|find\s+(?:the\s+|a\s+)?(?:way|path|exit|solution|route)|guide\s+(?:me\s+)?through)\b/i.test(
+    !/\b(solve|trace|draw|map\s+(?:out\s+)?(?:the|this|that|it|a\s+path|maze)|escape|complete|finish|find\s+(?:the\s+|a\s+)?(?:way|path|exit|solution|route)|guide\s+(?:me\s+)?through)\b/i.test(
       clean
     )
   ) {
@@ -97,9 +97,47 @@ export function isExplicitMazeSolveGoal(goal: string): boolean {
   }
   const mentionsMaze = /\b(maze|labyrinth|outer\s+entrance|to\s+the\s+center|into\s+the\s+center)\b/i.test(clean);
   if (!mentionsMaze) return false;
-  return /\b(solve|guide\s+(?:me\s+)?through|find\s+(?:the\s+|a\s+)?(?:way|path|exit|solution|route)|trace(?:\s+(?:the|a|exact|correct))?\s+(?:exact\s*,?\s*correct\s+)?(?:path|route|solution|maze)|draw\s+(?:the\s+|a\s+)?(?:path|route|solution)|help\s+(?:me\s+)?escape|complete\s+(?:this|the)\s+maze|show\s+(?:the\s+)?(?:solution|path|exit))\b/i.test(
+  return /\b(solve|guide\s+(?:me\s+)?through|find\s+(?:the\s+|a\s+)?(?:way|path|exit|solution|route)|trace(?:\s+(?:the|a|this|that|exact|correct))?(?:\s+(?:exact\s*,?\s*correct|correct|right|full))?\s+(?:path|route|solution|way|exit|maze|labyrinth|it)|draw(?:\s+(?:the|a|this|that|exact|correct|full))?(?:\s+(?:path|route|solution|way|line|exit|maze|labyrinth))|map(?:\s+out)?\s+(?:the|a|this|that|full|entire)?\s*(?:maze|labyrinth|path|route|solution|way|it)|map\s+it\s+out|mark(?:\s+out)?\s+(?:the|a|this)?\s*(?:path|route|solution|exit|maze)|highlight\s+(?:the|a)?\s*(?:path|route|solution|exit)|navigate\s+(?:the|this|that)\s+(?:maze|labyrinth)|help\s+(?:me\s+)?escape|complete\s+(?:this|the|that)\s+(?:maze|labyrinth)|finish\s+(?:this|the|that)\s+(?:maze|labyrinth)|show\s+(?:me\s+)?(?:the\s+)?(?:solution|path|route|exit|way))\b/i.test(
     clean
   );
+}
+
+/**
+ * Strict single-intent classifier for running the 0-token pixel BFS maze solver directly
+ * without an LLM round-trip. Rejects multi-step instructions (e.g. "open docs and solve the maze")
+ * and avoids hijacking "draw a maze" on whiteboard/drawing canvases (where the user wants to generate one).
+ */
+export function isDirectMazeSolveRequest(
+  goal: string,
+  opts?: { isDrawingCanvas?: boolean }
+): boolean {
+  const clean = goal.trim().replace(/\s+/g, ' ');
+  if (!clean || clean.length > 140) return false;
+  // Never hijack multi-step/navigation/edit workflows
+  if (
+    /\b(open|go\s+to|navigate\s+to|search|click|scroll|zoom|minimize|resize|paste|copy|upload|attach|send|email|gmail|docs?|document|tab|youtube|create|generate|make\s+me\s+a|write|delete|clear|and\s+then|after\s+that|before\s+that|first)\b/i.test(
+      clean
+    )
+  ) {
+    return false;
+  }
+  // Never treat "draw a maze" / "draw maze" on a drawing canvas as solving a visible maze
+  if (
+    opts?.isDrawingCanvas &&
+    /\bdraw\s+(?:a\s+|me\s+a\s+)?(?:new\s+)?(?:maze|labyrinth)\b/i.test(clean)
+  ) {
+    return false;
+  }
+  // Require explicit maze/labyrinth wording with a solve/draw/trace/map intent,
+  // excluding pure conceptual questions like "how do I solve a maze?"
+  if (
+    /^(?:(?:hey|hi|ok|okay|vectra)[,:\s]+)*(?:what|who|why|when|how\s+(?:do|does|did|is|are|can\s+a)|explain|define|compare)\b/i.test(
+      clean
+    )
+  ) {
+    return false;
+  }
+  return isExplicitMazeSolveGoal(clean);
 }
 
 /**

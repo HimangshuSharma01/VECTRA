@@ -119,9 +119,12 @@ test('mapGeminiToolsToOpenAiRealtime converts types recursively and preserves re
   });
 });
 
-test('buildLiveSystemInstruction keeps Excalidraw navigate_url and Live Translation rules', () => {
+test('buildLiveSystemInstruction keeps Excalidraw navigate_url, VECTRA identity, and Live Translation rules', () => {
   const prompt = buildLiveSystemInstruction({ translateLang: 'Hindi', providerLabel: 'OpenAI Realtime' });
-  assert.match(prompt, /OpenAI Realtime/);
+  assert.match(prompt, /You are VECTRA/);
+  assert.match(prompt, /IDENTITY & CREATOR \(STRICT\)/);
+  assert.match(prompt, /Himangshu Sharma/);
+  assert.doesNotMatch(prompt, /VECTRA's OpenAI Realtime/);
   assert.match(prompt, /Live Translation into Hindi/);
   assert.match(prompt, /excalidraw\.com/i);
   assert.match(prompt, /NEVER say you cannot open or launch a site/i);

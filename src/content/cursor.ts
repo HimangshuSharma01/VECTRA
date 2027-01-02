@@ -563,26 +563,26 @@ class VisualGuideLayer {
     group.setAttribute('class', 'guide-path-group');
 
     const d = points
-      .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${Math.round(p.x)} ${Math.round(p.y)}`)
+      .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
       .join(' ');
 
-    // Outer dark halo for contrast against pure-white video/maze corridors
+    // Outer crisp white halo so the path stands out unmistakably over both black walls and white corridors
     const halo = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     halo.setAttribute('d', d);
     halo.setAttribute('fill', 'none');
-    halo.setAttribute('stroke', '#000000');
-    halo.setAttribute('stroke-width', '5.5');
+    halo.setAttribute('stroke', '#ffffff');
+    halo.setAttribute('stroke-width', '6.5');
     halo.setAttribute('stroke-linecap', 'round');
     halo.setAttribute('stroke-linejoin', 'round');
-    halo.setAttribute('opacity', '0.9');
+    halo.setAttribute('opacity', '0.94');
     group.appendChild(halo);
 
-    // Bright white inner path
+    // High-contrast crimson core so solved maze routes are immediately readable
     const core = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     core.setAttribute('d', d);
     core.setAttribute('fill', 'none');
-    core.setAttribute('stroke', '#ffffff');
-    core.setAttribute('stroke-width', '2.6');
+    core.setAttribute('stroke', '#e11d48');
+    core.setAttribute('stroke-width', '3');
     core.setAttribute('stroke-linecap', 'round');
     core.setAttribute('stroke-linejoin', 'round');
     group.appendChild(core);
@@ -605,7 +605,7 @@ class VisualGuideLayer {
         const angle = (Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI;
         const tri = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
         tri.setAttribute('points', '-4.5,-4 5.5,0 -4.5,4');
-        tri.setAttribute('fill', '#000000');
+        tri.setAttribute('fill', '#e11d48');
         tri.setAttribute('stroke', '#ffffff');
         tri.setAttribute('stroke-width', '1.3');
         tri.setAttribute('transform', `translate(${mx.toFixed(1)}, ${my.toFixed(1)}) rotate(${angle.toFixed(1)})`);
@@ -615,12 +615,14 @@ class VisualGuideLayer {
 
     this.svgLayer.appendChild(group);
 
-    // Clear Start dot
+    // Clear emerald Start dot
     const start = points[0]!;
     const startBadge = document.createElement('div');
     startBadge.className = 'step-badge';
     startBadge.style.left = `${start.x}px`;
     startBadge.style.top = `${start.y}px`;
+    startBadge.style.background = '#10b981';
+    startBadge.style.color = '#ffffff';
     startBadge.textContent = 'S';
     this.annotationBox.appendChild(startBadge);
 

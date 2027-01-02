@@ -155,6 +155,9 @@ export class FloatingOverlay {
   private inputFocused = false;
   private actionOpen = false;
   private workflowsOpen = false;
+  private downloadsOpen = false;
+  private lastDownloadsSeq = 0;
+  private lastDownloadsSig = '';
   private personalMemoryOpen = false;
   private lastControlSig = '';
   private renamingMacroId: string | null = null;
@@ -1189,6 +1192,60 @@ export class FloatingOverlay {
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
+      }
+      .chat-media-dl {
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        background: rgba(255, 255, 255, 0.1);
+        color: #f5f5f5;
+        border-radius: 6px;
+        font-size: 10px;
+        font-weight: 600;
+        padding: 3px 8px;
+        cursor: pointer;
+        flex: 0 0 auto;
+      }
+      .chat-media-dl:hover {
+        background: rgba(255, 255, 255, 0.18);
+      }
+      .dl-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        max-height: 180px;
+        overflow-y: auto;
+      }
+      .dl-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 6px 8px;
+        border-radius: 8px;
+        background: rgba(255, 255, 255, 0.045);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+      }
+      .dl-meta {
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+      }
+      .dl-name {
+        font-size: 11px;
+        font-weight: 500;
+        color: #f3f4f6;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .dl-sub {
+        font-size: 9.5px;
+        color: #9ca3af;
+      }
+      .dl-empty {
+        font-size: 10.5px;
+        color: #9ca3af;
+        padding: 4px 2px;
       }
       .chat-body {
         flex: 1;
@@ -2728,6 +2785,13 @@ export class FloatingOverlay {
     this.scheduleSuggestPeekTuck();
   }
 
+  /** Temporarily hides the overlay during pixel-level captures (e.g. solve_maze) without losing chat/panel state. */
+  setCaptureStealth(hidden: boolean): void {
+    if (this.host) {
+      this.host.style.visibility = hidden ? 'hidden' : '';
+    }
+  }
+
   setVisible(visible: boolean): void {
     this.visible = visible;
     this.resetInteractionLocks();
@@ -3270,6 +3334,108 @@ export class FloatingOverlay {
       }
     }
 
+    const dlList = st.downloads ?? [];
+    if (st.openDownloadsSeq && st.openDownloadsSeq !== this.lastDownloadsSeq) {
+      this.lastDownloadsSeq = st.openDownloadsSeq;
+      this.downloadsOpen = true;
+      this.workflowsOpen = false;
+    }
+    const dockDownloadsBtn = surface.querySelector('#dockDownloadsBtn') as HTMLButtonElement | null;
+    if (dockDownloadsBtn) {
+      dockDownloadsBtn.classList.toggle('active', this.downloadsOpen);
+    }
+    const dockDlBadge = surface.querySelector('#dockDlBadge') as HTMLSpanElement | null;
+    if (dockDlBadge) {
+      dockDlBadge.textContent = String(dlList.length);
+      dockDlBadge.classList.toggle('hidden', dlList.length === 0);
+    }
+    const dlCard = surface.querySelector('#dockDlCard') as HTMLDivElement | null;
+    if (dlCard) {
+      dlCard.classList.toggle('hidden', !this.downloadsOpen);
+      if (this.downloadsOpen) {
+        const dlSig = dlList.map((d) => `${d.id}:${d.sizeBytes}`).join('|');
+        if (dlSig !== this.lastDownloadsSig) {
+          this.lastDownloadsSig = dlSig;
+          dlCard.innerHTML = '';
+          const head = document.createElement('div');
+          head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;';
+          const title = document.createElement('span');
+          title.style.cssText = 'font-size:10px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;color:#a1a1aa;';
+          title.textContent = `Downloads (${dlList.length})`;
+          head.appendChild(title);
+          if (dlList.length > 0) {
+            const clr = document.createElement('button');
+            clr.type = 'button';
+            clr.className = 'chat-media-dl';
+            clr.textContent = 'Clear';
+            clr.onclick = () => {
+              this.lastDownloadsSig = '';
+              void chrome.runtime.sendMessage({ type: 'VECTRA_CLEAR_DOWNLOADS' });
+            };
+            head.appendChild(clr);
+          }
+          dlCard.appendChild(head);
+          if (dlList.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'dl-empty';
+            empty.textContent = 'Generated PDFs, passport photos, and resized images for this chat appear here.';
+            dlCard.appendChild(empty);
+          } else {
+            const listEl = document.createElement('div');
+            listEl.className = 'dl-list';
+            for (const item of dlList) {
+              const row = document.createElement('div');
+              row.className = 'dl-row';
+              const meta = document.createElement('div');
+              meta.className = 'dl-meta';
+              const nm = document.createElement('span');
+              nm.className = 'dl-name';
+              nm.textContent = item.filename;
+              nm.title = item.filename;
+              const sub = document.createElement('span');
+              sub.className = 'dl-sub';
+              const tag = item.kind === 'pdf' ? 'PDF' : item.mimeType.replace('image/', '').toUpperCase();
+              const extra = item.pageCount ? ` · ${item.pageCount}p` : item.width && item.height ? ` · ${item.width}x${item.height}` : '';
+              sub.textContent = `${tag} · ${item.sizeLabel}${extra}`;
+              meta.append(nm, sub);
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.className = 'chat-media-dl';
+              btn.textContent = 'Download';
+              btn.onclick = () => {
+                void chrome.runtime
+                  .sendMessage({ type: 'VECTRA_GET_DOWNLOAD_FILE', id: item.id })
+                  .then((res) => {
+                    const r = res as { ok?: boolean; dataUrl?: string; filename?: string } | undefined;
+                    if (!r?.ok || !r.dataUrl) return;
+                    const a = document.createElement('a');
+                    a.href = r.dataUrl;
+                    a.download = r.filename || item.filename;
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                  });
+              };
+              row.append(meta, btn);
+              listEl.appendChild(row);
+            }
+            dlCard.appendChild(listEl);
+          }
+        }
+      }
+    }
+
+    const mediaBar = surface.querySelector('#chatMediaBar') as HTMLDivElement | null;
+    if (mediaBar) {
+      const m = st.lastGeneratedMedia;
+      const showMedia = Boolean(!this.downloadsOpen && m?.dataUrl && (m.kind === 'toolkit' || m.kind === 'pdf'));
+      mediaBar.classList.toggle('hidden', !showMedia);
+      if (showMedia && m) {
+        const lbl = mediaBar.querySelector('#chatMediaLabel') as HTMLSpanElement | null;
+        if (lbl) lbl.textContent = m.filename || m.prompt || 'Processed file';
+      }
+    }
+
     const suggToggle = surface.querySelector('#chatSuggToggle') as HTMLButtonElement | null;
     if (suggToggle) {
       const hasSugg =
@@ -3425,7 +3591,7 @@ export class FloatingOverlay {
             : 'Running';
     const micOn = Boolean(st.isVoiceActive || st.liveReconnecting);
     const wfCount = st.macros?.length ?? 0;
-    const metaSig = `${shellKey}|${st.mode}|${micOn}|${Boolean(st.quietMode)}|${this.actionOpen}|${this.workflowsOpen}|${wfCount > 0}|${modelTag}|${stepText}|${st.caption}`;
+    const metaSig = `${shellKey}|${st.mode}|${micOn}|${Boolean(st.quietMode)}|${this.actionOpen}|${this.workflowsOpen}|${this.downloadsOpen}|${(st.downloads?.length ?? 0)}|${wfCount > 0}|${modelTag}|${stepText}|${st.caption}`;
 
     if (shellKey !== this.lastShellKey || (shellKind !== 'chat' && metaSig !== this.lastMetaSig)) {
       this.lastShellKey = shellKey;
@@ -3504,10 +3670,16 @@ export class FloatingOverlay {
           <div class="chat-toolbar">
             <button class="dock-pill${this.actionOpen ? ' active' : ''}" id="dockActionBtn" type="button" title="Toggle Action Live floating camera panel above this chat"><span class="dock-action-dot"></span><span>Action</span></button>
             <button class="dock-pill${this.workflowsOpen ? ' active' : ''}" id="dockWorkflowsBtn" type="button" title="Workflows, 0-Token Replay & Audit Log"><span>Workflows</span><span class="wf-badge hidden" id="dockWfBadge">0</span></button>
+            <button class="dock-pill${this.downloadsOpen ? ' active' : ''}" id="dockDownloadsBtn" type="button" title="Downloads created in this chat"><span>Downloads</span><span class="wf-badge hidden" id="dockDlBadge">0</span></button>
             <span class="dock-tok-meta" id="dockTokMeta"></span>
           </div>
           <div class="dock-wf-card hidden" id="dockWfCard"></div>
+          <div class="dock-wf-card hidden" id="dockDlCard"></div>
           <div class="chat-plan hidden" id="chatPlan"></div>
+          <div class="chat-plan hidden" id="chatMediaBar">
+            <span class="chat-plan-step" id="chatMediaLabel"></span>
+            <button class="chat-media-dl" id="chatMediaDlBtn" type="button">Download</button>
+          </div>
           <div class="chat-body" id="chatBody"></div>
           <div class="chat-foot">
             <button class="chat-sugg-toggle hidden" id="chatSuggToggle" type="button">Suggestions</button>
@@ -3572,7 +3744,16 @@ export class FloatingOverlay {
         this.toggleActionPopupOrCard();
       });
       surface.querySelector('#dockWorkflowsBtn')?.addEventListener('click', () => {
+        if (!this.workflowsOpen) this.downloadsOpen = false;
         this.toggleWorkflowsPopupOrCard();
+      });
+      surface.querySelector('#dockDownloadsBtn')?.addEventListener('click', () => {
+        this.downloadsOpen = !this.downloadsOpen;
+        if (this.downloadsOpen) {
+          this.workflowsOpen = false;
+          this.lastDownloadsSig = '';
+        }
+        this.render();
       });
       surface.querySelector('#dockPlusBtn')?.addEventListener('click', () => {
         this.attachMenuOpen = !this.attachMenuOpen;
@@ -3681,6 +3862,16 @@ export class FloatingOverlay {
         this.callbacks.onOpenSidePanel();
       });
       surface.querySelector('#closeBtn')?.addEventListener('click', () => this.callbacks.onHide());
+      surface.querySelector('#chatMediaDlBtn')?.addEventListener('click', () => {
+        const m = this.lastState?.lastGeneratedMedia;
+        if (!m?.dataUrl) return;
+        const a = document.createElement('a');
+        a.href = m.dataUrl;
+        a.download = m.filename || (m.kind === 'pdf' ? 'vectra-output.pdf' : 'vectra-output.jpg');
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      });
       surface.querySelector('#chatSuggToggle')?.addEventListener('click', () => {
         this.clearSuggestPeek();
         this.suggestPeeking = false;
@@ -3795,13 +3986,21 @@ export class FloatingOverlay {
     auditBtn.textContent = `Audit (${st.auditChainCount ?? 0})`;
     auditBtn.onclick = () => this.callbacks.onVerifyAudit?.();
 
+    const manageBtn = document.createElement('button');
+    manageBtn.type = 'button';
+    manageBtn.className = 'dock-mini-btn';
+    manageBtn.textContent = 'Manage Workflows';
+    manageBtn.onclick = () => {
+      void chrome.runtime.sendMessage({ type: 'VECTRA_OPEN_WORKFLOWS' });
+    };
+
     const exportBtn = document.createElement('button');
     exportBtn.type = 'button';
     exportBtn.className = 'dock-mini-btn';
     exportBtn.textContent = 'Export JSON';
     exportBtn.onclick = () => this.exportTraceJson(st);
 
-    tools.append(undoBtn, saveBtn, auditBtn, exportBtn);
+    tools.append(undoBtn, saveBtn, manageBtn, auditBtn, exportBtn);
     card.appendChild(tools);
 
     const macros = st.macros ?? [];
@@ -3856,6 +4055,14 @@ export class FloatingOverlay {
         nameEl.className = 'dock-wf-name';
         nameEl.textContent = macro.name;
         nameEl.title = macro.name;
+        const editB = document.createElement('button');
+        editB.type = 'button';
+        editB.className = 'dock-link-btn';
+        editB.textContent = 'Edit';
+        editB.title = 'Open visual workflow editor in a new tab';
+        editB.onclick = () => {
+          void chrome.runtime.sendMessage({ type: 'VECTRA_OPEN_WORKFLOWS', macroId: macro.id });
+        };
         const renB = document.createElement('button');
         renB.type = 'button';
         renB.className = 'dock-link-btn';
@@ -3877,7 +4084,7 @@ export class FloatingOverlay {
         delB.textContent = '×';
         delB.title = 'Delete workflow';
         delB.onclick = () => this.callbacks.onDeleteMacro?.(macro.id);
-        top.append(nameEl, renB, playB, delB);
+        top.append(nameEl, editB, renB, playB, delB);
       }
 
       const meta = document.createElement('div');

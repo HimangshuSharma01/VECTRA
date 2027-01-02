@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>VECTRA — Manage Workflows</title>
+    <link rel="stylesheet" href="workflows.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="topbar">
+        <div class="brand">
+          <img src="icons/icon48.png" width="34" height="34" alt="VECTRA" />
+          <div>
+            <h1>Manage Workflows</h1>
+            <p class="subtitle">Connect, prune, reorder, expand, and run 0-token workflows visually</p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <span class="status-pill" id="statusPill">Synced</span>
+          <button type="button" class="btn-ghost" id="importBtn">Import JSON</button>
+          <input type="file" id="importFile" accept="application/json" hidden />
+          <button type="button" class="btn-ghost" id="exportAllBtn">Export All</button>
+          <button type="button" class="btn-ghost" id="openSettingsBtn">Settings</button>
+          <button type="button" class="btn-primary" id="newWfBtn">+ New Workflow</button>
+        </div>
+      </header>
+
+      <div class="layout">
+        <aside class="sidebar">
+          <div class="sidebar-head">
+            <input type="search" id="searchInput" placeholder="Search workflows..." />
+          </div>
+          <div class="wf-list" id="wfList"></div>
+        </aside>
+
+        <main class="canvas" id="canvas">
+          <div class="empty" id="emptyState">
+            <div class="empty-orb"></div>
+            <h2>No workflow selected</h2>
+            <p>Pick a workflow on the left, record one from chat, or click <strong>+ New Workflow</strong> to build a step-by-step flow with arrows.</p>
+          </div>
+
+          <section class="editor hidden" id="editor">
+            <div class="meta-card">
+              <div class="meta-grid">
+                <label class="field span-2">
+                  <span>Workflow Name</span>
+                  <input type="text" id="wfNameInput" maxlength="64" placeholder="e.g. Send Email to Manager" />
+                </label>
+                <label class="field">
+                  <span>Start URL</span>
+                  <input type="url" id="wfStartUrlInput" placeholder="https://mail.google.com/mail/u/0/#inbox" />
+                </label>
+                <label class="field">
+                  <span>Saved Emails (comma-separated, local only)</span>
+                  <input type="text" id="wfEmailsInput" placeholder="name@example.com" />
+                </label>
+                <label class="field span-2">
+                  <span>Goal / Self-Healing Context</span>
+                  <input type="text" id="wfGoalInput" maxlength="260" placeholder="What this workflow achieves if a page layout ever changes" />
+                </label>
+              </div>
+              <div class="meta-actions">
+                <div class="meta-stats" id="metaStats"></div>
+                <div class="btn-group">
+                  <button type="button" class="btn-ghost" id="dupWfBtn">Duplicate</button>
+                  <button type="button" class="btn-ghost" id="exportOneBtn">Export</button>
+                  <button type="button" class="btn-danger" id="delWfBtn">Delete</button>
+                  <button type="button" class="btn-ghost" id="runWfBtn">Run Now</button>
+                  <button type="button" class="btn-primary" id="saveWfBtn">Save Changes</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="flow-wrap">
+              <div class="flow-head">
+                <span class="flow-title">Workflow Flow</span>
+                <button type="button" class="btn-ghost" id="addStepEndBtn">+ Add Step</button>
+              </div>
+              <div class="flow-track" id="flowTrack"></div>
+            </div>
+          </section>
+        </main>
+      </div>
+    </div>
+    <script type="module" src="workflows.js"></script>
+  </body>
+</html>

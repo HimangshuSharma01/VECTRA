@@ -16,7 +16,10 @@
             <p>Virtual Execution, Control &amp; Task Reasoning Agent — 100% local Chrome extension (keys stay in your browser and are sent only to your chosen provider).</p>
           </div>
         </div>
-        <div class="save-badge" id="saveBadge">All changes saved</div>
+        <div style="display:flex;align-items:center;gap:10px;">
+          <button type="button" class="btn-ghost" id="manageWorkflowsHeroBtn">Manage Workflows</button>
+          <div class="save-badge" id="saveBadge">All changes saved</div>
+        </div>
       </header>
 
       <section class="card">
@@ -322,6 +325,7 @@
       <section class="card">
         <h2>Backup & Reset</h2>
         <div class="action-row">
+          <button type="button" class="btn-ghost" id="manageWorkflowsBtn">Manage Workflows</button>
           <button type="button" class="btn-ghost" id="exportNoKeysBtn">Export Settings (no API keys)</button>
           <button type="button" class="btn-ghost" id="exportWithKeysBtn">Export Settings (with keys)</button>
           <label class="btn-ghost file-label">

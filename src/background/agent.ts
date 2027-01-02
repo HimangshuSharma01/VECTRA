@@ -46,12 +46,29 @@ import {
 import { describeAgentAction } from './adapters/action-describer';
 import { matchInstantFastPath } from './adapters/fast-paths';
 import { buildAgentMessages } from './adapters/message-builder';
+import {
+  buildGmailComposeUrl,
+  isGmailSendIntent,
+  isGmailUrl,
+  parseGmailComposeIntent,
+} from '../shared/gmail';
+import {
+  isJellyKitUrl,
+  parseLocalToolkitRequest,
+  runLocalTextUtility,
+  type LocalMediaJob,
+} from '../shared/jellykit';
+import { dataUrlToBytes, formatBytes } from '../shared/local-pdf';
+import type { LocalMediaProcessResult } from '../offscreen/local-media-processor';
 import { resolveLiveToolRoute } from '../shared/live-router';
 import { runLlmTurn } from '../shared/llm';
 import {
+  consolidateWorkflowSteps,
   createWorkflowMacro,
   estimateMacroTokensSaved,
+  extractHostFromUrl,
   hasUnresolvedEmailToken,
+  inferWorkflowName,
   loadWorkflowMacros,
   prepareMacroStepForReplay,
   renameWorkflowMacroInList,
@@ -96,6 +113,7 @@ import {
   SUPERVISOR_HELIUM_MODEL,
   SUPERVISOR_MODEL,
   SUPERVISOR_TIMEOUT_MS,
+  SUPERVISOR_TOTAL_BUDGET_MS,
   WORKER_TURN_TIMEOUT_MS,
   buildCodingAdvisorMessages,
   buildSupervisorAuditMessages,
@@ -110,6 +128,15 @@ import {
   type SupervisorAuditResult,
 } from '../shared/supervisor';
 import {
+  findBestMove,
+  parseChessCommand,
+} from '../shared/chess-engine';
+import {
+  VECTRA_IDENTITY_RULE,
+  matchIdentityQuestion,
+  sanitizeIdentityLeak,
+} from '../shared/identity';
+import {
   buildPlaylistPromptSupplement,
   isYouTubePlaylistUrl,
 } from '../shared/playlist';
@@ -120,10 +147,12 @@ import {
 } from '../shared/planner';
 import {
   buildSystemPrompt,
+  formatOpenTabsContext,
   formatSnapshotForPrompt,
   isAttachmentDropTask,
   isGuideModeAllowed,
   isMutatingOrNavAction,
+  isTabRelevantToGoal,
   matchOpenTab,
   resolveDirectNavigationIntent,
   resolveMultiTabIntent,
@@ -190,6 +219,7 @@ import type {
   AgentStatus,
   ConfirmRequest,
   DomElementInfo,
+  DownloadEntry,
   LlmMessage,
   MediaAttachment,
   VectraSettings,
@@ -218,6 +248,10 @@ function uid(): string {
 export type SpeakCallback = (text: string, interrupt?: boolean) => Promise<void>;
 export type StopSpeakCallback = () => Promise<void>;
 export type EnsureCameraCallback = () => Promise<string | null>;
+export type ProcessLocalMediaCallback = (
+  job: LocalMediaJob,
+  attachments: MediaAttachment[]
+) => Promise<LocalMediaProcessResult>;
 
 export class AgentOrchestrator {
   private state: SessionState;
@@ -230,6 +264,7 @@ export class AgentOrchestrator {
   private speakCb: SpeakCallback;
   private stopSpeakCb: StopSpeakCallback;
   private ensureCameraReadyCb?: EnsureCameraCallback;
+  private processLocalMediaCb?: ProcessLocalMediaCallback;
   private latestCameraFrameUrl: string | null = null;
   private pausedFlag = false;
   private syncedTabIds = new Set<number>();
@@ -238,6 +273,9 @@ export class AgentOrchestrator {
   private checkpoints = new CheckpointManager(20);
   private macros: WorkflowMacro[] = [];
   private lastRunMacroSteps: MacroStep[] = [];
+  private sessionMacroSteps: MacroStep[] = [];
+  private sessionMacroGoals: string[] = [];
+  private sessionMacroStartUrl = '';
   private lastRunStartUrl = '';
   private lastRunGoal = '';
   private lastRunEmailMap: Record<string, string> = {};
@@ -256,15 +294,18 @@ export class AgentOrchestrator {
   private liveAudioMutedForPrivacy = false;
   private userAttachments: MediaAttachment[] = [];
   private lastAttachment: MediaAttachment | null = null;
+  private downloadBlobs = new Map<string, { dataUrl: string; filename: string; mimeType: string }>();
 
   constructor(
     speakCb: SpeakCallback,
     stopSpeakCb: StopSpeakCallback,
-    ensureCameraReadyCb?: EnsureCameraCallback
+    ensureCameraReadyCb?: EnsureCameraCallback,
+    processLocalMediaCb?: ProcessLocalMediaCallback
   ) {
     this.speakCb = speakCb;
     this.stopSpeakCb = stopSpeakCb;
     this.ensureCameraReadyCb = ensureCameraReadyCb;
+    this.processLocalMediaCb = processLocalMediaCb;
     this.state = {
       status: 'idle',
       mode: 'drive',
@@ -419,6 +460,126 @@ export class AgentOrchestrator {
 
   isTabProtected(tabId: number | null | undefined): boolean {
     return isTabRestricted(tabId, this.restrictedTabIds);
+  }
+
+  /**
+   * Lists ALL unshielded open tabs across every Chrome window (preferred window first).
+   * Shielded/protected tabs are strictly excluded so their titles and URLs never reach the LLM.
+   */
+  private async listUnshieldedTabs(
+    activeTabId?: number | null,
+    preferredWindowId?: number
+  ): Promise<TabInfoSummary[]> {
+    const allTabs = await chrome.tabs.query({}).catch(() => [] as chrome.tabs.Tab[]);
+    const sorted = allTabs
+      .filter(
+        (t): t is chrome.tabs.Tab & { id: number } =>
+          t.id !== undefined && !this.isTabProtected(t.id)
+      )
+      .sort((a, b) => {
+        const aWin = preferredWindowId !== undefined && a.windowId === preferredWindowId ? 0 : 1;
+        const bWin = preferredWindowId !== undefined && b.windowId === preferredWindowId ? 0 : 1;
+        if (aWin !== bWin) return aWin - bWin;
+        if (a.windowId !== b.windowId) return (a.windowId ?? 0) - (b.windowId ?? 0);
+        return (a.index ?? 0) - (b.index ?? 0);
+      });
+    return sorted.map((t) => ({
+      id: t.id,
+      title: t.title ?? '',
+      url: t.url ?? t.pendingUrl ?? '',
+      active: activeTabId !== undefined && activeTabId !== null ? t.id === activeTabId : Boolean(t.active),
+    }));
+  }
+
+  /**
+   * Fast deterministic tab switcher across ALL Chrome windows while strictly respecting Tab Shield.
+   * Never exposes shielded tab titles/URLs to the LLM and never switches into a shielded tab.
+   */
+  private async tryFastTabSwitch(
+    prompt: string,
+    settings: VectraSettings,
+    mode: AgentMode,
+    currentWindowId: number | undefined,
+    signal?: AbortSignal
+  ): Promise<boolean> {
+    if (mode !== 'drive') return false;
+    const tabSwitchIntent = resolveTabSwitchIntent(prompt);
+    if (!tabSwitchIntent) return false;
+
+    const allTabs = await chrome.tabs.query({});
+    const validTabs = allTabs.filter(
+      (t): t is chrome.tabs.Tab & { id: number } => t.id !== undefined
+    );
+    const toCandidate = (t: chrome.tabs.Tab & { id: number }) => ({
+      id: t.id,
+      windowId: t.windowId,
+      title: t.title ?? '',
+      url: t.url ?? t.pendingUrl ?? '',
+      active: t.active,
+    });
+
+    if (tabSwitchIntent.kind === 'index' && tabSwitchIntent.index !== undefined) {
+      const targetRaw = matchOpenTab(validTabs.map(toCandidate), tabSwitchIntent, currentWindowId);
+      if (targetRaw && this.isTabProtected(targetRaw.id)) {
+        const msg = `Tab ${tabSwitchIntent.index === -1 ? 'last' : tabSwitchIntent.index} is protected by Tab Shield. Unlock the shield icon on that tab to let VECTRA switch to it.`;
+        this.state.status = 'idle';
+        this.state.caption = msg;
+        this.addEntry({ role: 'system', text: msg, status: 'info' });
+        this.abortController = null;
+        await this.persist();
+        await this.broadcast(settings);
+        return true;
+      }
+    }
+
+    const unshielded = validTabs.filter((t) => !this.isTabProtected(t.id)).map(toCandidate);
+    const shielded = validTabs.filter((t) => this.isTabProtected(t.id)).map(toCandidate);
+    const matched = matchOpenTab(unshielded, tabSwitchIntent, currentWindowId);
+    if (matched) {
+      this.previousTabId = this.state.activeTabId;
+      const execResult = await this.executeAction(
+        { type: 'switch_tab', tabId: matched.id },
+        mode,
+        signal ?? new AbortController().signal
+      );
+      const label = matched.title || matched.url || `tab ${matched.id}`;
+      this.addEntry({
+        role: 'action',
+        text: `Switched to "${label}"`,
+        status: execResult.ok ? 'ok' : 'error',
+        actionType: 'switch_tab',
+        tabUrl: this.state.activeUrl,
+      });
+      this.state.status = execResult.ok ? 'idle' : 'error';
+      this.state.caption = execResult.ok ? `Switched to ${label}.` : execResult.message;
+      this.abortController = null;
+      await this.persist();
+      await this.broadcast(settings);
+      return true;
+    }
+
+    if (tabSwitchIntent.explicitTabWord) {
+      const shieldedMatch =
+        tabSwitchIntent.kind === 'query'
+          ? matchOpenTab(shielded, tabSwitchIntent, currentWindowId)
+          : null;
+      const msg = shieldedMatch
+        ? 'That tab is protected by Tab Shield. Unlock the shield icon on that tab to let VECTRA switch to it.'
+        : `No open ${
+            tabSwitchIntent.kind === 'index'
+              ? `tab ${tabSwitchIntent.index}`
+              : `"${tabSwitchIntent.query}"`
+          } tab found. Your other tabs were left untouched.`;
+      this.state.status = 'idle';
+      this.state.caption = msg;
+      this.addEntry({ role: 'system', text: msg, status: 'info' });
+      this.abortController = null;
+      await this.persist();
+      await this.broadcast(settings);
+      return true;
+    }
+
+    return false;
   }
 
   onTabClosed(tabId: number): void {
@@ -763,28 +924,73 @@ export class AgentOrchestrator {
     return { valid: res.valid, count: this.auditChain.length, brokenAtSeq: res.brokenAtSeq };
   }
 
+  private recordSessionSteps(steps: MacroStep[], goal?: string, startUrl?: string): void {
+    if (steps.length === 0) return;
+    if (!this.sessionMacroStartUrl && startUrl && /^https?:\/\//i.test(startUrl)) {
+      this.sessionMacroStartUrl = startUrl;
+    } else if (!this.sessionMacroStartUrl && steps[0]?.recordedUrl && /^https?:\/\//i.test(steps[0].recordedUrl)) {
+      this.sessionMacroStartUrl = steps[0].recordedUrl;
+    }
+    if (goal?.trim()) {
+      const g = goal.trim();
+      if (this.sessionMacroGoals[this.sessionMacroGoals.length - 1] !== g) {
+        this.sessionMacroGoals.push(g);
+        if (this.sessionMacroGoals.length > 25) this.sessionMacroGoals.shift();
+      }
+    }
+    this.sessionMacroSteps.push(...steps);
+    if (this.sessionMacroSteps.length > 60) {
+      this.sessionMacroSteps = this.sessionMacroSteps.slice(-60);
+    }
+    this.lastRunMacroSteps = consolidateWorkflowSteps(this.sessionMacroSteps);
+    if (!this.lastRunStartUrl && this.sessionMacroStartUrl) {
+      this.lastRunStartUrl = this.sessionMacroStartUrl;
+    }
+  }
+
   async saveLastRunAsMacro(customName?: string): Promise<{ ok: boolean; message: string }> {
+    const rawSteps =
+      this.sessionMacroSteps.length > 0 ? this.sessionMacroSteps : this.lastRunMacroSteps;
+    const consolidated = consolidateWorkflowSteps(rawSteps);
+    const startUrl =
+      this.sessionMacroStartUrl || this.lastRunStartUrl || this.state.activeUrl;
+    const autoName = inferWorkflowName(
+      consolidated,
+      this.sessionMacroGoals.length > 0 ? this.sessionMacroGoals : [this.lastRunGoal],
+      extractHostFromUrl(startUrl)
+    );
     const macro = createWorkflowMacro({
       // Do NOT slice before createWorkflowMacro — slicing early truncates {{VECTRA_EMAIL_1}} into "{{"!
-      name: customName?.trim() || this.lastRunGoal || 'Saved workflow',
-      startUrl: this.lastRunStartUrl || this.state.activeUrl,
-      originalGoal: this.lastRunGoal,
-      steps: this.lastRunMacroSteps,
+      name: customName?.trim() || autoName,
+      startUrl,
+      originalGoal:
+        this.sessionMacroGoals.filter((g) => g.trim()).join(' -> ') || this.lastRunGoal,
+      steps: consolidated,
       emailMap: this.lastRunEmailMap,
     });
     if (!macro) {
-      return { ok: false, message: 'No recordable non-sensitive Drive steps from the last run yet.' };
+      return { ok: false, message: 'No recordable non-sensitive Drive steps from this chat yet.' };
     }
     this.macros = [macro, ...this.macros].slice(0, 40);
     await saveWorkflowMacros(this.macros);
     this.syncAuxStateFields();
+    const preview = macro.steps
+      .slice(0, 7)
+      .map((s, i) => `${i + 1}. ${s.label.replace(/\.\.\.$/, '')}`)
+      .join(' -> ');
     this.addEntry({
       role: 'system',
-      text: `Saved 0-token workflow "${macro.name}" (${macro.steps.length} steps).`,
+      text: `Saved 0-token workflow "${macro.name}" (${macro.steps.length} steps): ${preview}`,
       status: 'ok',
     });
     await this.broadcast();
-    return { ok: true, message: `Saved "${macro.name}"` };
+    return { ok: true, message: `Saved "${macro.name}" (${macro.steps.length} steps)` };
+  }
+
+  async reloadMacros(): Promise<void> {
+    this.macros = await loadWorkflowMacros();
+    this.syncAuxStateFields();
+    await this.broadcast();
   }
 
   async renameMacro(id: string, name: string): Promise<void> {
@@ -1340,6 +1546,73 @@ export class AgentOrchestrator {
     void this.broadcast();
   }
 
+  private recordDownloadFile(opts: {
+    dataUrl: string;
+    filename: string;
+    mimeType: string;
+    kind: 'pdf' | 'image' | 'diagram';
+    label: string;
+    sizeBytes?: number;
+    pageCount?: number;
+    width?: number;
+    height?: number;
+  }): DownloadEntry {
+    let bytes = opts.sizeBytes ?? 0;
+    if (!bytes) {
+      try {
+        bytes = dataUrlToBytes(opts.dataUrl).bytes.length;
+      } catch {
+        bytes = 0;
+      }
+    }
+    const id = uid();
+    const entry: DownloadEntry = {
+      id,
+      filename: opts.filename,
+      mimeType: opts.mimeType,
+      kind: opts.kind,
+      label: opts.label,
+      sizeBytes: bytes,
+      sizeLabel: formatBytes(bytes),
+      createdAt: Date.now(),
+      ...(opts.pageCount ? { pageCount: opts.pageCount } : {}),
+      ...(opts.width ? { width: opts.width } : {}),
+      ...(opts.height ? { height: opts.height } : {}),
+    };
+    this.downloadBlobs.set(id, {
+      dataUrl: opts.dataUrl,
+      filename: opts.filename,
+      mimeType: opts.mimeType,
+    });
+    const next = [entry, ...(this.state.downloads ?? [])];
+    while (next.length > 20) {
+      const removed = next.pop();
+      if (removed) this.downloadBlobs.delete(removed.id);
+    }
+    this.state.downloads = next;
+    return entry;
+  }
+
+  getDownloadFile(id: string): { ok: boolean; dataUrl?: string; filename?: string; mimeType?: string } {
+    const item = this.downloadBlobs.get(id);
+    if (!item) return { ok: false };
+    return { ok: true, ...item };
+  }
+
+  async clearDownloads(): Promise<void> {
+    this.downloadBlobs.clear();
+    this.state.downloads = [];
+    this.sessionMacroSteps = [];
+    this.sessionMacroGoals = [];
+    this.sessionMacroStartUrl = '';
+    this.lastRunMacroSteps = [];
+    this.lastRunStartUrl = '';
+    this.lastRunGoal = '';
+    this.state.lastGeneratedMedia = null;
+    await this.persist();
+    await this.broadcast();
+  }
+
   async clearHistory(): Promise<void> {
     this.sensitiveVault.wipe();
     this.lastRunEmailMap = {};
@@ -1348,6 +1621,14 @@ export class AgentOrchestrator {
     this.savedNotes = '';
     this.previousTabId = null;
     this.state.interimTranscript = '';
+    this.downloadBlobs.clear();
+    this.state.downloads = [];
+    this.sessionMacroSteps = [];
+    this.sessionMacroGoals = [];
+    this.sessionMacroStartUrl = '';
+    this.lastRunMacroSteps = [];
+    this.lastRunStartUrl = '';
+    this.lastRunGoal = '';
     try {
       await chrome.storage.session.remove(SESSION_KEY);
     } catch {
@@ -1397,7 +1678,8 @@ export class AgentOrchestrator {
     const res = await sendToTab<ActionExecResult>(tab.id, {
       type: 'CONTENT_PASTE_IMAGE',
       dataUrl: media.dataUrl,
-      filename: media.kind === 'diagram' ? 'vectra-diagram.png' : 'vectra-image.png',
+      filename:
+        media.filename || (media.kind === 'diagram' ? 'vectra-diagram.png' : 'vectra-image.png'),
       svg: media.svg,
       placement: opts?.placement,
       maxWidth: opts?.maxWidth,
@@ -1557,7 +1839,8 @@ export class AgentOrchestrator {
     text: string,
     modeOverride?: AgentMode,
     source: 'text' | 'voice' = 'text',
-    attachments?: MediaAttachment[]
+    attachments?: MediaAttachment[],
+    originTab?: chrome.tabs.Tab | null
   ): Promise<void> {
     // Allow voice commands & Gemini Live delegate_task to seamlessly use files/photos/PDFs/videos
     // already attached in the Side Panel or floating notch dock!
@@ -1710,6 +1993,43 @@ export class AgentOrchestrator {
       return;
     }
 
+    if (fastHit?.kind === 'solve_maze' && fastTab?.id) {
+      this.abortController = null;
+      this.state.activeTabId = fastTab.id;
+      this.state.activeUrl = fastTab.url ?? '';
+      this.state.mode = 'guide';
+      this.state.status = 'guiding';
+      this.state.caption = 'Solving maze with exact pixel BFS...';
+      await this.broadcast(settings);
+      const t0 = performance.now();
+      const mazeRes = await this.executeAction(
+        { type: 'solve_maze', label: 'Solved Maze' },
+        'guide',
+        new AbortController().signal
+      );
+      const ms = Math.max(1, Math.round(performance.now() - t0));
+      this.state.lastStepMs = ms;
+      this.state.metrics = recordActionMetric(
+        this.state.metrics ?? createEmptyMetrics(),
+        'solve_maze',
+        mazeRes.ok,
+        ms
+      );
+      if (mazeRes.ok) this.state.annotationsCount++;
+      this.state.status = mazeRes.ok ? 'idle' : 'error';
+      this.state.caption = mazeRes.message;
+      this.addEntry({
+        role: 'action',
+        text: `${mazeRes.message} (${ms}ms)`,
+        status: mazeRes.ok ? 'ok' : 'error',
+        actionType: 'solve_maze',
+        tabUrl: this.state.activeUrl,
+      });
+      await this.persist();
+      await this.broadcast(settings);
+      return;
+    }
+
     if (fastHit?.kind === 'video_fullscreen' && fastTab?.id) {
       await ensureContentScript(fastTab.id, fastTab.url);
       const fsAction: AgentAction = { type: 'press', key: fastHit.key };
@@ -1735,7 +2055,432 @@ export class AgentOrchestrator {
       return;
     }
 
-    const visibleTab = await getActiveTab();
+    // Local JellyKit-compatible toolkit (0-token, offline, zero bytes uploaded!)
+    // Runs image resize, passport photo (+4x6 sheet), compress, convert, EXIF strip,
+    // rotate/flip/grayscale, images-to-PDF, PDF info, and dev text tools right in the background.
+    // Heavy JellyKit-only WASM tools (PDF->Word, OCR, PDF merge/compress, remove-bg, HEIC, video)
+    // open the exact verified jellykit.net/tools/.../ route and auto-drop your queued file(s).
+    const activeAtts =
+      this.userAttachments.length > 0
+        ? this.userAttachments
+        : this.lastAttachment
+          ? [this.lastAttachment]
+          : [];
+    const toolkitReq = parseLocalToolkitRequest(prompt, activeAtts);
+    if (toolkitReq?.mode === 'downloads') {
+      this.abortController = null;
+      const items = this.state.downloads ?? [];
+      this.state.openDownloadsSeq = Date.now();
+      this.state.status = 'idle';
+      this.state.caption = items.length ? `${items.length} file(s) ready in Downloads` : 'No downloads in this chat yet';
+      this.addEntry({
+        role: 'assistant',
+        text: items.length
+          ? `**Downloads in this chat (${items.length}):**\n${items
+              .map((d, i) => `${i + 1}. **${d.filename}** · ${d.sizeLabel}${d.pageCount ? ` · ${d.pageCount}p` : ''}`)
+              .join('\n')}`
+          : 'No generated downloads in this chat yet. Upload a photo or PDF with `+` and ask me to convert, resize, compress, or make a passport photo.',
+        status: 'info',
+      });
+      await this.persist();
+      await this.broadcast(settings);
+      return;
+    }
+
+    if (toolkitReq?.mode === 'text') {
+      const out = runLocalTextUtility(toolkitReq.util, toolkitReq.payload, toolkitReq.count);
+      this.abortController = null;
+      this.state.status = out.ok ? 'idle' : 'error';
+      this.state.caption = toolkitReq.label;
+      this.addEntry({
+        role: 'assistant',
+        text: out.text,
+        status: out.ok ? 'ok' : 'error',
+      });
+      await this.persist();
+      await this.broadcast(settings);
+      return;
+    }
+
+    if (toolkitReq?.mode === 'media' && this.processLocalMediaCb) {
+      this.abortController = null;
+      this.state.status = 'acting';
+      this.state.caption = `Processing locally: ${toolkitReq.label}...`;
+      await this.broadcast(settings);
+
+      const proc = await this.processLocalMediaCb(toolkitReq.job, activeAtts);
+      if (proc.fallbackToJellyKit && proc.fallbackUrl) {
+        const fbUrl = proc.fallbackUrl;
+        const fbLabel = proc.fallbackLabel ?? 'Compress PDF';
+        this.state.caption = `Opening JellyKit ${fbLabel}...`;
+        await this.broadcast(settings);
+        const targetTab = await chrome.tabs.create({ url: fbUrl, active: true });
+        let dropNote = '';
+        if (targetTab.id) {
+          await waitForTabComplete(targetTab.id, 15_000);
+          this.state.activeTabId = targetTab.id;
+          this.state.activeUrl = targetTab.url ?? fbUrl;
+          let ready = false;
+          for (let attempt = 0; attempt < 3 && !ready; attempt++) {
+            ready = await ensureContentScript(targetTab.id, this.state.activeUrl);
+            if (!ready) await new Promise((r) => setTimeout(r, 450));
+          }
+          if (ready && activeAtts.length > 0) {
+            this.userAttachments = [...activeAtts];
+            this.syncAuxStateFields();
+            const dropRes = await this.executeAction(
+              { type: 'attach_file', name: activeAtts[0]?.name, reason: `Load into JellyKit ${fbLabel}` },
+              'drive',
+              new AbortController().signal
+            );
+            dropNote = dropRes.ok
+              ? ` Loaded **${activeAtts.map((a) => a.name).join(', ')}** automatically.`
+              : ` Ready for your file (${dropRes.message}).`;
+          }
+        }
+        this.addEntry({
+          role: 'assistant',
+          text: `${proc.message}${dropNote}`,
+          status: 'info',
+          tabUrl: fbUrl,
+        });
+        this.state.status = 'idle';
+        this.state.caption = `JellyKit ${fbLabel} ready`;
+        await this.persist();
+        await this.broadcast(settings);
+        return;
+      }
+      if (proc.ok && proc.dataUrl && proc.outputName && proc.mimeType) {
+        const isPdf = proc.mimeType === 'application/pdf';
+        this.state.lastGeneratedMedia = {
+          dataUrl: proc.dataUrl,
+          prompt: toolkitReq.label,
+          kind: isPdf ? 'pdf' : 'toolkit',
+          filename: proc.outputName,
+          mimeType: proc.mimeType,
+          createdAt: Date.now(),
+        };
+        this.recordDownloadFile({
+          dataUrl: proc.dataUrl,
+          filename: proc.outputName,
+          mimeType: proc.mimeType,
+          kind: isPdf ? 'pdf' : 'image',
+          label: toolkitReq.label,
+          sizeBytes: proc.bytesAfter,
+          pageCount: proc.pageCount,
+          width: proc.width,
+          height: proc.height,
+        });
+        this.state.openDownloadsSeq = Date.now();
+        const processedAtt: MediaAttachment = {
+          id: uid(),
+          kind: isPdf ? 'pdf' : 'image',
+          name: proc.outputName,
+          mimeType: proc.mimeType,
+          dataUrl: proc.dataUrl,
+        };
+        this.lastAttachment = processedAtt;
+        this.userAttachments = [processedAtt];
+        this.syncAuxStateFields();
+      }
+
+      this.addEntry({
+        role: 'assistant',
+        text: proc.message,
+        status: proc.ok ? 'ok' : 'error',
+      });
+      this.state.status = proc.ok ? 'idle' : 'error';
+      this.state.caption = proc.ok
+        ? proc.outputName
+          ? `Ready: ${proc.outputName} (processed locally)`
+          : toolkitReq.label
+        : proc.message;
+      await this.persist();
+      await this.broadcast(settings);
+      return;
+    }
+
+    if (toolkitReq?.mode === 'jellykit_web') {
+      this.abortController = null;
+      this.state.status = 'acting';
+      this.state.caption = `Opening JellyKit ${toolkitReq.tool.label}...`;
+      await this.broadcast(settings);
+      const curTab = await getActiveTab();
+      const targetTab =
+        curTab?.id && isJellyKitUrl(curTab.url) && curTab.url === toolkitReq.url
+          ? curTab
+          : await chrome.tabs.create({ url: toolkitReq.url, active: true });
+      if (targetTab.id) {
+        await waitForTabComplete(targetTab.id, 15_000);
+        this.state.activeTabId = targetTab.id;
+        this.state.activeUrl = targetTab.url ?? toolkitReq.url;
+        let ready = false;
+        for (let attempt = 0; attempt < 3 && !ready; attempt++) {
+          ready = await ensureContentScript(targetTab.id, this.state.activeUrl);
+          if (!ready) await new Promise((r) => setTimeout(r, 450));
+        }
+        let dropNote = '';
+        if (ready && activeAtts.length > 0) {
+          this.userAttachments = [...activeAtts];
+          this.syncAuxStateFields();
+          const dropRes = await this.executeAction(
+            { type: 'attach_file', name: activeAtts[0]?.name, reason: toolkitReq.reason },
+            'drive',
+            new AbortController().signal
+          );
+          dropNote = dropRes.ok
+            ? ` Dropped **${activeAtts.map((a) => a.name).join(', ')}** onto the tool automatically.`
+            : ` Ready for your file (${dropRes.message}).`;
+        }
+        const msg = `Opened **JellyKit — ${toolkitReq.tool.label}** (100% browser-local, zero upload).${dropNote}`;
+        this.addEntry({ role: 'assistant', text: msg, status: 'ok', tabUrl: toolkitReq.url });
+        this.state.status = 'idle';
+        this.state.caption = `JellyKit ${toolkitReq.tool.label} ready`;
+        await this.persist();
+        await this.broadcast(settings);
+        return;
+      }
+    }
+
+    // Instant 0-token Gmail Compose & Send fast paths — fills To/Subject/Body in ~0.4–1s
+    // identically on ANY fresh computer (no saved workflows, selector memory, or LLM round-trips needed!).
+    if (fastTabAllowed && fastTab?.id && isGmailUrl(fastTab.url) && isGmailSendIntent(prompt)) {
+      this.abortController = null;
+      this.state.activeTabId = fastTab.id;
+      this.state.activeUrl = fastTab.url ?? '';
+      await ensureContentScript(fastTab.id, this.state.activeUrl);
+      const sendCtrl = new AbortController();
+      this.abortController = sendCtrl;
+      try {
+        if (settings.safety.confirmCategories.submit_message) {
+          const decision = await this.requestConfirmation(
+            { type: 'click', label: 'Send' },
+            'submit_message',
+            'Send this email?',
+            'Confirm sending the active Gmail draft',
+            sendCtrl.signal,
+            'Ready to send. Say allow to send, or don\'t allow to cancel.'
+          );
+          if (decision !== 'allow' || sendCtrl.signal.aborted) {
+            this.state.status = 'idle';
+            this.state.caption = 'Send cancelled.';
+            await this.persist();
+            await this.broadcast(settings);
+            return;
+          }
+        }
+        const sendRes =
+          (await sendToTab<ActionExecResult>(fastTab.id, { type: 'CONTENT_GMAIL_SEND' })) ?? {
+            ok: false,
+            message: 'Gmail tab did not respond to Send.',
+          };
+        this.addEntry({
+          role: 'action',
+          text: sendRes.message,
+          status: sendRes.ok ? 'ok' : 'error',
+          actionType: 'click',
+          tabUrl: this.state.activeUrl,
+        });
+        if (sendRes.ok) {
+          this.recordSessionSteps(
+            [
+              {
+                action: { type: 'click', label: 'Send' },
+                label: 'Click "Send"',
+                recordedUrl: this.state.activeUrl,
+              },
+            ],
+            prompt,
+            this.state.activeUrl
+          );
+          this.syncAuxStateFields();
+        }
+        this.state.status = sendRes.ok ? 'idle' : 'error';
+        this.state.caption = sendRes.message;
+        await this.persist();
+        await this.broadcast(settings);
+        return;
+      } finally {
+        this.abortController = null;
+      }
+    }
+
+    const gmailCompose =
+      (modeOverride ?? this.state.mode ?? settings.mode) === 'drive'
+        ? parseGmailComposeIntent(prompt)
+        : null;
+    if (gmailCompose) {
+      const gmailCtrl = new AbortController();
+      this.abortController = gmailCtrl;
+      this.state.status = 'acting';
+      this.state.caption = `Drafting email to ${gmailCompose.to}...`;
+      await this.broadcast(settings);
+      try {
+        let targetTabId: number | null = null;
+        let targetUrl = '';
+        if (fastTabAllowed && fastTab?.id && isGmailUrl(fastTab.url)) {
+          targetTabId = fastTab.id;
+          targetUrl = fastTab.url ?? 'https://mail.google.com';
+          await ensureContentScript(targetTabId, targetUrl);
+          const fillRes =
+            (await sendToTab<ActionExecResult>(targetTabId, {
+              type: 'CONTENT_GMAIL_COMPOSE',
+              to: gmailCompose.to,
+              subject: gmailCompose.subject,
+              body: gmailCompose.body,
+            })) ?? { ok: false, message: 'Gmail tab did not respond to compose.' };
+          if (!fillRes.ok) {
+            throw new Error(fillRes.message);
+          }
+          this.addEntry({
+            role: 'action',
+            text: fillRes.message,
+            status: 'ok',
+            actionType: 'type',
+            tabUrl: targetUrl,
+          });
+        } else {
+          // From any non-Gmail tab: official Gmail compose URL pre-fills To/Subject/Body in 1 step!
+          const composeUrl = buildGmailComposeUrl(gmailCompose);
+          const created = await chrome.tabs.create({ url: composeUrl, active: true });
+          if (created.id) {
+            await waitForTabComplete(created.id, 15_000);
+            targetTabId = created.id;
+            targetUrl = created.url ?? composeUrl;
+            await ensureContentScript(targetTabId, targetUrl);
+          }
+          this.addEntry({
+            role: 'action',
+            text: `Opened pre-filled Gmail draft to ${gmailCompose.to}`,
+            status: 'ok',
+            actionType: 'new_tab',
+            tabUrl: composeUrl,
+          });
+        }
+
+        if (targetTabId !== null) {
+          this.state.activeTabId = targetTabId;
+          this.state.activeUrl = targetUrl;
+          // Record the full clean multi-step Gmail sequence so Save Workflow captures the whole flow (not just 1 step!)
+          const gmailSteps: MacroStep[] = [];
+          if (!isGmailUrl(fastTab?.url)) {
+            gmailSteps.push({
+              action: { type: 'navigate', url: 'https://mail.google.com/mail/u/0/#inbox' },
+              label: 'Open Gmail',
+              recordedUrl: 'https://mail.google.com/mail/u/0/#inbox',
+            });
+          }
+          gmailSteps.push({
+            action: { type: 'click', label: 'Compose' },
+            label: 'Click "Compose"',
+            recordedUrl: 'https://mail.google.com/mail/u/0/#inbox',
+          });
+          gmailSteps.push({
+            action: { type: 'type', label: 'To recipients', text: gmailCompose.to, pressEnter: true },
+            label: `Type "${gmailCompose.to}" into "To recipients"`,
+            recordedUrl: targetUrl,
+          });
+          if (gmailCompose.subject) {
+            gmailSteps.push({
+              action: { type: 'type', label: 'Subject', text: gmailCompose.subject },
+              label: `Type "${gmailCompose.subject.slice(0, 42)}" into "Subject"`,
+              recordedUrl: targetUrl,
+            });
+          }
+          if (gmailCompose.body) {
+            gmailSteps.push({
+              action: { type: 'type', label: 'Message Body', text: gmailCompose.body },
+              label: `Type "${gmailCompose.body.slice(0, 42)}" into "Message Body"`,
+              recordedUrl: targetUrl,
+            });
+          }
+          this.recordSessionSteps(gmailSteps, prompt, 'https://mail.google.com/mail/u/0/#inbox');
+          this.syncAuxStateFields();
+          if (activeAtts.length > 0) {
+            this.userAttachments = [...activeAtts];
+            this.syncAuxStateFields();
+            const attRes = await this.executeAction(
+              { type: 'attach_file', name: activeAtts[0]?.name, reason: 'Attach file to Gmail draft' },
+              'drive',
+              gmailCtrl.signal
+            );
+            this.addEntry({
+              role: 'action',
+              text: attRes.message,
+              status: attRes.ok ? 'ok' : 'error',
+              actionType: 'attach_file',
+              tabUrl: targetUrl,
+            });
+          }
+        }
+
+        if (gmailCompose.shouldSend && targetTabId !== null && isGmailUrl(targetUrl)) {
+          const allowSend = !settings.safety.confirmCategories.submit_message
+            ? 'allow'
+            : await this.requestConfirmation(
+                { type: 'click', label: 'Send' },
+                'submit_message',
+                `Send email to ${gmailCompose.to}?`,
+                gmailCompose.subject ? `Subject: ${gmailCompose.subject}` : 'Draft is filled and ready to send',
+                gmailCtrl.signal,
+                'Draft is ready. Say allow to send, or don\'t allow to keep it as a draft.'
+              );
+          if (allowSend === 'allow' && !gmailCtrl.signal.aborted) {
+            const sendRes =
+              (await sendToTab<ActionExecResult>(targetTabId, { type: 'CONTENT_GMAIL_SEND' })) ?? {
+                ok: false,
+                message: 'Could not click Gmail Send button.',
+              };
+            this.addEntry({
+              role: 'action',
+              text: sendRes.message,
+              status: sendRes.ok ? 'ok' : 'error',
+              actionType: 'click',
+              tabUrl: targetUrl,
+            });
+            if (sendRes.ok) {
+              this.recordSessionSteps(
+                [
+                  {
+                    action: { type: 'click', label: 'Send' },
+                    label: 'Click "Send"',
+                    recordedUrl: targetUrl,
+                  },
+                ],
+                'Send email',
+                'https://mail.google.com/mail/u/0/#inbox'
+              );
+              this.syncAuxStateFields();
+            }
+            this.state.status = sendRes.ok ? 'idle' : 'error';
+            this.state.caption = sendRes.ok ? `Sent email to ${gmailCompose.to}.` : sendRes.message;
+            await this.persist();
+            await this.broadcast(settings);
+            return;
+          }
+        }
+
+        this.state.status = 'idle';
+        this.state.caption = `Draft ready for ${gmailCompose.to} — say "click send" when ready.`;
+        await this.persist();
+        await this.broadcast(settings);
+        return;
+      } catch (err) {
+        // Fall through to standard LLM loop only if the instant fast path failed unexpectedly
+        this.addEntry({
+          role: 'system',
+          text: `Fast Gmail compose fallback (${err instanceof Error ? err.message : String(err)})`,
+          status: 'info',
+        });
+      } finally {
+        this.abortController = null;
+      }
+    }
+
+    const visibleTab =
+      originTab?.id !== undefined
+        ? (await chrome.tabs.get(originTab.id).catch(() => null)) ?? originTab
+        : await getActiveTab();
     if (!visibleTab?.id) {
       this.fail('No active browser tab found.');
       return;
@@ -1770,9 +2515,16 @@ export class AgentOrchestrator {
           hasAttachments: Boolean(attachments?.length || this.userAttachments.length),
         }));
 
-    // Never touch, click, type, scroll, or read a shielded/protected tab!
+    // Never touch, click, type, scroll, or read a shielded/protected tab —
+    // except let the user explicitly switch AWAY to a matching unshielded tab!
     let tab: chrome.tabs.Tab & { id: number } = { ...visibleTab, id: visibleTab.id };
     if (visibleProtected && !isChatEarly) {
+      const switchMode: AgentMode = modeOverride ?? this.state.mode ?? settings.mode;
+      if (
+        await this.tryFastTabSwitch(prompt, settings, switchMode, visibleTab.windowId)
+      ) {
+        return;
+      }
       const fallbackTabId =
         this.state.activeTabId !== null &&
         this.state.activeTabId !== visibleTab.id &&
@@ -1917,6 +2669,173 @@ export class AgentOrchestrator {
       return;
     }
 
+    // Always identify strictly as VECTRA across every API provider (0 tokens, instant reply)
+    const identityReply = !hasAttachments ? matchIdentityQuestion(prompt) : null;
+    if (identityReply) {
+      this.abortController = null;
+      this.state.status = 'idle';
+      this.state.caption = identityReply;
+      this.addEntry({ role: 'assistant', text: identityReply, status: 'ok' });
+      this.conversationHistory.push({ role: 'assistant', text: identityReply });
+      if (source === 'voice' && this.state.ttsEnabled) {
+        void this.speakCb(identityReply, true);
+      }
+      await this.persist();
+      await this.broadcast(settings);
+      return;
+    }
+
+    // Ultra-fast 0-token local chess engine (FEN analysis, hints, puzzles, and bots/practice —
+    // enforces fair-play safeguard against auto-playing live human games on chess.com/lichess.org).
+    const chessCmd = !hasAttachments ? parseChessCommand(prompt) : null;
+    if (chessCmd?.kind === 'fen') {
+      const best = findBestMove(chessCmd.fen, { maxDepth: 5, timeBudgetMs: 240 });
+      const msg = best
+        ? `Best move: **${best.san}** (\`${best.uci}\`) · eval ${
+            best.mateIn !== null
+              ? `M${best.mateIn}`
+              : `${best.scoreCp >= 0 ? '+' : ''}${(best.scoreCp / 100).toFixed(2)}`
+          } · depth ${best.depth} · ${best.nodes.toLocaleString()} nodes in **${best.elapsedMs.toFixed(1)}ms**${
+            best.pv.length > 1 ? `\nPV: \`${best.pv.join(' ')}\`` : ''
+          }`
+        : 'Could not compute a legal move for that FEN position (invalid FEN or game is over).';
+      this.abortController = null;
+      this.state.status = best ? 'idle' : 'error';
+      this.state.caption = best ? `Best move: ${best.san} (${best.elapsedMs.toFixed(0)}ms)` : msg;
+      this.addEntry({ role: 'assistant', text: msg, status: best ? 'ok' : 'error' });
+      await this.persist();
+      await this.broadcast(settings);
+      return;
+    }
+    if (chessCmd && tab.id !== undefined && !isRestrictedBrowserUrl(tab.url) && !this.isTabProtected(tab.id)) {
+      await ensureContentScript(tab.id, tab.url);
+      const inspect = await sendToTab<{
+        hasBoard?: boolean;
+        site?: string;
+        fairPlayAllowed?: boolean;
+        fairPlayReason?: string;
+        fen?: string | null;
+      }>(tab.id, { type: 'CONTENT_CHESS_INSPECT' }).catch(() => null);
+      if (inspect?.hasBoard) {
+        if (!inspect.fairPlayAllowed) {
+          const msg =
+            inspect.fairPlayReason ||
+            'Fair-play safeguard: VECTRA only auto-plays chess against bots/computers, puzzles, analysis boards, or local practice boards.';
+          this.abortController = null;
+          this.state.status = 'idle';
+          this.state.caption = msg;
+          this.addEntry({ role: 'system', text: msg, status: 'info' });
+          await this.persist();
+          await this.broadcast(settings);
+          return;
+        }
+        if (chessCmd.kind === 'hint' || mode === 'guide') {
+          const hintRes = await sendToTab<{ ok?: boolean; message?: string }>(tab.id, {
+            type: 'CONTENT_CHESS_HINT',
+            maxDepth: 5,
+            timeBudgetMs: 200,
+          }).catch(() => null);
+          const msg = hintRes?.message || 'Could not analyze chessboard on this page.';
+          this.abortController = null;
+          this.state.status = hintRes?.ok ? 'idle' : 'error';
+          this.state.caption = msg;
+          this.addEntry({
+            role: 'action',
+            text: msg,
+            status: hintRes?.ok ? 'ok' : 'error',
+            tabUrl: this.state.activeUrl,
+          });
+          await this.persist();
+          await this.broadcast(settings);
+          return;
+        }
+        const maxMoves = chessCmd.kind === 'auto_play' ? 80 : 1;
+        let movesPlayed = 0;
+        let lastMsg = '';
+        const initialInspect = await sendToTab<{ sideToMove?: 'w' | 'b' }>(tab.id, {
+          type: 'CONTENT_CHESS_INSPECT',
+        }).catch(() => null);
+        const ourSide = initialInspect?.sideToMove ?? null;
+        this.state.status = 'acting';
+        this.state.caption =
+          maxMoves > 1
+            ? 'Playing fast local chess engine (say "stop" anytime)...'
+            : 'Computing best chess move...';
+        await this.broadcast(settings);
+        try {
+          for (let i = 0; i < maxMoves; i++) {
+            if (controller.signal.aborted) break;
+            const res = await sendToTab<{
+              ok?: boolean;
+              fen?: string;
+              move?: { uci?: string; san?: string; elapsedMs?: number };
+              message?: string;
+            }>(tab.id, {
+              type: 'CONTENT_CHESS_MOVE',
+              maxDepth: 5,
+              timeBudgetMs: 160,
+            }).catch(() => null);
+            if (!res?.ok) {
+              lastMsg = res?.message || 'Game stopped — no legal moves available.';
+              break;
+            }
+            movesPlayed++;
+            lastMsg = res.message || `Played ${res.move?.san ?? 'move'}`;
+            this.state.caption = lastMsg;
+            this.addEntry({
+              role: 'action',
+              text: lastMsg,
+              status: 'ok',
+              tabUrl: this.state.activeUrl,
+            });
+            await this.broadcast(settings);
+            if (maxMoves === 1) break;
+            const preMovePos = (res.fen || '').split(' ')[0] ?? '';
+            await new Promise((r) => setTimeout(r, 150));
+            const postMove = await sendToTab<{ fen?: string | null }>(tab.id, {
+              type: 'CONTENT_CHESS_INSPECT',
+            }).catch(() => null);
+            const afterOurMovePos = (postMove?.fen || '').split(' ')[0] ?? preMovePos;
+            // Wait until the opponent bot actually moves (board changes again AND it is back to our side)
+            let changed = false;
+            const waitStart = Date.now();
+            while (Date.now() - waitStart < 8000 && !controller.signal.aborted) {
+              await new Promise((r) => setTimeout(r, 160));
+              const nextState = await sendToTab<{
+                hasBoard?: boolean;
+                fairPlayAllowed?: boolean;
+                fen?: string | null;
+                sideToMove?: 'w' | 'b';
+              }>(tab.id, { type: 'CONTENT_CHESS_INSPECT' }).catch(() => null);
+              if (!nextState?.hasBoard || !nextState.fairPlayAllowed) {
+                changed = false;
+                break;
+              }
+              const nextPos = (nextState.fen || '').split(' ')[0] ?? '';
+              const isOurTurn = !ourSide || !nextState.sideToMove || nextState.sideToMove === ourSide;
+              if (nextPos && nextPos !== afterOurMovePos && isOurTurn) {
+                await new Promise((r) => setTimeout(r, 120));
+                changed = true;
+                break;
+              }
+            }
+            if (!changed) break;
+          }
+        } finally {
+          this.abortController = null;
+        }
+        const summary =
+          maxMoves > 1
+            ? `Played ${movesPlayed} fast chess move(s). Last: ${lastMsg}`
+            : lastMsg;
+        this.state.status = 'idle';
+        this.state.caption = summary;
+        await this.persist();
+        await this.broadcast(settings);
+        return;
+      }
+    }
+
     // Instant Excalidraw canvas framing / "go to the Mona Lisa" / "drag into visible area"
     const canvasFitDir =
       isExcalidrawUrl(this.state.activeUrl) ? isCanvasViewFitIntent(prompt) : null;
@@ -2054,7 +2973,9 @@ export class AgentOrchestrator {
           }
         } else {
           // 0 explicit URLs: split current tab with adjacent/previous tab, or a fresh New Tab (matches Chrome's Split View!)
-          const windowTabs = await listWindowTabs(tab.windowId);
+          const windowTabs = (await listWindowTabs(tab.windowId)).filter(
+            (t) => t.id !== undefined && !this.isTabProtected(t.id)
+          );
           const candidate =
             (this.previousTabId && this.previousTabId !== tab.id
               ? windowTabs.find((t) => t.id === this.previousTabId)
@@ -2112,58 +3033,10 @@ export class AgentOrchestrator {
       return;
     }
 
-    // Deterministic tab-switch fast path ("go to the YouTube tab", "switch back to Gmail", "tab 2").
-    // Switches ONLY to the exact matching open tab without disturbing or reloading other tabs,
-    // and never guesses a random tab when no open tab matches.
-    const tabSwitchIntent = mode === 'drive' ? resolveTabSwitchIntent(prompt) : null;
-    if (tabSwitchIntent) {
-      const allTabs = await chrome.tabs.query({});
-      const candidates = allTabs
-        .filter((t): t is chrome.tabs.Tab & { id: number } => t.id !== undefined)
-        .map((t) => ({
-          id: t.id,
-          windowId: t.windowId,
-          title: t.title ?? '',
-          url: t.url ?? t.pendingUrl ?? '',
-          active: t.active,
-        }));
-      const matched = matchOpenTab(candidates, tabSwitchIntent, tab.windowId);
-      if (matched) {
-        this.previousTabId = this.state.activeTabId;
-        const execResult = await this.executeAction(
-          { type: 'switch_tab', tabId: matched.id },
-          mode,
-          controller.signal
-        );
-        const label = matched.title || matched.url || `tab ${matched.id}`;
-        this.addEntry({
-          role: 'action',
-          text: `Switched to "${label}"`,
-          status: execResult.ok ? 'ok' : 'error',
-          actionType: 'switch_tab',
-          tabUrl: this.state.activeUrl,
-        });
-        this.state.status = execResult.ok ? 'idle' : 'error';
-        this.state.caption = execResult.ok ? `Switched to ${label}.` : execResult.message;
-        this.abortController = null;
-        await this.persist();
-        await this.broadcast(settings);
-        return;
-      }
-      if (tabSwitchIntent.explicitTabWord) {
-        const missingDesc =
-          tabSwitchIntent.kind === 'index'
-            ? `tab ${tabSwitchIntent.index}`
-            : `"${tabSwitchIntent.query}"`;
-        const msg = `No open ${missingDesc} tab found. Your other tabs were left untouched.`;
-        this.state.status = 'idle';
-        this.state.caption = msg;
-        this.addEntry({ role: 'system', text: msg, status: 'info' });
-        this.abortController = null;
-        await this.persist();
-        await this.broadcast(settings);
-        return;
-      }
+    // Deterministic cross-window tab-switch fast path ("go to the tab of partial differential equation",
+    // "switch back to Gmail", "open the PDE tab", "tab 2"). Strictly respects Tab Shield.
+    if (await this.tryFastTabSwitch(prompt, settings, mode, tab.windowId, controller.signal)) {
+      return;
     }
 
     // Instant parallel fast path for opening 2+ tabs simultaneously ("open YouTube, Gmail, and GitHub").
@@ -2331,6 +3204,20 @@ export class AgentOrchestrator {
         this.state.caption = `Opening ${directNav.label}...`;
         await this.broadcast(settings);
         const execResult = await this.executeAction(action, mode, controller.signal);
+        if (execResult.ok) {
+          this.recordSessionSteps(
+            [
+              {
+                action,
+                label: `Open ${directNav.label}`,
+                recordedUrl: directNav.url,
+              },
+            ],
+            prompt,
+            directNav.url
+          );
+          this.syncAuxStateFields();
+        }
         this.addEntry({
           role: 'action',
           text: execResult.message,
@@ -2368,14 +3255,25 @@ export class AgentOrchestrator {
     maxTokens: number;
     signal: AbortSignal;
     timeoutMs?: number;
+    totalBudgetMs?: number;
     preferHeliumFirst?: boolean;
+    preferFlashFirst?: boolean;
   }): Promise<{ rawText: string; modelUsed: string }> {
-    const candidates = opts.preferHeliumFirst
-      ? [SUPERVISOR_HELIUM_MODEL, SUPERVISOR_MODEL, SUPERVISOR_FALLBACK_MODEL]
-      : [SUPERVISOR_MODEL, SUPERVISOR_HELIUM_MODEL, SUPERVISOR_FALLBACK_MODEL];
+    const candidates = opts.preferFlashFirst
+      ? [SUPERVISOR_FALLBACK_MODEL, SUPERVISOR_MODEL]
+      : opts.preferHeliumFirst
+        ? [SUPERVISOR_HELIUM_MODEL, SUPERVISOR_MODEL, SUPERVISOR_FALLBACK_MODEL]
+        : [SUPERVISOR_MODEL, SUPERVISOR_HELIUM_MODEL, SUPERVISOR_FALLBACK_MODEL];
     const perCallTimeout = opts.timeoutMs ?? SUPERVISOR_TIMEOUT_MS;
+    const totalBudget = opts.totalBudgetMs ?? (opts.timeoutMs ? opts.timeoutMs * 2 : SUPERVISOR_TOTAL_BUDGET_MS);
+    const deadlineMs = Date.now() + totalBudget;
     let lastErr: unknown = null;
     for (const model of candidates) {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs < 900) {
+        lastErr = lastErr ?? new Error('Brain turn budget reached');
+        break;
+      }
       const coolKey = `gemini:${model}`;
       if (this.modelCooldowns.isCoolingDown(coolKey)) {
         lastErr = new Error(`${model} cooling down (${this.modelCooldowns.remainingSec(coolKey)}s left)`);
@@ -2384,7 +3282,7 @@ export class AgentOrchestrator {
       const callAbort = new AbortController();
       const onParentAbort = () => callAbort.abort();
       opts.signal.addEventListener('abort', onParentAbort, { once: true });
-      const timer = setTimeout(() => callAbort.abort(), perCallTimeout);
+      const timer = setTimeout(() => callAbort.abort(), Math.min(perCallTimeout, remainingMs));
       try {
         const res = await runLlmTurn({
           provider: 'gemini',
@@ -2632,8 +3530,14 @@ export class AgentOrchestrator {
       const bgAbort = new AbortController();
       const timer = setTimeout(() => bgAbort.abort(), BG_AUDIT_TIMEOUT_MS);
       try {
-        const auditTabs =
-          opts.windowId !== undefined ? await listWindowTabs(opts.windowId).catch(() => []) : [];
+        const allAuditTabs = await chrome.tabs.query({}).catch(() => [] as chrome.tabs.Tab[]);
+        const auditTabs = allAuditTabs
+          .filter((t) => t.id !== undefined && !this.isTabProtected(t.id))
+          .sort((a, b) => {
+            const aWin = opts.windowId !== undefined && a.windowId === opts.windowId ? 0 : 1;
+            const bWin = opts.windowId !== undefined && b.windowId === opts.windowId ? 0 : 1;
+            return aWin - bWin;
+          });
         const res = await runLlmTurn({
           provider: 'gemini',
           config: {
@@ -2736,6 +3640,8 @@ export class AgentOrchestrator {
     let consecutiveScrolls = 0;
     let scrollNoProgressStreak = 0;
     let lastScrollY: number | null = null;
+    let lastPdfPage: number | null = null;
+    let lastScrollResultMoved = false;
     let cachedPlaylistUrl = '';
     let cachedPlaylistRaw = '';
     let didSplitScreen = false;
@@ -2959,15 +3865,7 @@ export class AgentOrchestrator {
           }
         }
 
-        const windowTabs = await listWindowTabs(tab.windowId);
-        const tabSummaries: TabInfoSummary[] = windowTabs
-          .filter((t): t is chrome.tabs.Tab & { id: number } => t.id !== undefined)
-          .map((t) => ({
-            id: t.id,
-            title: t.title ?? '',
-            url: t.url ?? '',
-            active: t.id === tab.id,
-          }));
+        const tabSummaries: TabInfoSummary[] = await this.listUnshieldedTabs(tab.id, tab.windowId);
 
         const elementById = new Map<number, DomElementInfo>();
         for (const el of snapshot.elements) {
@@ -3079,7 +3977,10 @@ export class AgentOrchestrator {
               settings,
               messages: supMessages,
               temperature: 0.1,
-              maxTokens: supMode === 'plan' ? 360 : 240,
+              maxTokens: supMode === 'plan' ? 360 : 200,
+              timeoutMs: SUPERVISOR_TIMEOUT_MS,
+              totalBudgetMs: SUPERVISOR_TOTAL_BUDGET_MS,
+              preferFlashFirst: supMode === 'correct',
               signal: controller.signal,
             });
             const brainTag = brain.modelUsed === SUPERVISOR_MODEL ? 'Hydrogen' : 'Flash';
@@ -3228,19 +4129,19 @@ export class AgentOrchestrator {
           ) {
             continue;
           }
-          // Give coding and complex Mermaid/draw.io/architecture turns enough time to finish cleanly,
-          // while keeping simple everyday clicks/scrolls snappy with tight failover!
+          // Give every model enough real time to finish vision+action turns cleanly
+          // (never kill flash-lite at 6.5s or helium at 10s!).
           const candidateTimeoutMs = onProblemEditor
             ? isHydrogenCandidate
               ? (hasFailedTestRetry ? CODING_WORKER_TIMEOUT_MS : CODING_FIRST_TRY_TIMEOUT_MS)
-              : (hasMoreCandidates ? FALLBACK_CODING_TIMEOUT_MS : 12_000)
+              : (hasMoreCandidates ? FALLBACK_CODING_TIMEOUT_MS : 32_000)
             : isHeavyEditTurn
               ? isHydrogenCandidate
                 ? HEAVY_EDIT_TIMEOUT_MS
-                : (hasMoreCandidates ? 15_000 : 18_000)
+                : (hasMoreCandidates ? 28_000 : 35_000)
               : isHydrogenCandidate
                 ? HYDROGEN_WORKER_TIMEOUT_MS
-                : (hasMoreCandidates ? WORKER_TURN_TIMEOUT_MS : 10_000);
+                : (hasMoreCandidates ? WORKER_TURN_TIMEOUT_MS : 30_000);
           const candidateAbort = new AbortController();
           const onCandParentAbort = () => candidateAbort.abort();
           controller.signal.addEventListener('abort', onCandParentAbort, { once: true });
@@ -3578,6 +4479,12 @@ export class AgentOrchestrator {
               }
             }
             if (action.type === 'switch_tab') {
+              if (this.isTabProtected(action.tabId)) {
+                turnLog.push(
+                  'BLOCKED switch_tab: that tab is protected by Tab Shield. Do not attempt to switch to or read shielded tabs.'
+                );
+                return;
+              }
               const targetTab = tabSummaries.find((t) => t.id === action.tabId);
               if (targetTab?.url && this.state.activeUrl) {
                 let curHost = '';
@@ -3601,7 +4508,8 @@ export class AgentOrchestrator {
                   /\b(?:tab|tabs|switch\s+to|other\s+window|split\s+screen|split\s+view)\b/i.test(
                     userGoal
                   );
-                if (!sameSite && !hostMentioned && !askedToSwitchTabs) {
+                const goalMatchesTab = isTabRelevantToGoal(targetTab, userGoal);
+                if (!sameSite && !hostMentioned && !askedToSwitchTabs && !goalMatchesTab) {
                   turnLog.push(
                     `BLOCKED switch_tab to unrelated site ("${targetTab.title || tgtHost}"): stay on the current tab and use in-page Back/Close/Escape or the on-page Messages/Chat button instead.`
                   );
@@ -3639,12 +4547,29 @@ export class AgentOrchestrator {
             }
             if (action.type === 'scroll') {
               const curScrollY = snapshot.viewport?.scrollY ?? 0;
-              if (lastScrollY !== null && Math.abs(curScrollY - lastScrollY) < 40) {
+              const pdfMatch = /PDF VIEWER: Currently on page (\d+) of (\d+)/i.exec(
+                snapshot.pageTextExcerpt || ''
+              );
+              const pdfCur = pdfMatch?.[1] ? parseInt(pdfMatch[1], 10) : null;
+              const pdfTot = pdfMatch?.[2] ? parseInt(pdfMatch[2], 10) : null;
+              const pdfHasMore =
+                pdfCur !== null &&
+                pdfTot !== null &&
+                ((action.direction === 'up' || action.direction === 'top')
+                  ? pdfCur > 1
+                  : pdfCur < pdfTot);
+              const movedScroll =
+                lastScrollResultMoved ||
+                (lastScrollY !== null && Math.abs(curScrollY - lastScrollY) >= 40) ||
+                (pdfCur !== null && lastPdfPage !== null && pdfCur !== lastPdfPage);
+              if (lastScrollY !== null && !movedScroll) {
                 scrollNoProgressStreak++;
               } else {
                 scrollNoProgressStreak = 0;
               }
               lastScrollY = curScrollY;
+              lastPdfPage = pdfCur;
+              lastScrollResultMoved = false;
               consecutiveScrolls++;
 
               const isPlaylistOrScan =
@@ -3655,7 +4580,7 @@ export class AgentOrchestrator {
               const maxScrolls = isPlaylistOrScan ? 20 : 10;
               const maxNoProgress = isPlaylistOrScan ? 5 : 4;
 
-              if (scrollNoProgressStreak >= maxNoProgress) {
+              if (scrollNoProgressStreak >= maxNoProgress && !pdfHasMore) {
                 const edge = action.direction === 'up' || action.direction === 'top' ? 'top' : 'bottom';
                 turnLog.push(
                   `Reached ${edge} of page (scrollY stopped moving at ${curScrollY}px). Stop scrolling ${edge === 'top' ? 'up' : 'down'} — check the playlist index or try the opposite direction before reporting result.`
@@ -3675,6 +4600,8 @@ export class AgentOrchestrator {
               consecutiveScrolls = 0;
               scrollNoProgressStreak = 0;
               lastScrollY = null;
+              lastPdfPage = null;
+              lastScrollResultMoved = false;
             }
 
             // Hard safety stop: refuse to send if an unresolved {{VECTRA_...}} placeholder is visible on screen
@@ -3725,12 +4652,13 @@ export class AgentOrchestrator {
               }
             }
 
-            // ONLY run solve_maze when the user EXPLICITLY asked to solve/trace/guide through the maze!
+            // ONLY run solve_maze when the user EXPLICITLY asked to solve/draw/map out/trace/guide through the maze!
             // Never auto-solve just because a Google Doc title happens to contain "maze" (e.g. "open the maze diagram").
             const explicitMazeGoal = isExplicitMazeSolveGoal(userGoal);
-            const genericGuideThrough = /\b(guide (?:me )?through (?:this|that|it)|solve (?:this|that|it))\b/i.test(
-              userGoal
-            );
+            const genericGuideThrough =
+              /\b(guide (?:me )?through (?:this|that|it)|solve (?:this|that|it)|map (?:out )?(?:this|that|it)(?: out)?|draw (?:this|that|it|the maze|the path|the route|the solution|the way)|trace (?:this|that|it|the maze|the path|the route))\b/i.test(
+                userGoal
+              );
             if (
               (action.type === 'solve_maze' || action.type === 'draw_path') &&
               !explicitMazeGoal &&
@@ -3785,18 +4713,29 @@ export class AgentOrchestrator {
               ) {
                 pageChanged = true;
               }
-            } else if (preparedAction.type === 'draw_path' && (explicitMazeGoal || genericGuideThrough)) {
-              const bfsRes = await this.executeAction(
+            } else if (
+              preparedAction.type === 'draw_path' &&
+              (explicitMazeGoal ||
+                genericGuideThrough ||
+                /\b(maze|labyrinth|circular)\b/i.test(preparedAction.label ?? ''))
+            ) {
+              // ALWAYS run the exact pixel-level BFS maze solver — NEVER fall back to an LLM's
+              // hallucinated straight-line draw_path across or outside a maze!
+              execResult = await this.executeAction(
                 { type: 'solve_maze', label: preparedAction.label || 'Solved Maze' },
                 activeMode,
                 controller.signal
               );
-              execResult =
-                !bfsRes.ok && !explicitMazeGoal
-                  ? await this.executeAction(preparedAction, activeMode, controller.signal)
-                  : bfsRes;
             } else {
               execResult = await this.executeAction(preparedAction, activeMode, controller.signal);
+              if (
+                preparedAction.type === 'scroll' &&
+                execResult.ok &&
+                (/\(\d+px\)/.test(execResult.message) ||
+                  /to\s+page\s+\d+\s+of\s+\d+/i.test(execResult.message))
+              ) {
+                lastScrollResultMoved = true;
+              }
               // When the user explicitly asks to go back to the previous page and the model tried Escape
               // (which does not navigate back in Chrome), execute real browser go_back instead!
               const wantsHistoryBack =
@@ -3994,6 +4933,9 @@ export class AgentOrchestrator {
             if (this.state.downgradedModelNote && ci === 0) {
               this.state.downgradedModelNote = null;
             }
+            if (isGeminiAggregatorActive) {
+              this.state.activeModel = workerModel;
+            }
             break;
           } catch (err) {
             if (controller.signal.aborted) {
@@ -4001,15 +4943,26 @@ export class AgentOrchestrator {
             }
             if (candTimedOut && !executedAnyAction) {
               const timeoutMsg = `${candidate.model} timed out after ${Math.round(candidateTimeoutMs / 1000)}s`;
-              const entry = this.modelCooldowns.markTimedOut(candCoolKey);
-              const rem = Math.max(1, Math.ceil((entry.untilMs - Date.now()) / 1000));
-              this.state.downgradedModelNote = `${candidate.model} timed out (${rem}s)`;
+              // Do NOT lock the primary fast model (flash-lite) into cooldown on a single timeout —
+              // the next step/command should keep trying flash-lite first instead of getting stuck on helium!
+              const isPrimaryFlashLite =
+                ci === 0 && candidate.provider === 'gemini' && /flash-lite/i.test(candidate.model);
+              if (!isPrimaryFlashLite) {
+                const entry = this.modelCooldowns.markTimedOut(candCoolKey);
+                const rem = Math.max(1, Math.ceil((entry.untilMs - Date.now()) / 1000));
+                this.state.downgradedModelNote = `${candidate.model} timed out (${rem}s)`;
+              } else {
+                this.state.downgradedModelNote = `${candidate.model} slow — retrying next model for this step`;
+              }
               lastTurnErr = new Error(timeoutMsg);
               if (ci < fallbackChain.length - 1) {
                 prevCandidateTimedOut = true;
                 continue;
               }
-              throw new Error(`${timeoutMsg} — retry or switch to a faster model.`);
+              if (isGeminiAggregatorActive) {
+                this.state.activeModel = workerModel;
+              }
+              throw new Error(`${timeoutMsg} — retry or check connection.`);
             }
             if (err instanceof Error && err.name === 'AbortError') {
               throw err;
@@ -4139,7 +5092,7 @@ export class AgentOrchestrator {
         await this.setLiveAudioPrivacyMute(false);
       }
       if (recordedRunSteps.length > 0) {
-        this.lastRunMacroSteps = recordedRunSteps;
+        this.recordSessionSteps(recordedRunSteps, userGoal, this.lastRunStartUrl || this.state.activeUrl);
       }
       this.syncAuxStateFields();
       if (this.abortController === controller) {
@@ -4299,7 +5252,9 @@ export class AgentOrchestrator {
         return { ok: false, message: 'No active tab found to split.' };
       }
 
-      const windowTabs = await listWindowTabs(currentTab.windowId);
+      const windowTabs = (await listWindowTabs(currentTab.windowId)).filter(
+        (t) => t.id !== undefined && !this.isTabProtected(t.id)
+      );
       let partnerId: number | null =
         action.tabId !== undefined && action.tabId !== currentTab.id ? action.tabId : null;
       if (partnerId === null && this.previousTabId && this.previousTabId !== currentTab.id) {
@@ -4389,6 +5344,12 @@ export class AgentOrchestrator {
     }
 
     if (action.type === 'switch_tab') {
+      if (this.isTabProtected(action.tabId)) {
+        return {
+          ok: false,
+          message: 'That tab is protected by Tab Shield — unlock it first to let VECTRA switch to it.',
+        };
+      }
       const target = await chrome.tabs.update(action.tabId, { active: true }).catch(() => null);
       if (!target || target.id === undefined) {
         return { ok: false, message: `Tab ${action.tabId} is no longer open.` };
@@ -4635,12 +5596,20 @@ export class AgentOrchestrator {
         };
       }
       await ensureContentScript(tabId, tab.url);
-      // Clear previous overlay lines so pixel BFS sees only the clean maze image
+      // Clear previous overlay lines AND hide VECTRA's dark Mini Chat panel for 1 frame
+      // so pixel BFS sees ONLY the clean maze image (never misreading the chat card as a maze wall!).
       await sendToTab(tabId, { type: 'CONTENT_CLEAR_ANNOTATIONS' });
-      await new Promise((r) => setTimeout(r, 90));
+      await sendToTab(tabId, { type: 'CONTENT_SET_CAPTURE_STEALTH', hidden: true });
+      await new Promise((r) => setTimeout(r, 110));
+
+      let pngDataUrl: string;
+      try {
+        pngDataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+      } finally {
+        await sendToTab(tabId, { type: 'CONTENT_SET_CAPTURE_STEALTH', hidden: false }).catch(() => {});
+      }
 
       try {
-        const pngDataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
         const resp = await fetch(pngDataUrl);
         const blob = await resp.blob();
         const bitmap = await createImageBitmap(blob);
@@ -4905,12 +5874,19 @@ export class AgentOrchestrator {
         .map((e) => `${e.role.toUpperCase()}: ${e.text}`)
         .join('\n');
 
+      const activeTab = await getActiveTab();
+      const openUnguardedTabs = await this.listUnshieldedTabs(
+        activeTab?.id ?? this.state.activeTabId,
+        activeTab?.windowId
+      );
+      const openTabsBlock = formatOpenTabsContext(openUnguardedTabs);
+
       // When "Share tab" is enabled, extract live screenshot + real YouTube transcript/playlist + page DOM text!
       // NEVER read, capture, or screenshot a shielded/protected tab.
       let tabContext = '';
       let tabScreenshotUrl: string | undefined;
       if (this.shareTabContext) {
-        const tab = await getActiveTab();
+        const tab = activeTab;
         if (tab?.id && !isRestrictedBrowserUrl(tab.url) && !this.isTabProtected(tab.id)) {
           this.state.activeTabTitle = tab.title || this.state.activeTabTitle;
           this.state.activeTabFaviconUrl = tab.favIconUrl || this.state.activeTabFaviconUrl;
@@ -4958,6 +5934,7 @@ export class AgentOrchestrator {
 
       const promptBody = [
         recentLog ? `RECENT CHAT CONTEXT:\n${recentLog}` : '',
+        openTabsBlock,
         tabContext.trim(),
         textAttsBlock.trim(),
         `USER QUESTION: ${question}`,
@@ -4969,9 +5946,11 @@ export class AgentOrchestrator {
         {
           role: 'system',
           text: [
-            'You are VECTRA, a sharp, grounded AI assistant inside Chrome (matching the helpfulness and directness of the Gemini side panel).',
+            'You are VECTRA, a sharp, grounded AI assistant inside Chrome.',
+            VECTRA_IDENTITY_RULE,
             'Answer clearly and directly in clean Markdown (use concise headings, bullet points, bold emphasis, **Markdown tables** for module-by-module coverage/comparisons, and clickable `[Title](URL)` links when URLs are present in the shared tab context).',
             'EXTERNAL REFERENCE KNOWLEDGE (e.g. university syllabi such as MAKAUT/VTU/AKTU/CBSE/GATE, textbook chapters, exam blueprints, documentation, official specs, general facts): ANSWER DIRECTLY right away using Google Search grounding results and your trained knowledge. Do NOT refuse or tell the user to upload a syllabus/topic list first when it is a publicly known curriculum or topic. Immediately build the complete module-by-module comparison/table with realistic percentage estimates, map matching playlist/tab videos with exact clickable links, and point out the exact video(s) for any specific concept asked about. Add only one brief note at the end if the breakdown uses standard public syllabus info (so they can share a PDF only if their institution revised it).',
+            'CROSS-TAB AWARENESS: You can see the titles and URLs of ALL unshielded open browser tabs across every window in OPEN UNGUARDED TABS (Tab Shield protected tabs are excluded for privacy). If the user mentions or asks about another open unshielded tab, recognize it directly from OPEN UNGUARDED TABS — and note that you can read its full content once they switch to it (or ask you to switch to it in Drive mode).',
             'PAGE & VIDEO GROUNDING: Ground claims about THIS tab/video strictly in the attached live screenshot frame, verbatim video transcript/captions, description, comments, playlist items, or attached files. NEVER fabricate spoken quotes or timestamps from an unseen video without captions — if matching a topic to a playlist video without transcripts, state briefly that the mapping is based on the video title/description and link the exact video.',
             'Do NOT output JSON actions or pretend to click anything. This is a conversational Q&A reply.',
             memContext,
@@ -5022,7 +6001,10 @@ export class AgentOrchestrator {
       const sourcesFooter = result.groundingSources?.length
         ? `\n\n**Sources:** ${result.groundingSources.map((s) => `[${s.title}](${s.uri})`).join(' · ')}`
         : '';
-      const reply = (result.rawText.trim() || 'I could not generate an answer just now — try again.') + sourcesFooter;
+      const reply =
+        sanitizeIdentityLeak(
+          result.rawText.trim() || 'I could not generate an answer just now — try again.'
+        ) + sourcesFooter;
       this.state.status = 'idle';
       this.state.caption = 'Ready';
       this.addEntry({ role: 'assistant', text: reply, tabUrl: this.state.activeUrl });

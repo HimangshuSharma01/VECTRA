@@ -270,10 +270,36 @@ function waitForCameraFrame(timeoutMs = 3500): Promise<string | null> {
   });
 }
 
-const orchestrator = new AgentOrchestrator(speakText, stopSpeaking, async () => {
-  await openActionMode({ startCamera: true, tab: await getActiveTab() });
-  return await waitForCameraFrame(3500);
-});
+const orchestrator = new AgentOrchestrator(
+  speakText,
+  stopSpeaking,
+  async () => {
+    await openActionMode({ startCamera: true, tab: await getActiveTab() });
+    return await waitForCameraFrame(3500);
+  },
+  async (job, attachments) => {
+    await ensureOffscreenDocument();
+    const res = (await chrome.runtime.sendMessage({
+      type: 'OFFSCREEN_PROCESS_MEDIA_JOB',
+      job,
+      attachments,
+    })) as
+      | {
+          ok: boolean;
+          message: string;
+          outputName?: string;
+          mimeType?: string;
+          dataUrl?: string;
+          width?: number;
+          height?: number;
+          bytesBefore?: number;
+          bytesAfter?: number;
+          pageCount?: number;
+        }
+      | undefined;
+    return res ?? { ok: false, message: 'Offscreen processor did not respond.' };
+  }
+);
 const initPromise = orchestrator.init();
 
 const GOOGLE_START_URL = 'https://www.google.com/';
@@ -1588,7 +1614,13 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtMessage, sender, sendResponse) 
             sendResponse({ ok: true });
             return;
           }
-          void orchestrator.startPrompt(rawMsg.text, rawMsg.mode, rawMsg.source ?? 'text', rawMsg.attachments);
+          void orchestrator.startPrompt(
+            rawMsg.text,
+            rawMsg.mode,
+            rawMsg.source ?? 'text',
+            rawMsg.attachments,
+            sender.tab ?? null
+          );
           sendResponse({ ok: true });
           return;
         }
@@ -1633,6 +1665,29 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtMessage, sender, sendResponse) 
           sendResponse({ ok: true });
           return;
         }
+        case 'VECTRA_OPEN_WORKFLOWS': {
+          const base = chrome.runtime.getURL('workflows.html');
+          const url = rawMsg.macroId
+            ? `${base}?id=${encodeURIComponent(rawMsg.macroId)}`
+            : base;
+          const existing = await chrome.tabs.query({ url: `${base}*` });
+          const first = existing[0];
+          if (first?.id !== undefined) {
+            await chrome.tabs.update(first.id, { url, active: true });
+            if (first.windowId !== undefined) {
+              await chrome.windows.update(first.windowId, { focused: true }).catch(() => {});
+            }
+          } else {
+            await chrome.tabs.create({ url, active: true });
+          }
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'VECTRA_MACROS_UPDATED': {
+          await orchestrator.reloadMacros();
+          sendResponse({ ok: true });
+          return;
+        }
         case 'VECTRA_OPEN_MIC_PERMISSION': {
           await chrome.tabs.create({ url: chrome.runtime.getURL('mic.html') });
           sendResponse({ ok: true });
@@ -1666,6 +1721,15 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtMessage, sender, sendResponse) 
         case 'VECTRA_PASTE_LAST_IMAGE': {
           const res = await orchestrator.pasteLastGeneratedImage();
           sendResponse(res);
+          return;
+        }
+        case 'VECTRA_GET_DOWNLOAD_FILE': {
+          sendResponse(orchestrator.getDownloadFile(rawMsg.id));
+          return;
+        }
+        case 'VECTRA_CLEAR_DOWNLOADS': {
+          await orchestrator.clearDownloads();
+          sendResponse({ ok: true });
           return;
         }
         case 'VECTRA_RUN_PRESET_DIAGRAM': {

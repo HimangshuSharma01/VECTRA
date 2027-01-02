@@ -16,12 +16,12 @@ test('ModelCooldownTracker backs off per model, logs once per window, and clears
 
   tracker.markRateLimited(key, '429 rate limit reached', 1000);
   assert.equal(tracker.isCoolingDown(key, 2000), true);
-  assert.equal(tracker.remainingSec(key, 1000), 60);
+  assert.equal(tracker.remainingSec(key, 1000), 30);
   assert.equal(tracker.consumeLogOnce(key, 2000), true);
   assert.equal(tracker.consumeLogOnce(key, 3000), false);
 
-  // Expires after 60s
-  assert.equal(tracker.isCoolingDown(key, 62_000), false);
+  // Expires after 30s
+  assert.equal(tracker.isCoolingDown(key, 32_000), false);
 
   // Explicit clear resets immediately
   tracker.markRateLimited(key, '429 again', 70_000);

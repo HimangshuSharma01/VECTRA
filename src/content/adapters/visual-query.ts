@@ -1,9 +1,28 @@
+import { isSensitiveFieldHint } from '../../shared/safety';
 import {
   isMetricOrStatusText,
   normalizeTextForMatch,
   scoreVisualTextCandidate,
 } from '../../shared/visual-target';
 import type { ElementRect } from '../../shared/types';
+
+function readSafeFieldValue(el: Element): string {
+  if (!(el instanceof HTMLInputElement) && !(el instanceof HTMLTextAreaElement)) return '';
+  if (el instanceof HTMLInputElement && (el.type === 'password' || el.type === 'hidden')) return '';
+  if (
+    isSensitiveFieldHint({
+      type: el instanceof HTMLInputElement ? el.type : 'textarea',
+      name: el.name,
+      id: el.id,
+      autocomplete: el.autocomplete,
+      ariaLabel: el.getAttribute('aria-label') ?? undefined,
+      placeholder: el.placeholder,
+    })
+  ) {
+    return '';
+  }
+  return (el.value || '').replace(/\s+/g, ' ').trim();
+}
 
 export function findVisibleTextRects(query: string, maxMatches: number): ElementRect[] {
   const lowerQ = query.toLowerCase();
@@ -64,6 +83,26 @@ export function findVisibleTextRects(query: string, maxMatches: number): Element
       }
     }
   }
+  // Also match visible non-sensitive <input> / <textarea> values (e.g. Google Docs "Untitled document",
+  // Jira/GitHub/Notion titles, Gmail Subject, search boxes) — TreeWalker cannot see input .value!
+  if (results.length < maxMatches && lowerQ.length >= 2) {
+    const fields = document.querySelectorAll('input:not([type="hidden"]):not([type="password"]), textarea');
+    for (const el of fields) {
+      if (results.length >= maxMatches) break;
+      if (el.closest('#vectra-overlay-root, #vectra-annotations-root, #vectra-mask-root')) continue;
+      const val = readSafeFieldValue(el);
+      if (!val) continue;
+      const lv = val.toLowerCase();
+      if (!lv.includes(lowerQ)) continue;
+      if (wordRe && !wordRe.test(val)) continue;
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width >= 8 && r.height >= 8 && r.right > 0 && r.left < window.innerWidth) {
+        results.push({ x: r.left, y: r.top, w: r.width, h: r.height });
+      }
+    }
+  }
   // Split-node fallback: match phrases spanning inline tags (e.g. <span>0%</span> of <span>15 GB</span> used)
   if (results.length === 0 && lowerQ.length >= 3) {
     const els = document.querySelectorAll('a, button, span, div, p, h1, h2, h3, h4, h5, h6, label, td, th, li, time');
@@ -96,7 +135,7 @@ export function findSemanticVisualTarget(
   contextText: string
 ): { el: Element; rect: ElementRect; label: string } | null {
   const selector =
-    'a, button, span, div, p, h1, h2, h3, h4, h5, h6, label, td, th, li, time, progress, meter, [role="progressbar"], [role="meter"], [role="status"], [aria-label]';
+    'a, button, input:not([type="hidden"]):not([type="password"]), textarea, span, div, p, h1, h2, h3, h4, h5, h6, label, td, th, li, time, progress, meter, [role="progressbar"], [role="meter"], [role="status"], [aria-label], [data-tooltip]';
   const viewport = { width: window.innerWidth, height: window.innerHeight };
   let best: { el: Element; rect: ElementRect; label: string; score: number } | null = null;
 
@@ -108,14 +147,23 @@ export function findSemanticVisualTarget(
     const style = window.getComputedStyle(el);
     if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) continue;
 
-    const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 140);
+    const fieldVal = readSafeFieldValue(el);
+    const text = (fieldVal || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 140);
     const ariaLabel = el.getAttribute('aria-label') ?? undefined;
-    const title = el.getAttribute('title') ?? el.getAttribute('data-tooltip') ?? undefined;
+    const title =
+      el.getAttribute('title') ?? el.getAttribute('data-tooltip') ?? el.getAttribute('data-title') ?? undefined;
     const href = el instanceof HTMLAnchorElement ? el.href : undefined;
     const role = el.getAttribute('role') ?? (el.tagName === 'PROGRESS' || el.tagName === 'METER' ? el.tagName.toLowerCase() : undefined);
     if (!text && !ariaLabel && !title && role !== 'progressbar' && role !== 'meter') continue;
 
-    const isLeaf = el.children.length === 0 || el.tagName === 'A' || el.tagName === 'BUTTON' || role === 'progressbar' || role === 'meter';
+    const isLeaf =
+      el.children.length === 0 ||
+      el.tagName === 'A' ||
+      el.tagName === 'BUTTON' ||
+      el.tagName === 'INPUT' ||
+      el.tagName === 'TEXTAREA' ||
+      role === 'progressbar' ||
+      role === 'meter';
     const score = scoreVisualTextCandidate(
       query,
       {

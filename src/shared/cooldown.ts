@@ -5,9 +5,9 @@ export interface CooldownEntry {
   reason: string;
 }
 
-const BASE_COOLDOWN_MS = 60_000;
-const MAX_COOLDOWN_MS = 300_000;
-const TIMEOUT_COOLDOWN_MS = 45_000;
+const BASE_COOLDOWN_MS = 30_000;
+const MAX_COOLDOWN_MS = 180_000;
+const TIMEOUT_COOLDOWN_MS = 15_000;
 
 /**
  * Extracts an explicit retry delay (in ms) from provider rate-limit error messages

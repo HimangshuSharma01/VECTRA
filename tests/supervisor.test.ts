@@ -117,21 +117,25 @@ test('shouldCallSupervisor skips simple and multi-tab Turn 1, plans only very di
   assert.equal(isVeryDifficultTask('Open YouTube, Gmail, and GitHub', 4), false);
 });
 
-test('shouldCallSupervisor triggers correction when flash-lite stumbles', () => {
+test('shouldCallSupervisor triggers correction when flash-lite fails or gets stuck', () => {
   assert.equal(
     shouldCallSupervisor({ ...BASE_OPTS, step: 2, lastTurnFailed: true }),
     'correct'
   );
   assert.equal(
     shouldCallSupervisor({ ...BASE_OPTS, step: 3, noActionStreak: 1 }),
+    null
+  );
+  assert.equal(
+    shouldCallSupervisor({ ...BASE_OPTS, step: 3, noActionStreak: 2 }),
     'correct'
   );
   assert.equal(
-    shouldCallSupervisor({ ...BASE_OPTS, step: 4, doneRejectCount: 1 }),
+    shouldCallSupervisor({ ...BASE_OPTS, step: 4, doneRejectCount: 2 }),
     'correct'
   );
   assert.equal(
-    shouldCallSupervisor({ ...BASE_OPTS, step: 5, repeatSkipStreak: 1 }),
+    shouldCallSupervisor({ ...BASE_OPTS, step: 5, repeatSkipStreak: 2 }),
     'correct'
   );
 });
@@ -294,12 +298,12 @@ test('buildLlmRequest honors thinkingLevelOverride and explicit maxTokens for Hy
   };
   assert.equal(gen.maxOutputTokens, 320);
   assert.equal(gen.thinkingConfig?.thinkingLevel, 'low');
-  assert.ok(SUPERVISOR_TIMEOUT_MS <= 2_500);
-  assert.ok(HYDROGEN_WORKER_TIMEOUT_MS <= 8_000);
-  assert.ok(CODING_FIRST_TRY_TIMEOUT_MS <= 16_000);
-  assert.ok(FALLBACK_CODING_TIMEOUT_MS <= 10_000);
-  assert.ok(WORKER_TURN_TIMEOUT_MS <= 6_500);
-  assert.ok(HEAVY_EDIT_TIMEOUT_MS >= 20_000);
+  assert.ok(SUPERVISOR_TIMEOUT_MS <= 5_000);
+  assert.ok(HYDROGEN_WORKER_TIMEOUT_MS >= 20_000);
+  assert.ok(CODING_FIRST_TRY_TIMEOUT_MS >= 25_000);
+  assert.ok(FALLBACK_CODING_TIMEOUT_MS >= 25_000);
+  assert.ok(WORKER_TURN_TIMEOUT_MS >= 20_000);
+  assert.ok(HEAVY_EDIT_TIMEOUT_MS >= 30_000);
   assert.equal(isHeavyDiagramOrCodeEdit('https://mermaid.live/edit', 'update diagram'), true);
   assert.equal(isHeavyDiagramOrCodeEdit('https://app.diagrams.net/', 'draw AND gate'), true);
   assert.equal(isHeavyDiagramOrCodeEdit('https://example.com', 'Pause the video'), false);

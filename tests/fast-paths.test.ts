@@ -63,3 +63,28 @@ test('matchInstantFastPath handles clear annotations and video fullscreen cleanl
     { kind: 'video_fullscreen', key: 'Escape' }
   );
 });
+
+test('matchInstantFastPath routes direct maze draw/solve/map requests safely', () => {
+  assert.deepEqual(
+    matchInstantFastPath('https://docs.google.com/document/d/abc/edit', 'draw the maze'),
+    { kind: 'solve_maze' }
+  );
+  assert.deepEqual(
+    matchInstantFastPath('https://docs.google.com/document/d/abc/edit', 'map out this maze'),
+    { kind: 'solve_maze' }
+  );
+  assert.equal(
+    matchInstantFastPath('https://docs.google.com/document/d/abc/edit', 'open the maze diagram'),
+    null
+  );
+  assert.equal(
+    matchInstantFastPath('https://excalidraw.com/', 'draw a maze'),
+    null
+  );
+  assert.equal(
+    matchInstantFastPath('https://docs.google.com/document/d/abc/edit', 'draw the maze', {
+      tabAllowed: false,
+    }),
+    null
+  );
+});

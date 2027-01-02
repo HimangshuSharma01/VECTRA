@@ -1,4 +1,8 @@
-import { isDocsDocumentZoomIntent, isGoogleDocsUrl } from '../../shared/docs-helpers';
+import {
+  isDirectMazeSolveRequest,
+  isDocsDocumentZoomIntent,
+  isGoogleDocsUrl,
+} from '../../shared/docs-helpers';
 import { isCanvasClearIntent, isExcalidrawUrl } from '../../shared/excalidraw';
 
 export type InstantFastPath =
@@ -6,6 +10,7 @@ export type InstantFastPath =
   | { kind: 'docs_zoom'; direction: 'in' | 'out' | 'reset' | 'fit' | 'selection'; resetBrowserZoom: boolean }
   | { kind: 'map_zoom'; direction: 'in' | 'out' }
   | { kind: 'clear_annotations' }
+  | { kind: 'solve_maze' }
   | { kind: 'video_fullscreen'; key: 'f' | 'Escape' };
 
 const MAP_HOST_RE = /(?:^|\.)google\.[a-z.]+\/maps|maps\.google\.|openstreetmap\.org/i;
@@ -64,6 +69,13 @@ export function matchInstantFastPath(
 
   if (CLEAR_ANNOTATIONS_RE.test(trimmed)) {
     return { kind: 'clear_annotations' };
+  }
+
+  if (
+    tabAllowed &&
+    isDirectMazeSolveRequest(trimmed, { isDrawingCanvas: isExcalidrawUrl(url ?? '') })
+  ) {
+    return { kind: 'solve_maze' };
   }
 
   if (tabAllowed) {

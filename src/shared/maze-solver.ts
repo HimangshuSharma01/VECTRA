@@ -440,23 +440,34 @@ function buildTrimmedWallGrid(
   trimOuterMargins();
 
   // 4b. Strip a thin solid-black bar peeking at the bottom/top edge (e.g. a clipped second
-  //     rectangular maze or footer bar right beneath a circular maze) when its outer 12% corners
-  //     above/below are open white (proving it is NOT connected to rectangular maze side walls!).
+  //     rectangular maze or Google Docs bottom footer bar) — even if a rounded UI button
+  //     partially overlaps the outer 1-4 rows! Verified by open white outer wings right beside the bar.
   const stripSolidUnconnectedEdgeBar = (fromBottom: boolean): void => {
     const len = x1 - x0 + 1;
     const wing = Math.max(8, Math.floor(len * 0.12));
-    const maxBar = Math.min(40, Math.floor((y1 - y0) * 0.12));
+    const maxBar = Math.min(48, Math.floor((y1 - y0) * 0.14));
     let barRows = 0;
+    let sawSolid = false;
     while (barRows < maxBar && y1 > y0 + 20) {
       const y = fromBottom ? y1 - barRows : y0 + barRows;
-      if (rowStats(y, x0, x1).wall >= 0.82) barRows++;
-      else break;
+      const density = rowStats(y, x0, x1).wall;
+      if (density >= 0.78) {
+        sawSolid = true;
+        barRows++;
+      } else if (!sawSolid && barRows < 5 && density >= 0.45) {
+        // Skip outer partially occluded rows (e.g. rounded floating UI button on top of the black bar)
+        barRows++;
+      } else if (sawSolid && density >= 0.55) {
+        barRows++;
+      } else {
+        break;
+      }
     }
-    if (barRows < 2 || barRows >= maxBar) return;
+    if (!sawSolid || barRows < 2 || barRows >= maxBar) return;
     const adjY = fromBottom ? y1 - barRows : y0 + barRows;
     const leftWing = rowStats(adjY, x0, x0 + wing).wall;
     const rightWing = rowStats(adjY, x1 - wing, x1).wall;
-    if (leftWing < 0.05 && rightWing < 0.05) {
+    if (leftWing < 0.06 && rightWing < 0.06) {
       if (fromBottom) y1 -= barRows;
       else y0 += barRows;
       trimOuterMargins();
@@ -595,18 +606,33 @@ function bfsPath(
   const endIdx = end.y * w + end.x;
   if (grid[startIdx] === 1 || grid[endIdx] === 1) return null;
 
-  const parent = new Int32Array(w * h);
+  // Dial's 8-bucket weighted shortest path: stays naturally centered down curved/tight corridors
+  // instead of hugging black walls (cost 1 for dist >= 3, 2 for dist === 2, 6 for dist <= 1).
+  const size = w * h;
+  const parent = new Int32Array(size);
   parent.fill(-1);
-  const q = new Int32Array(w * h);
-  let head = 0;
-  let tail = 0;
+  const gCost = new Int32Array(size);
+  gCost.fill(0x3fffffff);
+  const NUM_BUCKETS = 8;
+  const buckets: number[][] = Array.from({ length: NUM_BUCKETS }, () => []);
 
+  gCost[startIdx] = 0;
   parent[startIdx] = startIdx;
-  q[tail++] = startIdx;
-
+  buckets[0]!.push(startIdx);
+  let curCost = 0;
+  let remaining = 1;
   let found = false;
-  while (head < tail) {
-    const cur = q[head++]!;
+
+  while (remaining > 0) {
+    const bIdx = curCost % NUM_BUCKETS;
+    const bucket = buckets[bIdx]!;
+    if (bucket.length === 0) {
+      curCost++;
+      continue;
+    }
+    const cur = bucket.pop()!;
+    remaining--;
+    if (gCost[cur]! < curCost) continue;
     if (cur === endIdx) {
       found = true;
       break;
@@ -617,11 +643,18 @@ function bfsPath(
     const tryStep = (nx: number, ny: number): void => {
       if (nx < 0 || ny < 0 || nx >= w || ny >= h) return;
       const ni = ny * w + nx;
-      if (parent[ni] !== -1 || grid[ni] === 1) return;
+      if (grid[ni] === 1) return;
+      const d = dist[ni]!;
       // Allow stepping onto start/end doorway pixels even if close to outer wall edge
-      if (ni !== endIdx && dist[ni]! < minClearance) return;
-      parent[ni] = cur;
-      q[tail++] = ni;
+      if (ni !== endIdx && d < minClearance) return;
+      const stepCost = d >= 3 ? 1 : d === 2 ? 2 : 6;
+      const nextCost = curCost + stepCost;
+      if (nextCost < gCost[ni]!) {
+        gCost[ni] = nextCost;
+        parent[ni] = cur;
+        buckets[nextCost % NUM_BUCKETS]!.push(ni);
+        remaining++;
+      }
     };
 
     tryStep(cx + 1, cy);
@@ -644,13 +677,14 @@ function bfsPath(
   return rev;
 }
 
-/** Ensures a straight segment from a -> b never touches any wall pixel. */
+/** Ensures a straight segment from a -> b never touches any wall pixel (optionally keeping a buffer). */
 function hasClearLine(
   grid: Uint8Array,
   w: number,
   h: number,
   a: { x: number; y: number },
-  b: { x: number; y: number }
+  b: { x: number; y: number },
+  minWallClearance = 0
 ): boolean {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
@@ -661,11 +695,23 @@ function hasClearLine(
     const py = Math.round(a.y + (dy * s) / steps);
     if (px < 0 || py < 0 || px >= w || py >= h) return false;
     if (grid[py * w + px] === 1) return false;
+    if (minWallClearance > 0 && s > 0 && s < steps) {
+      for (let oy = -minWallClearance; oy <= minWallClearance; oy++) {
+        for (let ox = -minWallClearance; ox <= minWallClearance; ox++) {
+          if (ox === 0 && oy === 0) continue;
+          const nx = px + ox;
+          const ny = py + oy;
+          if (nx >= 0 && ny >= 0 && nx < w && ny < h && grid[ny * w + nx] === 1) {
+            return false;
+          }
+        }
+      }
+    }
   }
   return true;
 }
 
-/** Keeps exact wall-free corridor corners (never cuts diagonally across black walls!). */
+/** Keeps exact wall-free corridor corners (stays >= 1px off walls so curved arcs never graze black!). */
 function simplifyPath(
   path: Array<{ x: number; y: number }>,
   grid: Uint8Array,
@@ -689,15 +735,15 @@ function simplifyPath(
   }
   corners.push(path[path.length - 1]!);
 
-  // Step 2: greedy line-of-sight pruning ONLY when the straight chord crosses ZERO wall pixels
+  // Step 2: greedy line-of-sight pruning keeping at least 1px clearance off every wall pixel
+  // (never lets diagonal shortcuts kiss curved wall edges or anti-aliased borders!)
   const simplified: Array<{ x: number; y: number }> = [corners[0]!];
   let anchor = 0;
   while (anchor < corners.length - 1) {
     let farthest = anchor + 1;
-    // Cap lookahead so long corridors simplify cleanly without quadratic blowup
-    const limit = Math.min(corners.length - 1, anchor + 16);
+    const limit = Math.min(corners.length - 1, anchor + 28);
     for (let j = limit; j > anchor + 1; j--) {
-      if (hasClearLine(grid, w, h, corners[anchor]!, corners[j]!)) {
+      if (hasClearLine(grid, w, h, corners[anchor]!, corners[j]!, 1)) {
         farthest = j;
         break;
       }
@@ -928,54 +974,280 @@ function findCornerCorridorAnchors(
   return out;
 }
 
+function medianNum(vals: number[]): number {
+  if (vals.length === 0) return 0;
+  const sorted = [...vals].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+/** Algebraic Kasa circle fit on boundary points (immune to outliers after pre-filtering). */
+function fitCircleKasa(pts: Array<{ x: number; y: number }>): { cx: number; cy: number; r: number } | null {
+  if (pts.length < 12) return null;
+  let sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, sz = 0, sxz = 0, syz = 0;
+  const n = pts.length;
+  for (const p of pts) {
+    const z = p.x * p.x + p.y * p.y;
+    sx += p.x;
+    sy += p.y;
+    sxx += p.x * p.x;
+    syy += p.y * p.y;
+    sxy += p.x * p.y;
+    sz += z;
+    sxz += p.x * z;
+    syz += p.y * z;
+  }
+  const m00 = sxx - (sx * sx) / n;
+  const m01 = sxy - (sx * sy) / n;
+  const m11 = syy - (sy * sy) / n;
+  const r0 = 0.5 * (sxz - (sx * sz) / n);
+  const r1 = 0.5 * (syz - (sy * sz) / n);
+  const det = m00 * m11 - m01 * m01;
+  if (Math.abs(det) < 1e-6) return null;
+  const cx = (m11 * r0 - m01 * r1) / det;
+  const cy = (m00 * r1 - m01 * r0) / det;
+  const rSq = (sz - 2 * cx * sx - 2 * cy * sy) / n + cx * cx + cy * cy;
+  if (!(rSq > 100)) return null;
+  return { cx, cy, r: Math.sqrt(rSq) };
+}
+
+/**
+ * Fits the true outer wall ring (cx, cy, r) of a circular maze using robust medians +
+ * Kasa least-squares refinement so stray lines, floating labels, or bottom UI bars never
+ * pull the circle center or create false entrance gaps.
+ */
+function fitOuterCircle(
+  grid: Uint8Array,
+  w: number,
+  h: number
+): { cx: number; cy: number; r: number } | null {
+  const midXs: number[] = [];
+  const yLo = Math.floor(h * 0.2);
+  const yHi = Math.floor(h * 0.8);
+  const yStep = Math.max(1, Math.floor((yHi - yLo) / 60));
+  for (let y = yLo; y <= yHi; y += yStep) {
+    let lx = -1;
+    let rx = -1;
+    for (let x = 0; x < w; x++) {
+      if (grid[y * w + x] === 1) {
+        lx = x;
+        break;
+      }
+    }
+    for (let x = w - 1; x >= 0; x--) {
+      if (grid[y * w + x] === 1) {
+        rx = x;
+        break;
+      }
+    }
+    if (lx >= 0 && rx > lx + w * 0.35) {
+      midXs.push((lx + rx) / 2);
+    }
+  }
+
+  const midYs: number[] = [];
+  const xLo = Math.floor(w * 0.2);
+  const xHi = Math.floor(w * 0.8);
+  const xStep = Math.max(1, Math.floor((xHi - xLo) / 60));
+  for (let x = xLo; x <= xHi; x += xStep) {
+    let ty = -1;
+    let by = -1;
+    for (let y = 0; y < h; y++) {
+      if (grid[y * w + x] === 1) {
+        ty = y;
+        break;
+      }
+    }
+    for (let y = h - 1; y >= 0; y--) {
+      if (grid[y * w + x] === 1) {
+        by = y;
+        break;
+      }
+    }
+    if (ty >= 0 && by > ty + h * 0.35) {
+      midYs.push((ty + by) / 2);
+    }
+  }
+
+  if (midXs.length < 6 || midYs.length < 6) return null;
+  const initCx = medianNum(midXs);
+  const initCy = medianNum(midYs);
+  const maxScanR = Math.min(w, h) * 0.54;
+
+  // Cast 180 rays inward from maxScanR to find outermost ring hits around (initCx, initCy)
+  const sampleHits = (cx0: number, cy0: number, rCap: number): Array<{ x: number; y: number; r: number }> => {
+    const hits: Array<{ x: number; y: number; r: number }> = [];
+    for (let i = 0; i < 180; i++) {
+      const theta = (i * Math.PI * 2) / 180;
+      const cosT = Math.cos(theta);
+      const sinT = Math.sin(theta);
+      for (let r = Math.floor(rCap); r >= Math.floor(rCap * 0.55); r--) {
+        const px = Math.round(cx0 + cosT * r);
+        const py = Math.round(cy0 + sinT * r);
+        if (px < 0 || py < 0 || px >= w || py >= h) continue;
+        if (grid[py * w + px] === 1) {
+          hits.push({ x: px, y: py, r });
+          break;
+        }
+      }
+    }
+    return hits;
+  };
+
+  const roughHits = sampleHits(initCx, initCy, maxScanR);
+  if (roughHits.length < 100) return null;
+  // Use a 16px histogram mode instead of naive median so a dark floating widget/panel
+  // overlapping one quadrant never drags the initial radius off the true circular ring.
+  const binSize = 12;
+  const bins = new Map<number, number>();
+  for (const p of roughHits) {
+    const b = Math.round(p.r / binSize);
+    bins.set(b, (bins.get(b) ?? 0) + 1);
+  }
+  let modeBin = 0;
+  let modeCount = -1;
+  for (const [b, c] of bins) {
+    if (c > modeCount) {
+      modeCount = c;
+      modeBin = b;
+    }
+  }
+  const seedR = modeBin * binSize > 0 ? modeBin * binSize : medianNum(roughHits.map((p) => p.r));
+  const tol = Math.max(10, seedR * 0.08);
+  const inliers = roughHits.filter((p) => Math.abs(p.r - seedR) <= tol);
+  const fit = fitCircleKasa(inliers) ?? { cx: initCx, cy: initCy, r: seedR };
+
+  // Re-verify inlier tightness & radial residual (rejects squares/rectangles!)
+  const verified = sampleHits(fit.cx, fit.cy, Math.min(Math.max(w, h) * 0.55, fit.r * 1.12));
+  const bandTol = Math.max(7, fit.r * 0.045);
+  const tight = verified.filter((p) => Math.abs(p.r - fit.r) <= bandTol);
+  if (tight.length < 110) return null;
+  const finalFit = fitCircleKasa(tight) ?? fit;
+  let sumSq = 0;
+  for (const p of tight) {
+    const dr = Math.hypot(p.x - finalFit.cx, p.y - finalFit.cy) - finalFit.r;
+    sumSq += dr * dr;
+  }
+  const rms = Math.sqrt(sumSq / tight.length);
+  if (rms > Math.max(6, finalFit.r * 0.036)) return null;
+  // Distinguish a real circle from a solid-black filled square maze:
+  // at distance 1.30*r along the 4 diagonals, at least 3 of 4 outer corners MUST be white
+  // (allowing 1 corner to be occluded by a dark floating chat widget or tooltip).
+  let whiteDiags = 0;
+  for (const [sx, sy] of [
+    [-1, -1],
+    [1, -1],
+    [-1, 1],
+    [1, 1],
+  ] as const) {
+    const dx = Math.round(finalFit.cx + sx * finalFit.r * 0.92);
+    const dy = Math.round(finalFit.cy + sy * finalFit.r * 0.92);
+    if (dx < 0 || dy < 0 || dx >= w || dy >= h || grid[dy * w + dx] === 0) {
+      whiteDiags++;
+    }
+  }
+  if (whiteDiags < 3) return null;
+  return finalFit;
+}
+
 function isCircularTrimmedShape(grid: Uint8Array, w: number, h: number): boolean {
   const aspect = w / Math.max(1, h);
-  if (aspect < 0.72 || aspect > 1.38) return false;
+  if (aspect < 0.6 || aspect > 1.65) return false;
   const cornerCheck = Math.max(6, Math.round(Math.min(w, h) * 0.08));
-  let cornerDark = 0;
-  let cornerTotal = 0;
+  let lightCorners = 0;
   for (const [bx, by] of [
     [0, 0],
     [w - cornerCheck, 0],
     [0, h - cornerCheck],
     [w - cornerCheck, h - cornerCheck],
   ] as const) {
+    let cornerDark = 0;
+    let cornerTotal = 0;
     for (let y = by; y < by + cornerCheck; y++) {
       for (let x = bx; x < bx + cornerCheck; x++) {
         cornerTotal++;
         if (grid[y * w + x] === 1) cornerDark++;
       }
     }
+    if (cornerTotal > 0 && cornerDark / cornerTotal <= 0.14) {
+      lightCorners++;
+    }
   }
-  return cornerTotal > 0 && cornerDark / cornerTotal <= 0.12;
+  // Allow 1 occluded corner (e.g. a floating chat widget or tooltip overlapping bottom-right)
+  return lightCorners >= 3;
 }
 
 /**
- * Detects & solves circular (polar) mazes that have a single outer-ring entrance gap
- * and an open white goal circle at the center (no rectangular border gaps or corner exits!).
+ * Sanity check rejecting fake straight-line / page-margin "solutions" (such as 2 waypoints
+ * across empty white space beside a circular maze or Docs scrollbar).
+ */
+function isPlausibleMazePath(
+  path: Array<{ x: number; y: number }>,
+  simplified: Array<{ x: number; y: number }>,
+  grid: Uint8Array,
+  w: number,
+  h: number
+): boolean {
+  if (simplified.length < 4 || path.length < Math.min(w, h) * 0.3) return false;
+  const sampleCount = Math.min(24, path.length - 2);
+  if (sampleCount < 2) return false;
+  let enclosedCount = 0;
+  for (let s = 0; s < sampleCount; s++) {
+    const idx = 1 + Math.floor((s * (path.length - 2)) / sampleCount);
+    const p = path[idx]!;
+    let hitRight = false;
+    let hitLeft = false;
+    let hitDown = false;
+    let hitUp = false;
+    const cast = (dx: number, dy: number): boolean => {
+      let cx = p.x + dx;
+      let cy = p.y + dy;
+      while (cx >= 0 && cy >= 0 && cx < w && cy < h) {
+        if (grid[cy * w + cx] === 1) return true;
+        cx += dx;
+        cy += dy;
+      }
+      return false;
+    };
+    hitRight = cast(1, 0);
+    hitLeft = cast(-1, 0);
+    hitDown = cast(0, 1);
+    hitUp = cast(0, -1);
+    const sidesHit = Number(hitRight) + Number(hitLeft) + Number(hitDown) + Number(hitUp);
+    // Inside a real maze corridor, walls enclose at least 3 sides (doorway shafts leave 1 side open)
+    // and sandwich the corridor on an opposite axis. Empty white margins fail both checks.
+    if (sidesHit >= 3 && ((hitLeft && hitRight) || (hitUp && hitDown))) {
+      enclosedCount++;
+    }
+  }
+  return enclosedCount / sampleCount >= 0.65;
+}
+
+/**
+ * Detects & solves circular (polar) mazes that have a real outer-ring radial entrance gap
+ * and an open white goal circle at the center (or two real outer-ring gaps).
  */
 function findCircularMazePath(
   grid: Uint8Array,
   dist: Uint8Array,
   w: number,
-  h: number
+  h: number,
+  preFit?: { cx: number; cy: number; r: number } | null
 ): Array<{ x: number; y: number }> | null {
-  if (!isCircularTrimmedShape(grid, w, h)) return null;
+  const circle = preFit ?? fitOuterCircle(grid, w, h);
+  if (!circle) return null;
+  const { cx, cy, r: maxR } = circle;
 
-  const cx = (w - 1) / 2;
-  const cy = (h - 1) / 2;
-  const maxR = Math.min(w, h) * 0.49;
-
-  // Locate exact open goal anchor inside the center room
+  // Locate exact open goal anchor inside the center room (optional if it's a 2-gap outer-to-outer circular maze)
   let centerGoal: { x: number; y: number } | null = null;
-  const maxGoalR = Math.min(w, h) * 0.16;
+  const maxGoalR = maxR * 0.16;
   for (const minD of [2, 1, 0]) {
     if (centerGoal) break;
-    for (let r = 0; r <= maxGoalR && !centerGoal; r += 2) {
+    for (let rr = 0; rr <= maxGoalR && !centerGoal; rr += 2) {
       for (let a = 0; a < 16; a++) {
         const ang = (a * Math.PI * 2) / 16;
-        const gx = Math.round(cx + Math.cos(ang) * r);
-        const gy = Math.round(cy + Math.sin(ang) * r);
+        const gx = Math.round(cx + Math.cos(ang) * rr);
+        const gy = Math.round(cy + Math.sin(ang) * rr);
         if (gx < 1 || gy < 1 || gx >= w - 1 || gy >= h - 1) continue;
         const idx = gy * w + gx;
         if (grid[idx] === 0 && dist[idx]! >= minD) {
@@ -985,10 +1257,11 @@ function findCircularMazePath(
       }
     }
   }
-  if (!centerGoal) return null;
 
-  // Find radial outer-ring entrance gaps by sampling angularly from r=0.80*maxR..1.01*maxR
+  // Check STRICT radial band right on the fitted outer wall ring
   const NUM_ANGLES = 360;
+  const bandInner = maxR - Math.max(5, maxR * 0.025);
+  const bandOuter = maxR + Math.max(5, maxR * 0.028);
   const hasOuterWall = new Uint8Array(NUM_ANGLES);
   let wallAngles = 0;
   for (let ai = 0; ai < NUM_ANGLES; ai++) {
@@ -996,9 +1269,9 @@ function findCircularMazePath(
     const cosT = Math.cos(theta);
     const sinT = Math.sin(theta);
     let sawWall = false;
-    for (let r = maxR * 0.90; r <= maxR * 1.03; r += 1) {
-      const px = Math.round(cx + cosT * r);
-      const py = Math.round(cy + sinT * r);
+    for (let rr = bandInner; rr <= bandOuter; rr += 0.75) {
+      const px = Math.round(cx + cosT * rr);
+      const py = Math.round(cy + sinT * rr);
       if (px < 0 || py < 0 || px >= w || py >= h) continue;
       if (grid[py * w + px] === 1) {
         sawWall = true;
@@ -1011,15 +1284,14 @@ function findCircularMazePath(
     }
   }
 
-  // Must actually have a continuous outer ring (> 65% enclosed) with at least one doorway gap
-  if (wallAngles < NUM_ANGLES * 0.65 || wallAngles >= NUM_ANGLES - 2) return null;
+  // Must actually have a continuous outer ring (> 72% enclosed) with at least one doorway gap
+  if (wallAngles < NUM_ANGLES * 0.72 || wallAngles >= NUM_ANGLES - 1) return null;
 
-  // Find widest open angular gap(s) along the outer ring (wrapping across 359 -> 0 cleanly)
+  // Find true angular doorway gaps flanked on both sides by solid ring wall
   const visited = new Uint8Array(NUM_ANGLES);
   const gaps: Array<{ midAngle: number; span: number }> = [];
   for (let start = 0; start < NUM_ANGLES; start++) {
     if (hasOuterWall[start] || visited[start]) continue;
-    // Walk backwards to gap start so wrap-around gaps stay contiguous
     let s = start;
     while (!hasOuterWall[(s - 1 + NUM_ANGLES) % NUM_ANGLES]) {
       s = (s - 1 + NUM_ANGLES) % NUM_ANGLES;
@@ -1032,34 +1304,124 @@ function findCircularMazePath(
       cur = (cur + 1) % NUM_ANGLES;
       span++;
     }
-    if (span >= 3 && span <= 45) {
+    if (span >= 2 && span <= 40) {
       const midIdx = (s + Math.floor(span / 2)) % NUM_ANGLES;
       gaps.push({ midAngle: (midIdx * Math.PI * 2) / NUM_ANGLES, span });
     }
   }
   if (!gaps.length) return null;
 
-  // Sort widest gap first; test corridor step slightly inside the outer ring
+  // Helper: verify a straight radial ray across the outer ring is COMPLETELY open white!
+  const isRadialRayOpen = (theta: number, rStart: number, rEnd: number): boolean => {
+    const cosT = Math.cos(theta);
+    const sinT = Math.sin(theta);
+    for (let rr = rStart; rr >= rEnd; rr -= 1) {
+      const px = Math.round(cx + cosT * rr);
+      const py = Math.round(cy + sinT * rr);
+      if (px < 0 || py < 0 || px >= w || py >= h) continue;
+      if (grid[py * w + px] === 1) return false;
+    }
+    return true;
+  };
+
+  // Mask a temporary copy forbidding BFS from ever leaving the circle (prevents leaking into outer white margins!)
+  const insideGrid = new Uint8Array(grid);
+  const clampR = maxR + 1.5;
+  for (let y = 0; y < h; y++) {
+    const dy = y - cy;
+    for (let x = 0; x < w; x++) {
+      if (Math.hypot(x - cx, dy) > clampR) {
+        insideGrid[y * w + x] = 1;
+      }
+    }
+  }
+
+  // Sort widest real doorway gap first; collect all verified radial doorway anchors
   gaps.sort((a, b) => b.span - a.span);
-  for (const gap of gaps.slice(0, 4)) {
-    const cosT = Math.cos(gap.midAngle);
-    const sinT = Math.sin(gap.midAngle);
-    let entry: { x: number; y: number } | null = null;
-    for (const rFrac of [0.95, 0.92, 0.89, 0.98]) {
-      const ex = Math.max(1, Math.min(w - 2, Math.round(cx + cosT * maxR * rFrac)));
-      const ey = Math.max(1, Math.min(h - 2, Math.round(cy + sinT * maxR * rFrac)));
-      if (grid[ey * w + ex] === 0) {
-        entry = { x: ex, y: ey };
+  const verifiedDoors: Array<{
+    entry: { x: number; y: number };
+    mouth: { x: number; y: number };
+    angle: number;
+  }> = [];
+  for (const gap of gaps.slice(0, 8)) {
+    const innerDepth = Math.max(8, maxR * 0.045);
+    const outerReach = maxR + 3;
+    let verifiedTheta: number | null = null;
+    for (const dDeg of [0, -1, 1, -2, 2]) {
+      const cand = gap.midAngle + (dDeg * Math.PI) / 180;
+      if (isRadialRayOpen(cand, outerReach, maxR - innerDepth)) {
+        verifiedTheta = cand;
         break;
       }
     }
-    if (!entry) continue;
-    for (const clearance of [2, 1, 0]) {
-      const path = bfsPath(grid, dist, w, h, entry, centerGoal, clearance);
-      if (path && path.length >= Math.min(w, h) * 0.25) {
-        return path;
+    if (verifiedTheta === null) continue;
+    const cosT = Math.cos(verifiedTheta);
+    const sinT = Math.sin(verifiedTheta);
+    const entryR = maxR - innerDepth;
+    const entry = {
+      x: Math.max(1, Math.min(w - 2, Math.round(cx + cosT * entryR))),
+      y: Math.max(1, Math.min(h - 2, Math.round(cy + sinT * entryR))),
+    };
+    const mouth = {
+      x: Math.max(1, Math.min(w - 2, Math.round(cx + cosT * (maxR - 0.5)))),
+      y: Math.max(1, Math.min(h - 2, Math.round(cy + sinT * (maxR - 0.5)))),
+    };
+    if (insideGrid[entry.y * w + entry.x] === 1) continue;
+    verifiedDoors.push({ entry, mouth, angle: verifiedTheta });
+  }
+
+  // Primary: outer entrance -> open white center goal room
+  if (centerGoal) {
+    for (const door of verifiedDoors) {
+      for (const clearance of [2, 1, 0]) {
+        const path = bfsPath(insideGrid, dist, w, h, door.entry, centerGoal, clearance);
+        if (path && path.length >= maxR * 0.5) {
+          if (
+            Math.hypot(door.mouth.x - door.entry.x, door.mouth.y - door.entry.y) >= 2 &&
+            hasClearLine(grid, w, h, door.mouth, door.entry)
+          ) {
+            return [door.mouth, ...path];
+          }
+          return path;
+        }
       }
     }
+  }
+
+  // Secondary: 2-gap circular maze (outer entrance A -> outer exit B, when center is closed/blocked)
+  if (verifiedDoors.length >= 2) {
+    let bestSpan = -1;
+    let bestOuterPath: Array<{ x: number; y: number }> | null = null;
+    for (let i = 0; i < verifiedDoors.length; i++) {
+      for (let j = i + 1; j < verifiedDoors.length; j++) {
+        const da = verifiedDoors[i]!;
+        const db = verifiedDoors[j]!;
+        const d = Math.hypot(da.mouth.x - db.mouth.x, da.mouth.y - db.mouth.y);
+        if (d < maxR * 0.7 || d <= bestSpan) continue;
+        for (const clearance of [2, 1, 0]) {
+          const path = bfsPath(insideGrid, dist, w, h, da.entry, db.entry, clearance);
+          if (path && path.length >= maxR * 0.6) {
+            const full: Array<{ x: number; y: number }> = [...path];
+            if (
+              Math.hypot(da.mouth.x - da.entry.x, da.mouth.y - da.entry.y) >= 2 &&
+              hasClearLine(grid, w, h, da.mouth, da.entry)
+            ) {
+              full.unshift(da.mouth);
+            }
+            if (
+              Math.hypot(db.mouth.x - db.entry.x, db.mouth.y - db.entry.y) >= 2 &&
+              hasClearLine(grid, w, h, db.entry, db.mouth)
+            ) {
+              full.push(db.mouth);
+            }
+            bestSpan = d;
+            bestOuterPath = da.mouth.y <= db.mouth.y ? full : full.reverse();
+            break;
+          }
+        }
+      }
+    }
+    if (bestOuterPath) return bestOuterPath;
   }
 
   return null;
@@ -1076,17 +1438,22 @@ function solveWithTrimmedGrid(
   let bestPath: Array<{ x: number; y: number }> | null = null;
   let solvedVia: 'openings' | 'circular' | 'markers' | 'corners' = 'openings';
 
-  // 0. Circular (polar) mazes: single outer-ring entrance spiraling into open center goal
-  const circular = isCircularTrimmedShape(grid, w, h);
-  const circPath = circular ? findCircularMazePath(grid, dist, w, h) : null;
+  // 0. Circular (polar) mazes: detect directly via geometric circle fit (immune to dark widgets/cards
+  //    or stray lines in corners that break rectangular corner checks).
+  //    If a real circular maze ring exists, NEVER fall back to rectangular margin openings/corners!
+  const fittedCircle = fitOuterCircle(grid, w, h);
+  const isExactCircle = fittedCircle !== null;
+  const isRoundedShape = isExactCircle || isCircularTrimmedShape(grid, w, h);
+  const circPath = fittedCircle ? findCircularMazePath(grid, dist, w, h, fittedCircle) : null;
   if (circPath) {
     bestPath = circPath;
     solvedVia = 'circular';
   }
 
-  // 1. Open-border rectangular mazes: pick the farthest connected pair of perimeter openings
-  //    (skip on circular mazes so empty white square corners are never mistaken for entrances!)
-  if (!bestPath && !circular && openings.length >= 2) {
+  // 1. Open-border rectangular/polygonal mazes: pick the farthest connected pair of perimeter openings
+  //    (skip ONLY on true fitted circles — lets hexagonal/diamond/heart/oval shapes try doorway pairs
+  //    while isPlausibleMazePath still rejects any empty-corner margin paths!).
+  if (!bestPath && !isExactCircle && openings.length >= 2) {
     let bestSpanDist = -1;
     for (let i = 0; i < openings.length; i++) {
       for (let j = i + 1; j < openings.length; j++) {
@@ -1151,7 +1518,7 @@ function solveWithTrimmedGrid(
   }
 
   // 3. Last fallback for closed-border rectangular B&W mazes with no colored markers: farthest connected corner corridors
-  if (!bestPath && !circular) {
+  if (!bestPath && !isRoundedShape) {
     const corners = findCornerCorridorAnchors(grid, dist, w, h);
     let bestCornerSpan = -1;
     for (let i = 0; i < corners.length; i++) {
@@ -1179,9 +1546,13 @@ function solveWithTrimmedGrid(
   if (!bestPath) return null;
 
   const simplified = simplifyPath(bestPath, grid, w, h);
+  if (solvedVia !== 'circular' && !isPlausibleMazePath(bestPath, simplified, grid, w, h)) {
+    return null;
+  }
+  if (simplified.length < 4) return null;
   const points: Array<[number, number]> = simplified.map((p) => [
-    Math.round(((offsetX + p.x) / img.width) * 1000),
-    Math.round(((offsetY + p.y) / img.height) * 1000),
+    Math.round(((offsetX + p.x) / img.width) * 10000) / 10,
+    Math.round(((offsetY + p.y) / img.height) * 10000) / 10,
   ]);
 
   const viaNote =
@@ -1258,6 +1629,47 @@ export function solveMazeFromImageData(
     if (adaptiveTrimmed) {
       const solved = solveWithTrimmedGrid(img, adaptiveTrimmed);
       if (solved) return solved;
+    }
+  }
+
+  // Pass 3: inverted / dark-mode mazes (light/white/neon walls on dark/black background)
+  const darkCountBox = { x0: Math.max(0, Math.floor(colorBox.x0)), y0: Math.max(0, Math.floor(colorBox.y0)), x1: Math.min(img.width - 1, Math.ceil(colorBox.x1)), y1: Math.min(img.height - 1, Math.ceil(colorBox.y1)) };
+  let sampled = 0;
+  let darkPx = 0;
+  let brightPx = 0;
+  const sStep = Math.max(1, Math.floor(Math.min(darkCountBox.x1 - darkCountBox.x0, darkCountBox.y1 - darkCountBox.y0) / 80));
+  for (let y = darkCountBox.y0; y <= darkCountBox.y1; y += sStep) {
+    for (let x = darkCountBox.x0; x <= darkCountBox.x1; x += sStep) {
+      const { lum } = pixelLumAndSat(img.data, (y * img.width + x) * 4);
+      sampled++;
+      if (lum < 70) darkPx++;
+      else if (lum > 180) brightPx++;
+    }
+  }
+  if (sampled >= 100 && darkPx / sampled >= 0.55 && brightPx / sampled >= 0.06 && brightPx / sampled <= 0.45) {
+    const invData = new Uint8ClampedArray(img.data.length);
+    for (let i = 0; i < img.data.length; i += 4) {
+      invData[i] = 255 - img.data[i]!;
+      invData[i + 1] = 255 - img.data[i + 1]!;
+      invData[i + 2] = 255 - img.data[i + 2]!;
+      invData[i + 3] = 255;
+    }
+    const invImg: MazeImageInput = { width: img.width, height: img.height, data: invData };
+    const invBox = detectMazeBox(invImg, hintBox, true, 14);
+    if (invBox) {
+      const invTrimmed = buildTrimmedWallGrid(invImg, invBox);
+      if (invTrimmed) {
+        const solved = solveWithTrimmedGrid(invImg, invTrimmed);
+        if (solved) return solved;
+      }
+      const invAdaptive = computeAdaptiveThreshold(invImg, invBox);
+      if (invAdaptive !== null) {
+        const invAdaptTrim = buildTrimmedWallGrid(invImg, invBox, invAdaptive);
+        if (invAdaptTrim) {
+          const solved = solveWithTrimmedGrid(invImg, invAdaptTrim);
+          if (solved) return solved;
+        }
+      }
     }
   }
 

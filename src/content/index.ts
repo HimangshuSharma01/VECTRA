@@ -6,6 +6,12 @@ import {
   pasteImageIntoPage,
   wasRecentAgentAction,
 } from './actions';
+import {
+  computeHintOnBoard,
+  inspectChessBoard,
+  playBestMoveOnBoard,
+} from './adapters/chess';
+import { clickGmailSendButton, fillGmailCompose } from './adapters/gmail';
 import { visualGuide } from './cursor';
 import { applyCaptureMasks, buildDomSnapshot, clearCaptureMasks } from './dom';
 import { extractRichMediaContext } from './media-context';
@@ -334,6 +340,10 @@ if (!window.__VECTRA_LOADED__) {
           overlay.setVisible(msg.visible);
           sendResponse({ ok: true });
           return;
+        case 'CONTENT_SET_CAPTURE_STEALTH':
+          overlay.setCaptureStealth(msg.hidden);
+          sendResponse({ ok: true });
+          return;
         case 'CONTENT_FOCUS_INPUT':
           overlay.focusInput();
           sendResponse({ ok: true });
@@ -402,6 +412,49 @@ if (!window.__VECTRA_LOADED__) {
         }
         case 'CONTENT_ATTACH_FILE': {
           const result = await attachFilesIntoPage(msg.attachments);
+          sendResponse(result);
+          return;
+        }
+        case 'CONTENT_GMAIL_COMPOSE': {
+          const result = await fillGmailCompose({
+            to: msg.to,
+            subject: msg.subject,
+            body: msg.body,
+          });
+          sendResponse(result);
+          return;
+        }
+        case 'CONTENT_GMAIL_SEND': {
+          const result = await clickGmailSendButton();
+          sendResponse(result);
+          return;
+        }
+        case 'CONTENT_CHESS_INSPECT': {
+          const board = inspectChessBoard();
+          sendResponse({
+            hasBoard: board.hasBoard,
+            site: board.site,
+            fairPlayAllowed: board.fairPlayAllowed,
+            fairPlayReason: board.fairPlayReason,
+            fen: board.fen,
+            orientation: board.orientation,
+            sideToMove: board.sideToMove,
+          });
+          return;
+        }
+        case 'CONTENT_CHESS_HINT': {
+          const result = computeHintOnBoard({
+            maxDepth: msg.maxDepth,
+            timeBudgetMs: msg.timeBudgetMs,
+          });
+          sendResponse(result);
+          return;
+        }
+        case 'CONTENT_CHESS_MOVE': {
+          const result = await playBestMoveOnBoard({
+            maxDepth: msg.maxDepth,
+            timeBudgetMs: msg.timeBudgetMs,
+          });
           sendResponse(result);
           return;
         }

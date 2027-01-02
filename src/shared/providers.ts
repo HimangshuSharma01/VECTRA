@@ -213,7 +213,7 @@ export function createDefaultSettings(): VectraSettings {
     },
     tuning: {
       maxSteps: 0, // 0 = unlimited (run until completion)
-      stepDelayMs: 420,
+      stepDelayMs: 220,
       screenshotMode: 'auto',
       screenshotMaxWidth: 1280,
       screenshotQuality: 0.72,

@@ -15,16 +15,17 @@ import type { LlmMessage } from './types';
 export const SUPERVISOR_MODEL = 'gemini-4-hydrogen';
 export const SUPERVISOR_HELIUM_MODEL = 'gemini-helium';
 export const SUPERVISOR_FALLBACK_MODEL = 'gemini-3.5-flash';
-export const SUPERVISOR_TIMEOUT_MS = 2_500;
-export const BG_AUDIT_TIMEOUT_MS = 18_000;
-export const ADVISOR_CODING_TIMEOUT_MS = 22_000;
+export const SUPERVISOR_TIMEOUT_MS = 4_500;
+export const SUPERVISOR_TOTAL_BUDGET_MS = 6_000;
+export const BG_AUDIT_TIMEOUT_MS = 25_000;
+export const ADVISOR_CODING_TIMEOUT_MS = 32_000;
 export const ADVISOR_CODING_MAX_TOKENS = 4_096;
-export const HYDROGEN_WORKER_TIMEOUT_MS = 7_500;
-export const CODING_FIRST_TRY_TIMEOUT_MS = 16_000;
-export const CODING_WORKER_TIMEOUT_MS = 30_000;
-export const HEAVY_EDIT_TIMEOUT_MS = 24_000;
-export const FALLBACK_CODING_TIMEOUT_MS = 10_000;
-export const WORKER_TURN_TIMEOUT_MS = 6_500;
+export const HYDROGEN_WORKER_TIMEOUT_MS = 25_000;
+export const CODING_FIRST_TRY_TIMEOUT_MS = 28_000;
+export const CODING_WORKER_TIMEOUT_MS = 35_000;
+export const HEAVY_EDIT_TIMEOUT_MS = 35_000;
+export const FALLBACK_CODING_TIMEOUT_MS = 28_000;
+export const WORKER_TURN_TIMEOUT_MS = 25_000;
 export const MAX_SUPERVISOR_CALLS_PER_TASK = 2;
 
 const HEAVY_DIAGRAM_OR_CODE_HOST_RE =
@@ -107,12 +108,13 @@ export function shouldCallSupervisor(opts: {
   if (!opts.enabled || !opts.isGeminiActive) return null;
   if (opts.callsUsed >= MAX_SUPERVISOR_CALLS_PER_TASK) return null;
 
-  // Mid-task coaching whenever fast flash-lite stumbles
+  // Mid-task coaching only when Flash-Lite actually failed or got stuck for 2+ turns
+  // (avoids stalling fast UI work on a single transient hiccup).
   if (
     opts.lastTurnFailed ||
-    opts.noActionStreak >= 1 ||
-    opts.doneRejectCount >= 1 ||
-    opts.repeatSkipStreak >= 1
+    opts.noActionStreak >= 2 ||
+    opts.doneRejectCount >= 2 ||
+    opts.repeatSkipStreak >= 2
   ) {
     return 'correct';
   }

@@ -569,6 +569,12 @@ function bindEvents(): void {
   exportNoKeysBtn.addEventListener('click', () => {
     downloadJson(exportSettingsJson(settings, false), 'vectra-settings.json');
   });
+  document.getElementById('manageWorkflowsHeroBtn')?.addEventListener('click', () => {
+    void chrome.runtime.sendMessage({ type: 'VECTRA_OPEN_WORKFLOWS' });
+  });
+  document.getElementById('manageWorkflowsBtn')?.addEventListener('click', () => {
+    void chrome.runtime.sendMessage({ type: 'VECTRA_OPEN_WORKFLOWS' });
+  });
   exportWithKeysBtn.addEventListener('click', () => {
     if (confirm('This file will include your API keys in plaintext. Keep it private. Continue?')) {
       downloadJson(exportSettingsJson(settings, true), 'vectra-settings-with-keys.json');

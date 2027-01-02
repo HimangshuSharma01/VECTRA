@@ -78,9 +78,12 @@ export function verifyActionEffect(
   if (diffs.length > 0) {
     return { verified: true, confidence: 'high', signal: diffs.join(',') };
   }
-  // Scroll explicitly reports pixel delta even when outer window.scrollY stays 0 (inner Docs container)
+  // Scroll explicitly reports pixel delta or PDF page step even when outer window.scrollY stays 0
   if (action.type === 'scroll' && /\(\d+px\)/.test(execResult.message)) {
     return { verified: true, confidence: 'high', signal: 'inner_scroll_delta' };
+  }
+  if (action.type === 'scroll' && /(?:to|on)\s+page\s+\d+\s+of\s+\d+/i.test(execResult.message)) {
+    return { verified: true, confidence: 'high', signal: 'pdf_page_changed' };
   }
   // Navigation actions must change URL or title
   if (action.type === 'navigate' || action.type === 'go_back' || action.type === 'go_forward') {

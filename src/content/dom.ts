@@ -3,6 +3,7 @@ import { distanceToRect, scoreLabelMatch } from '../shared/matching';
 import { isSensitiveFieldHint, redactSecrets } from '../shared/safety';
 import { isMetricOrStatusText } from '../shared/visual-target';
 import type { DomElementInfo, DomSnapshot, ElementRect } from '../shared/types';
+import { detectPdfPageIndicator, findPrimaryScrollContainer } from './adapters/scroll-helper';
 
 const MASK_ROOT_ID = 'vectra-mask-root';
 const IGNORED_HOST_IDS = new Set([
@@ -87,10 +88,50 @@ const CLICKABLE_ANCESTOR_SELECTOR = [
   '[contenteditable=""]',
 ].join(',');
 
+function getAssociatedLabelText(el: Element): string {
+  const labelledBy = el.getAttribute('aria-labelledby');
+  if (labelledBy) {
+    const parts = labelledBy
+      .split(/\s+/)
+      .map((id) => document.getElementById(id)?.textContent?.replace(/\s+/g, ' ').trim() || '')
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join(' ').slice(0, 120);
+  }
+  const id = (el as HTMLElement).id;
+  if (id) {
+    try {
+      const lbl = document.querySelector(`label[for="${CSS.escape(id)}"]`);
+      const txt = lbl?.textContent?.replace(/\s+/g, ' ').trim();
+      if (txt) return txt.slice(0, 120);
+    } catch {
+      // ignore invalid CSS escape
+    }
+  }
+  const parentLbl = el.closest('label');
+  const pTxt = parentLbl?.textContent?.replace(/\s+/g, ' ').trim();
+  return pTxt ? pTxt.slice(0, 120) : '';
+}
+
+function isNonSensitiveTextValueField(el: Element): el is HTMLInputElement | HTMLTextAreaElement {
+  if (!(el instanceof HTMLInputElement) && !(el instanceof HTMLTextAreaElement)) return false;
+  if (el instanceof HTMLInputElement) {
+    if (el.type === 'password' || el.type === 'hidden') return false;
+  }
+  return !isSensitiveFieldHint({
+    type: el instanceof HTMLInputElement ? el.type : 'textarea',
+    name: el.name,
+    id: el.id,
+    autocomplete: el.autocomplete,
+    ariaLabel: el.getAttribute('aria-label') ?? undefined,
+    placeholder: el.placeholder,
+  });
+}
+
 function getElementMatchStrings(el: Element): string[] {
   const candidates: string[] = [];
   const aria = el.getAttribute('aria-label');
   const title = el.getAttribute('title');
+  const tooltip = el.getAttribute('data-tooltip') || el.getAttribute('data-title');
   const placeholder =
     el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
       ? el.placeholder
@@ -98,12 +139,31 @@ function getElementMatchStrings(el: Element): string[] {
   const readable = getReadableText(el);
   if (aria) candidates.push(aria);
   if (title) candidates.push(title);
+  if (tooltip) candidates.push(tooltip);
   if (placeholder) candidates.push(placeholder);
   if (readable) candidates.push(readable);
-  if (el instanceof HTMLInputElement && (el.type === 'button' || el.type === 'submit' || el.type === 'reset') && el.value) {
+  if (
+    el instanceof HTMLInputElement &&
+    (el.type === 'button' || el.type === 'submit' || el.type === 'reset') &&
+    el.value
+  ) {
     candidates.push(el.value);
   }
+  // Include live .value of non-sensitive text/search/title inputs & textareas
+  // (e.g. Google Docs "Untitled document", Jira/GitHub/Notion/Figma titles, Gmail Subject!)
+  if (isNonSensitiveTextValueField(el)) {
+    const val = (el.value || '').trim();
+    if (val && val.length <= 160) {
+      candidates.push(val);
+    }
+    const assoc = getAssociatedLabelText(el);
+    if (assoc) candidates.push(assoc);
+  }
   return candidates;
+}
+
+export function getElementLabelScore(el: Element, targetLabel: string): number {
+  return getBestLabelScore(el, targetLabel);
 }
 
 function getBestLabelScore(el: Element, targetLabel: string): number {
@@ -243,48 +303,63 @@ function findBestElementByLabel(
   label: string,
   hintPoint?: { x: number; y: number }
 ): Element | null {
-  const candidates = collectVisibleInteractiveElements();
+  const indexed = collectVisibleInteractiveElements();
   const activeModal = getOpenCenteredModal();
-  let bestEl: Element | null = null;
-  let bestScore = 0;
+  const scorePool = (candidates: Element[]): { el: Element | null; score: number } => {
+    let bestEl: Element | null = null;
+    let bestScore = 0;
 
-  for (const el of candidates) {
-    if (isDisabledElement(el)) continue;
-    const r = el.getBoundingClientRect();
-    if (!isVisibleInViewport(el, r)) continue;
-    let score = getBestLabelScore(el, label);
-    const chipRemove = getChipRemoveLabel(el);
-    if (chipRemove) {
-      const chipScore = scoreLabelMatch(label, chipRemove);
-      if (chipScore > score) score = chipScore;
-    }
-    if (score < 35) continue;
+    for (const el of candidates) {
+      if (isDisabledElement(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (!isVisibleInViewport(el, r)) continue;
+      let score = getBestLabelScore(el, label);
+      const chipRemove = getChipRemoveLabel(el);
+      if (chipRemove) {
+        const chipScore = scoreLabelMatch(label, chipRemove);
+        if (chipScore > score) score = chipScore;
+      }
+      if (score < 35) continue;
 
-    // Strongly prefer elements inside an active centered modal over covered background rows
-    if (activeModal) {
-      score += activeModal.contains(el) ? 120 : -120;
-    }
+      // Strongly prefer elements inside an active centered modal over covered background rows
+      if (activeModal) {
+        score += activeModal.contains(el) ? 120 : -120;
+      }
 
-    // Slight preference for dedicated semantic controls over large row wrappers
-    if (el.matches('a[href], button, input, textarea, select, [role="button"], [role="link"], [role="tab"]')) {
-      score += 8;
-    }
-    if (r.width > window.innerWidth * 0.5 && r.height > 160) {
-      score -= 18;
-    }
-    // Use (x, y) as a proximity tiebreaker when duplicate labels exist (e.g. multiple Play / Like buttons)
-    if (hintPoint) {
-      const dist = Math.hypot(r.left + r.width / 2 - hintPoint.x, r.top + r.height / 2 - hintPoint.y);
-      score += Math.max(0, 35 - dist / 12);
-    }
+      // Slight preference for dedicated semantic controls over large row wrappers
+      if (el.matches('a[href], button, input, textarea, select, [role="button"], [role="link"], [role="tab"]')) {
+        score += 8;
+      }
+      if (r.width > window.innerWidth * 0.5 && r.height > 160) {
+        score -= 18;
+      }
+      // Use (x, y) as a proximity tiebreaker when duplicate labels exist (e.g. multiple Play / Like buttons)
+      if (hintPoint) {
+        const dist = Math.hypot(r.left + r.width / 2 - hintPoint.x, r.top + r.height / 2 - hintPoint.y);
+        score += Math.max(0, 35 - dist / 12);
+      }
 
-    if (score > bestScore) {
-      bestScore = score;
-      bestEl = el;
+      if (score > bestScore) {
+        bestScore = score;
+        bestEl = el;
+      }
     }
-  }
+    return { el: bestEl, score: bestScore };
+  };
 
-  return bestEl;
+  const first = scorePool(indexed);
+  if (first.el && first.score >= 70) return first.el;
+
+  // Live DOM fallback across ALL visible inputs/buttons/links/headings in case the element
+  // wasn't in the snapshot index (e.g. Google Docs title input, dynamic SPA controls, new modals).
+  const liveNodes = Array.from(
+    document.querySelectorAll(
+      'input:not([type="hidden"]), textarea, button, a[href], select, [role="button"], [role="link"], [role="tab"], [role="textbox"], [data-tooltip], [title]'
+    )
+  ).filter((el) => !isElementInsideVECTRA(el));
+  const second = scorePool(liveNodes);
+  if (second.el && second.score > first.score) return second.el;
+  return first.el;
 }
 
 function deepElementsFromPoint(x: number, y: number): Element[] {
@@ -950,6 +1025,30 @@ export function buildDomSnapshot(opts: {
     : openModal
       ? 'MODAL DIALOG OPEN — interact ONLY with controls inside the open dialog (or press Escape to close it); do NOT click background rows.'
       : '';
+  const pdfInfo = detectPdfPageIndicator();
+  if (pdfInfo) {
+    extraNotes.push(
+      `PDF VIEWER: Currently on page ${pdfInfo.current} of ${pdfInfo.total}${
+        pdfInfo.current < pdfInfo.total
+          ? ` (${pdfInfo.total - pdfInfo.current} more page(s) below — NOT at the end of the file! Scroll down or advance to page ${pdfInfo.current + 1}.)`
+          : ' (last page).'
+      }`
+    );
+  }
+  const innerScroll =
+    window.scrollY <= 2 &&
+    (document.documentElement.scrollHeight <= window.innerHeight + 20 || pdfInfo !== null)
+      ? (findPrimaryScrollContainer('any', false) as HTMLElement | null)
+      : null;
+  const effScrollX = innerScroll ? Math.round(innerScroll.scrollLeft) : Math.round(window.scrollX);
+  const effScrollY = innerScroll ? Math.round(innerScroll.scrollTop) : Math.round(window.scrollY);
+  const effScrollHeight = innerScroll
+    ? Math.round(innerScroll.scrollHeight)
+    : Math.round(document.documentElement.scrollHeight);
+  const effScrollWidth = innerScroll
+    ? Math.round(innerScroll.scrollWidth)
+    : Math.round(document.documentElement.scrollWidth);
+
   const isCodingPage = isCodingProblemUrl(location.href);
   const combinedExcerpt = [modalNote, ...extraNotes, isCodingPage ? '' : textParts.join(' ')]
     .filter(Boolean)
@@ -962,10 +1061,10 @@ export function buildDomSnapshot(opts: {
     viewport: {
       width: window.innerWidth,
       height: window.innerHeight,
-      scrollX: Math.round(window.scrollX),
-      scrollY: Math.round(window.scrollY),
-      scrollHeight: Math.round(document.documentElement.scrollHeight),
-      scrollWidth: Math.round(document.documentElement.scrollWidth),
+      scrollX: effScrollX,
+      scrollY: effScrollY,
+      scrollHeight: effScrollHeight,
+      scrollWidth: effScrollWidth,
     },
     elements,
     pageTextExcerpt: redactSecrets(combinedExcerpt.slice(0, isCodingPage ? 10500 : 3600)),

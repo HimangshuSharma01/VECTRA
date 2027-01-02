@@ -360,12 +360,31 @@ export interface TranscriptEntry {
   tabUrl?: string;
 }
 
+import type { GestureBinding, GestureKind } from './gesture-control';
+
 export interface GeneratedMedia {
   dataUrl: string;
   prompt: string;
-  kind: 'nano-banana' | 'diagram';
+  kind: 'nano-banana' | 'diagram' | 'toolkit' | 'pdf';
+  filename?: string;
+  mimeType?: string;
   svg?: string;
   createdAt: number;
+}
+
+/** Lightweight metadata stored in SessionState (actual dataUrls live in memory per chat). */
+export interface DownloadEntry {
+  id: string;
+  filename: string;
+  mimeType: string;
+  kind: 'pdf' | 'image' | 'diagram';
+  label: string;
+  sizeBytes: number;
+  sizeLabel: string;
+  createdAt: number;
+  pageCount?: number;
+  width?: number;
+  height?: number;
 }
 
 export interface ExecutionMetrics {
@@ -399,7 +418,7 @@ export interface LiveCaptionState {
   updatedAt: number;
 }
 
-import type { GestureBinding, GestureKind } from './gesture-control';
+import type { LocalMediaJob } from './jellykit';
 import type { PersonalMemory } from './personal-memory';
 import type { VectraSkill } from './skills';
 
@@ -431,6 +450,8 @@ export interface SessionState {
   metrics?: ExecutionMetrics;
   lastScreenshotDataUrl?: string | null;
   lastGeneratedMedia?: GeneratedMedia | null;
+  downloads?: DownloadEntry[];
+  openDownloadsSeq?: number;
   liveAudioMutedForPrivacy?: boolean;
   undoAvailable?: number;
   macros?: Array<{
@@ -515,12 +536,16 @@ export type ExtMessage =
   | { type: 'VECTRA_SET_DOCK_ANCHOR'; anchor: DockAnchor }
   | { type: 'VECTRA_OPEN_SIDEPANEL' }
   | { type: 'VECTRA_OPEN_OPTIONS' }
+  | { type: 'VECTRA_OPEN_WORKFLOWS'; macroId?: string }
+  | { type: 'VECTRA_MACROS_UPDATED' }
   | { type: 'VECTRA_OPEN_MIC_PERMISSION' }
   | { type: 'VECTRA_OPEN_CAMERA_PERMISSION' }
   | { type: 'VECTRA_CLEAR_HISTORY' }
   | { type: 'VECTRA_CLEAR_ANNOTATIONS' }
   | { type: 'VECTRA_DISMISS_ALL' }
   | { type: 'VECTRA_PASTE_LAST_IMAGE' }
+  | { type: 'VECTRA_GET_DOWNLOAD_FILE'; id: string }
+  | { type: 'VECTRA_CLEAR_DOWNLOADS' }
   | { type: 'VECTRA_RUN_PRESET_DIAGRAM'; kind: 'p-vs-np' | 'ml-types' | 'system-arch' }
   | { type: 'VECTRA_SOLVE_MAZE_NOW' }
   | { type: 'VECTRA_RESUME_HANDOFF' }
@@ -579,6 +604,7 @@ export type ExtMessage =
   // Background -> Content
   | { type: 'CONTENT_STATE_SYNC'; state: SessionState; settings?: Partial<VectraSettings> }
   | { type: 'CONTENT_SET_OVERLAY'; visible: boolean }
+  | { type: 'CONTENT_SET_CAPTURE_STEALTH'; hidden: boolean }
   | { type: 'CONTENT_FOCUS_INPUT' }
   | { type: 'CONTENT_TOGGLE_MINI_CHAT' }
   | { type: 'CONTENT_SNAPSHOT'; showMarks: boolean; maskPasswords: boolean; customSelectors: string[] }
@@ -598,6 +624,11 @@ export type ExtMessage =
       maxWidth?: number;
     }
   | { type: 'CONTENT_ATTACH_FILE'; attachments: MediaAttachment[] }
+  | { type: 'CONTENT_GMAIL_COMPOSE'; to?: string; subject?: string; body?: string }
+  | { type: 'CONTENT_GMAIL_SEND' }
+  | { type: 'CONTENT_CHESS_INSPECT' }
+  | { type: 'CONTENT_CHESS_HINT'; maxDepth?: number; timeBudgetMs?: number }
+  | { type: 'CONTENT_CHESS_MOVE'; maxDepth?: number; timeBudgetMs?: number }
   | { type: 'CONTENT_VOICE_CONTROL'; command: 'start' | 'stop' }
   | { type: 'SIDEPANEL_VOICE_CONTROL'; command: 'start' | 'stop' }
   | { type: 'SIDEPANEL_ACTION_CONTROL'; command: 'open' | 'close'; translateLang?: string }
@@ -671,6 +702,7 @@ export type ExtMessage =
   | { type: 'OFFSCREEN_START_CAMERA' }
   | { type: 'OFFSCREEN_STOP_CAMERA' }
   | { type: 'OFFSCREEN_CAMERA_SNAP'; prompt?: string; attachOnly?: boolean }
+  | { type: 'OFFSCREEN_PROCESS_MEDIA_JOB'; job: LocalMediaJob; attachments: MediaAttachment[] }
   | { type: 'OFFSCREEN_EVENT'; event: OffscreenEvent };
 
 export type OffscreenEvent =

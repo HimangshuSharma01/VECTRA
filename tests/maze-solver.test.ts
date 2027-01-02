@@ -430,3 +430,233 @@ test('solveMazeFromImageData prefers complete visible maze over clipped partial 
   assert.ok(res.bounds);
   assert.ok(res.bounds.y + res.bounds.h < 560, `picked clipped lower maze instead of complete upper maze: ${JSON.stringify(res.bounds)}`);
 });
+
+test('solveMazeFromImageData finds true 12-o-clock entrance even with stray outer line and occluded bottom bar', () => {
+  const W = 540;
+  const H = 480;
+  const data = new Uint8ClampedArray(W * H * 4);
+  fillRect(data, W, 0, 0, W, H, 255, 255, 255);
+
+  const cx = 250;
+  const cy = 225;
+  const rOuter = 190;
+  const rMid = 128;
+  const rInner = 58;
+  const t = 6;
+
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const dx = x - cx;
+      const dy = y - cy;
+      const r = Math.hypot(dx, dy);
+      const deg = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
+      const onOuter = Math.abs(r - rOuter) <= t / 2 && !(deg >= 262 && deg <= 278);
+      const onMid = Math.abs(r - rMid) <= t / 2 && !(deg >= 82 && deg <= 98);
+      const onInner = Math.abs(r - rInner) <= t / 2 && !(deg >= 352 || deg <= 8);
+      const spoke =
+        (Math.abs(deg - 180) < 1.8 && r > rMid && r < rOuter) ||
+        (Math.abs(deg - 135) < 1.8 && r > rMid && r < rOuter) ||
+        (Math.abs(deg - 215) < 1.8 && r > rInner && r < rMid);
+      if (onOuter || onMid || onInner || spoke) {
+        const i = (y * W + x) * 4;
+        data[i] = 0;
+        data[i + 1] = 0;
+        data[i + 2] = 0;
+        data[i + 3] = 255;
+      }
+    }
+  }
+  // Stray diagonal line outside the right side (simulating bad prior annotation)
+  for (let s = 0; s <= 240; s++) {
+    const lx = Math.round(410 + (s / 240) * 105);
+    const ly = Math.round(25 + (s / 240) * 260);
+    fillRect(data, W, lx, ly, 3, 3, 0, 0, 0);
+  }
+  // Solid black footer strip partially occluded by a rounded white UI pill on bottom rows
+  fillRect(data, W, 65, 452, 370, 22, 0, 0, 0);
+  fillRect(data, W, 110, 466, 130, 12, 235, 240, 245);
+
+  const res = solveMazeFromImageData({ width: W, height: H, data });
+  assert.equal(res.ok, true, res.message);
+  assert.match(res.message, /outer entrance to center/i, res.message);
+  const startPx = { x: (res.points[0]![0] / 1000) * W, y: (res.points[0]![1] / 1000) * H };
+  const endPx = {
+    x: (res.points[res.points.length - 1]![0] / 1000) * W,
+    y: (res.points[res.points.length - 1]![1] / 1000) * H,
+  };
+  assert.ok(Math.abs(startPx.x - cx) < 28 && startPx.y < cy - rOuter + 28, `expected 12-o-clock start, got ${JSON.stringify(startPx)}`);
+  assert.ok(Math.hypot(endPx.x - cx, endPx.y - cy) < rInner, `expected center end, got ${JSON.stringify(endPx)}`);
+});
+
+test('solveMazeFromImageData never returns a fake 2-waypoint line when a dark chat card sits in bottom-right corner', () => {
+  const W = 560;
+  const H = 480;
+  const data = new Uint8ClampedArray(W * H * 4);
+  fillRect(data, W, 0, 0, W, H, 255, 255, 255);
+
+  const cx = 250;
+  const cy = 225;
+  const rOuter = 190;
+  const rMid = 128;
+  const rInner = 58;
+  const t = 6;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const dx = x - cx;
+      const dy = y - cy;
+      const r = Math.hypot(dx, dy);
+      const deg = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
+      const onOuter = Math.abs(r - rOuter) <= t / 2 && !(deg >= 262 && deg <= 278);
+      const onMid = Math.abs(r - rMid) <= t / 2 && !(deg >= 82 && deg <= 98);
+      const onInner = Math.abs(r - rInner) <= t / 2 && !(deg >= 352 || deg <= 8);
+      const spoke =
+        (Math.abs(deg - 180) < 1.8 && r > rMid && r < rOuter) ||
+        (Math.abs(deg - 135) < 1.8 && r > rMid && r < rOuter) ||
+        (Math.abs(deg - 215) < 1.8 && r > rInner && r < rMid);
+      if (onOuter || onMid || onInner || spoke) {
+        const i = (y * W + x) * 4;
+        data[i] = 0;
+        data[i + 1] = 0;
+        data[i + 2] = 0;
+        data[i + 3] = 255;
+      }
+    }
+  }
+  // Dark floating chat panel overlapping bottom-right corner + thin scrollbar on right edge
+  fillRect(data, W, 420, 290, 130, 180, 22, 24, 30);
+  fillRect(data, W, 542, 30, 4, 210, 160, 165, 175);
+
+  const res = solveMazeFromImageData({ width: W, height: H, data });
+  if (res.ok) {
+    assert.ok(res.points.length >= 4, `fake short line returned: ${JSON.stringify(res)}`);
+    assert.match(res.message, /outer entrance to center/i, res.message);
+    const startPx = { x: (res.points[0]![0] / 1000) * W, y: (res.points[0]![1] / 1000) * H };
+    assert.ok(startPx.x < cx + 50, `escaped into right white margin: ${JSON.stringify(startPx)}`);
+  }
+});
+
+test('solveMazeFromImageData solves 2-gap circular maze even when center circle is closed', () => {
+  const W = 460;
+  const H = 460;
+  const data = new Uint8ClampedArray(W * H * 4);
+  fillRect(data, W, 0, 0, W, H, 255, 255, 255);
+
+  const cx = 230;
+  const cy = 230;
+  const rOuter = 175;
+  const rMid = 115;
+  const rInner = 52;
+  const t = 6;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const dx = x - cx;
+      const dy = y - cy;
+      const r = Math.hypot(dx, dy);
+      const deg = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
+      const onOuter =
+        Math.abs(r - rOuter) <= t / 2 &&
+        !(deg >= 262 && deg <= 278) &&
+        !(deg >= 82 && deg <= 98);
+      const onMid =
+        Math.abs(r - rMid) <= t / 2 &&
+        !(deg >= 172 && deg <= 188) &&
+        !(deg >= 352 || deg <= 8);
+      // Solid filled center disk (no center goal room!)
+      const solidCenter = r <= rInner;
+      const spoke =
+        (Math.abs(deg - 230) < 1.8 && r > rMid && r < rOuter) ||
+        (Math.abs(deg - 45) < 1.8 && r > rMid && r < rOuter) ||
+        (Math.abs(deg - 135) < 1.8 && r > rInner && r < rMid);
+      if (onOuter || onMid || solidCenter || spoke) {
+        const i = (y * W + x) * 4;
+        data[i] = 0;
+        data[i + 1] = 0;
+        data[i + 2] = 0;
+        data[i + 3] = 255;
+      }
+    }
+  }
+
+  const res = solveMazeFromImageData({ width: W, height: H, data });
+  assert.equal(res.ok, true, res.message);
+  assert.ok(res.points.length >= 6);
+  const start = res.points[0]!;
+  const end = res.points[res.points.length - 1]!;
+  assert.ok(start[1] < 200, `expected top outer entrance, got ${start}`);
+  assert.ok(end[1] > 800, `expected bottom outer exit, got ${end}`);
+});
+
+test('solveMazeFromImageData solves inverted dark-mode maze (white walls on dark background)', () => {
+  const W = 400;
+  const H = 400;
+  const data = new Uint8ClampedArray(W * H * 4);
+  // Dark background
+  fillRect(data, W, 0, 0, W, H, 16, 18, 22);
+
+  const mx = 80;
+  const my = 80;
+  const size = 240;
+  // Bright white walls on dark corridor interior
+  fillRect(data, W, mx, my, size, 6, 240, 242, 245);
+  fillRect(data, W, mx, my + size - 6, size, 6, 240, 242, 245);
+  fillRect(data, W, mx, my, 6, size, 240, 242, 245);
+  fillRect(data, W, mx + size - 6, my, 6, size, 240, 242, 245);
+  // Top-left entrance & bottom-right exit
+  fillRect(data, W, mx + 24, my, 24, 6, 16, 18, 22);
+  fillRect(data, W, mx + size - 48, my + size - 6, 24, 6, 16, 18, 22);
+  // Internal walls
+  fillRect(data, W, mx + 6, my + 60, 170, 6, 240, 242, 245);
+  fillRect(data, W, mx + 64, my + 120, 170, 6, 240, 242, 245);
+  fillRect(data, W, mx + 6, my + 180, 170, 6, 240, 242, 245);
+
+  const res = solveMazeFromImageData({ width: W, height: H, data });
+  assert.equal(res.ok, true, res.message);
+  assert.ok(res.points.length >= 4);
+  assert.ok(res.points[0]![1] < 280, `unexpected start ${res.points[0]}`);
+  assert.ok(res.points[res.points.length - 1]![1] > 720, `unexpected end ${res.points[res.points.length - 1]}`);
+});
+
+test('solveMazeFromImageData handles circular maze cropped right up to y=0 with bottom bar and dock pill', () => {
+  const W = 560;
+  const H = 410;
+  const data = new Uint8ClampedArray(W * H * 4);
+  fillRect(data, W, 0, 0, W, H, 255, 255, 255);
+
+  const cx = 270;
+  const cy = 194;
+  const rOuter = 190;
+  const rMid = 128;
+  const rInner = 58;
+  const t = 6;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const dx = x - cx;
+      const dy = y - cy;
+      const r = Math.hypot(dx, dy);
+      const deg = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
+      const onOuter = Math.abs(r - rOuter) <= t / 2 && !(deg >= 262 && deg <= 278);
+      const onMid = Math.abs(r - rMid) <= t / 2 && !(deg >= 82 && deg <= 98);
+      const onInner = Math.abs(r - rInner) <= t / 2 && !(deg >= 352 || deg <= 8);
+      const spoke =
+        (Math.abs(deg - 180) < 1.8 && r > rMid && r < rOuter) ||
+        (Math.abs(deg - 135) < 1.8 && r > rMid && r < rOuter) ||
+        (Math.abs(deg - 215) < 1.8 && r > rInner && r < rMid);
+      if (onOuter || onMid || onInner || spoke) {
+        const i = (y * W + x) * 4;
+        data[i] = 0;
+        data[i + 1] = 0;
+        data[i + 2] = 0;
+        data[i + 3] = 255;
+      }
+    }
+  }
+  // Thin black horizontal strip at bottom + collapsed vertical dock pill on bottom-right
+  fillRect(data, W, 80, 396, 380, 12, 0, 0, 0);
+  fillRect(data, W, 526, 300, 20, 96, 28, 30, 36);
+
+  const res = solveMazeFromImageData({ width: W, height: H, data });
+  assert.equal(res.ok, true, res.message);
+  assert.match(res.message, /outer entrance to center/i, res.message);
+  const startPx = { x: (res.points[0]![0] / 1000) * W, y: (res.points[0]![1] / 1000) * H };
+  assert.ok(Math.abs(startPx.x - cx) < 28 && startPx.y < 30, `expected top gap at y=0, got ${JSON.stringify(startPx)}`);
+});

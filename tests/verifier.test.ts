@@ -33,4 +33,11 @@ test('verifyActionEffect verifies real DOM/scroll/value changes and flags silent
 
   const innerScroll = verifyActionEffect({ type: 'scroll', direction: 'down' }, before, afterSame, { ok: true, message: 'Scrolled down (735px)' });
   assert.equal(innerScroll.verified, true);
+
+  const pdfStep = verifyActionEffect({ type: 'scroll', direction: 'down' }, before, afterSame, {
+    ok: true,
+    message: 'Scrolled PDF down to page 2 of 10',
+  });
+  assert.equal(pdfStep.verified, true);
+  assert.equal(pdfStep.signal, 'pdf_page_changed');
 });

@@ -1,3 +1,4 @@
+import { VECTRA_IDENTITY_RULE } from './identity';
 import { splitCombinedShortcut } from './keyboard';
 import type { AgentAction, AgentMode, DomSnapshot, TabInfoSummary } from './types';
 
@@ -10,6 +11,7 @@ export function buildSystemPrompt(mode: AgentMode, customExtra?: string, compact
         : 'MODE=DRIVE: You may click, type, select, scroll, press, navigate, go_back, wait, ask_user, done.';
     const extra = customExtra?.trim() ? `\nEXTRA: ${customExtra.trim().slice(0, 240)}` : '';
     return `You are VECTRA, a browser control agent.${osNote}
+${VECTRA_IDENTITY_RULE}
 Reply ONLY with JSON lines (one JSON object per line, NO markdown, NO prose).
 ${modeRule}
 Actions:
@@ -42,6 +44,7 @@ Example (open a different website):
   }
 
   const base = `You are VECTRA, a fast, careful voice-and-screen AI browser agent.${osNote}
+${VECTRA_IDENTITY_RULE}
 You observe the user's active browser tab through BOTH:
 1. A compact structured DOM element list with numeric IDs ([1], [2], ...), tag/role, text, aria-label, value, and normalized viewport coords [x,y] in 0..1000.
 2. When vision is enabled, a screenshot of the visible viewport (with password/sensitive fields masked out for privacy).
@@ -155,7 +158,7 @@ CURRENT MODE: GUIDE (TEACH & SHOW — DO NOT TAKE CONTROL)
 - DO NOT emit click, double_click, type, select, press, navigate, go_back, go_forward, reload, new_tab, switch_tab, or close_tab!
 - Instead, visually teach the user using "clear_annotations", "find_text" (for locating words/numbers like "India" or "2026"!), "highlight", "arrow" (with clear "label" title + "detail" popup explanation when asked what an icon/button does!), "annotate", and "draw_path" (for tracing paths, routes, mazes, or step-by-step directional arrows directly on top of videos/images/pages!).
 - Example: if asked "what does the microphone button do?", emit {"type":"arrow","id":<mic_id>,"label":"Microphone","detail":"Click this icon to speak your prompt instead of typing it."} and {"type":"done","summary":"Explained the microphone button."}.
-- Example: if asked to solve a maze, trace a maze, or "give me a guide through this/that" while a maze image is visible on screen, ALWAYS emit {"type":"solve_maze","label":"Solved Maze"} and {"type":"done","summary":"Solved and traced the exact maze path."} — NEVER guess maze points with draw_path!
+- Example: if asked to solve a maze, draw the maze, map out a maze, trace a maze, or "give me a guide through this/that" while a maze image is visible on screen, ALWAYS emit {"type":"solve_maze","label":"Solved Maze"} and {"type":"done","summary":"Solved and traced the exact maze path."} — NEVER guess maze points with draw_path!
 - Marking details INSIDE a <video> or livestream frame (game HUD, elimination/kill counter, minimap, health bar, scoreboard, on-screen ad graphic, face, or object): those have NO DOM element! Do NOT pass the <video> id and do NOT emit "click" — read the exact normalized (0..1000) coordinates directly from the attached screenshot and emit {"type":"highlight","x":<0..1000>,"y":<0..1000>,"width":<40..220>,"height":<30..160>,"label":"<concise title>","style":"circle","detail":"<what is shown>"} (optionally with an "arrow" at the same coords).
 - You may use "scroll" gently if needed to bring a section into view before pointing at it.
 - Speak clear, concise instructions in "say" so the user knows exactly what to click or do, then finish with "done" (or "ask_user" if waiting for them to complete a step).`
@@ -212,10 +215,29 @@ export function formatSnapshotForPrompt(
   }
 
   if (tabs.length > 1) {
+    const limit = compact ? 8 : 25;
+    const titleCap = compact ? 42 : 64;
+    const goalKws = extractGoalKeywords(userGoal);
+    const rankedTabs = tabs
+      .map((t, idx) => {
+        let rank = 0;
+        if (t.active) rank += 10_000;
+        if (userGoal && isTabRelevantToGoal(t, userGoal)) rank += 500;
+        if (goalKws.length > 0) {
+          const hay = `${t.title} ${t.url}`.toLowerCase();
+          for (const kw of goalKws) {
+            if (hay.includes(kw)) rank += 100;
+          }
+        }
+        return { t, idx, rank };
+      })
+      .sort((a, b) => b.rank - a.rank || a.idx - b.idx)
+      .slice(0, limit)
+      .map((x) => x.t);
+    const label = compact ? 'TABS' : 'OPEN TABS (shielded tabs hidden)';
     lines.push(
-      `TABS: ${tabs
-        .slice(0, compact ? 5 : 12)
-        .map((t) => `[${t.id}${t.active ? '*' : ''}] "${(t.title || t.url).slice(0, 28)}"`)
+      `${label}: ${rankedTabs
+        .map((t) => `[${t.id}${t.active ? '*' : ''}] "${(t.title || t.url).slice(0, titleCap)}"`)
         .join(' | ')}`
     );
   }
@@ -971,6 +993,10 @@ const KNOWN_SITE_URLS: Record<string, string> = {
   mermaid: 'https://mermaid.live/edit',
   'mermaid live': 'https://mermaid.live/edit',
   'mermaid.live': 'https://mermaid.live/edit',
+  jellykit: 'https://jellykit.net',
+  gelkit: 'https://jellykit.net',
+  'jelly kit': 'https://jellykit.net',
+  'jellykit.net': 'https://jellykit.net',
   photopea: 'https://www.photopea.com',
   pixlr: 'https://pixlr.com/editor/',
   'three.js editor': 'https://threejs.org/editor/',
@@ -1208,10 +1234,332 @@ const ORDINAL_TAB_INDEX: Record<string, number> = {
   last: -1,
 };
 
+const TAB_QUERY_STOP_WORDS = new Set([
+  'the',
+  'my',
+  'our',
+  'your',
+  'a',
+  'an',
+  'of',
+  'about',
+  'with',
+  'for',
+  'on',
+  'in',
+  'at',
+  'to',
+  'from',
+  'regarding',
+  'related',
+  'tab',
+  'tabs',
+  'page',
+  'pages',
+  'open',
+  'opened',
+  'active',
+  'existing',
+  'other',
+  'another',
+  'browser',
+  'window',
+  'called',
+  'named',
+  'titled',
+  'labeled',
+  'labelled',
+  'site',
+  'website',
+  'that',
+  'this',
+  'one',
+  'me',
+  'back',
+  'over',
+  'up',
+  'it',
+  'is',
+  'are',
+  'be',
+  'has',
+  'have',
+  'there',
+  'can',
+  'could',
+  'would',
+  'should',
+  'please',
+  'just',
+]);
+
+const ACRONYM_STOP_WORDS = new Set([
+  'of',
+  'and',
+  'the',
+  'in',
+  'on',
+  'for',
+  'to',
+  'a',
+  'an',
+  'at',
+  'by',
+  'with',
+  'or',
+  'as',
+]);
+
+const GENERIC_GOAL_TAB_WORDS = new Set([
+  'video',
+  'videos',
+  'audio',
+  'music',
+  'song',
+  'songs',
+  'chat',
+  'message',
+  'messages',
+  'dm',
+  'dms',
+  'post',
+  'posts',
+  'profile',
+  'comment',
+  'comments',
+  'feed',
+  'home',
+  'inbox',
+  'mail',
+  'email',
+  'draft',
+  'compose',
+  'doc',
+  'docs',
+  'document',
+  'file',
+  'files',
+  'image',
+  'images',
+  'photo',
+  'photos',
+  'picture',
+  'pictures',
+  'link',
+  'links',
+  'search',
+  'find',
+  'show',
+  'read',
+  'check',
+  'look',
+  'see',
+  'view',
+  'close',
+  'go',
+  'move',
+  'next',
+  'prev',
+  'previous',
+  'first',
+  'last',
+  'new',
+  'edit',
+  'save',
+  'send',
+  'write',
+  'type',
+  'click',
+  'scroll',
+  'zoom',
+  'play',
+  'pause',
+  'stop',
+  'mute',
+  'help',
+  'explain',
+  'summarize',
+  'summary',
+  'tell',
+  'what',
+  'where',
+  'when',
+  'who',
+  'why',
+  'how',
+  'here',
+  'want',
+  'need',
+  'still',
+  'also',
+  'already',
+  'now',
+  'then',
+  'and',
+  'not',
+  'dont',
+  'cant',
+  'yes',
+  'no',
+  'okay',
+  'ok',
+  'thanks',
+  'notes',
+  'note',
+  'list',
+  'menu',
+  'settings',
+  'setting',
+  'button',
+  'box',
+  'bar',
+  'screen',
+  'web',
+  'app',
+  'google',
+  'youtube',
+  'lecture',
+  'lectures',
+  'tutorial',
+  'tutorials',
+]);
+
+function stemTabToken(raw: string): string {
+  const t = raw.toLowerCase();
+  if (t === 'matrices') return 'matrix';
+  if (t === 'indices') return 'index';
+  if (t === 'vertices') return 'vertex';
+  if (t.length >= 5 && t.endsWith('ies')) return `${t.slice(0, -3)}y`;
+  if (t.length >= 5 && /(?:ss|sh|ch|x|z|o)es$/.test(t)) return t.slice(0, -2);
+  if (t.length >= 4 && t.endsWith('s') && !t.endsWith('ss')) return t.slice(0, -1);
+  return t;
+}
+
+function splitTabWords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/[^a-z0-9]+/i)
+    .map((w) => w.trim())
+    .filter((w) => w.length > 0);
+}
+
+function tokenizeMeaningfulTabWords(text: string): string[] {
+  return splitTabWords(text).filter((w) => w.length >= 2 && !TAB_QUERY_STOP_WORDS.has(w));
+}
+
+function matchesTabAcronym(token: string, titleWords: string[]): boolean {
+  const clean = token.toLowerCase();
+  if (!/^[a-z]{3,7}$/.test(clean)) return false;
+  const sig = titleWords.filter((w) => /^[a-z]+$/.test(w) && !ACRONYM_STOP_WORDS.has(w));
+  if (sig.length < clean.length) return false;
+  for (let i = 0; i <= sig.length - clean.length; i++) {
+    let ok = true;
+    for (let j = 0; j < clean.length; j++) {
+      if (sig[i + j]![0] !== clean[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+function safePrefixMatch(a: string, b: string): boolean {
+  const minLen = Math.min(a.length, b.length);
+  const maxLen = Math.max(a.length, b.length);
+  if (minLen < 4 || maxLen === 0) return false;
+  if (minLen / maxLen < 0.65) return false;
+  return a.startsWith(b) || b.startsWith(a);
+}
+
+function scoreTabQueryToken(
+  token: string,
+  titleWords: string[],
+  titleStems: string[],
+  titleLower: string,
+  urlLower: string,
+  hostWords: string[]
+): number {
+  const stem = stemTabToken(token);
+  if (titleWords.includes(token) || hostWords.includes(token)) return 1.0;
+  if (titleStems.includes(stem)) return 0.95;
+  if (matchesTabAcronym(token, titleWords)) return 0.95;
+  for (let i = 0; i < titleWords.length; i++) {
+    if (safePrefixMatch(token, titleWords[i]!) || safePrefixMatch(stem, titleStems[i]!)) {
+      return 0.8;
+    }
+  }
+  for (const hw of hostWords) {
+    if (safePrefixMatch(token, hw)) return 0.8;
+  }
+  if (token.length >= 4 && (titleLower.includes(token) || urlLower.includes(token))) {
+    return 0.7;
+  }
+  return 0;
+}
+
+/**
+ * Checks whether an open unshielded tab's title/topic matches the user's goal
+ * (including singular/plural stems, safe prefixes, and acronyms like PDE ->
+ * Partial Differential Equations) so legitimate cross-tab switches are allowed
+ * even when the user does not say the word "tab" or the hostname.
+ */
+export function isTabRelevantToGoal(
+  tab: { title?: string; url?: string },
+  userGoal: string
+): boolean {
+  const goalTokens = tokenizeMeaningfulTabWords(userGoal).filter(
+    (w) => w.length >= 3 && !GENERIC_GOAL_TAB_WORDS.has(w)
+  );
+  if (goalTokens.length === 0) return false;
+
+  const titleWords = splitTabWords(tab.title ?? '');
+  if (titleWords.length === 0) return false;
+  const distinctTitle = titleWords.filter(
+    (w) => w.length >= 3 && !TAB_QUERY_STOP_WORDS.has(w) && !GENERIC_GOAL_TAB_WORDS.has(w)
+  );
+  const distinctStems = distinctTitle.map(stemTabToken);
+
+  for (const gt of goalTokens) {
+    if (matchesTabAcronym(gt, titleWords)) return true;
+    const gStem = stemTabToken(gt);
+    for (let i = 0; i < distinctTitle.length; i++) {
+      const tw = distinctTitle[i]!;
+      const ts = distinctStems[i]!;
+      if (gt === tw || gStem === ts) return true;
+      if (gt.length >= 4 && tw.length >= 4 && (safePrefixMatch(gt, tw) || safePrefixMatch(gStem, ts))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Concise cross-tab listing for Q&A prompts (includes unshielded tabs across
+ * all Chrome windows; shielded tabs MUST be filtered out before calling this).
+ */
+export function formatOpenTabsContext(tabs: TabInfoSummary[], maxTabs = 25): string {
+  if (tabs.length === 0) return '';
+  const shown = tabs.slice(0, maxTabs);
+  const lines = shown.map((t, idx) => {
+    const tag = t.active ? ' [active]' : '';
+    const title = (t.title || '(Untitled)').slice(0, 90);
+    const url = (t.url || '').slice(0, 140);
+    return `${idx + 1}. ${title}${tag}${url ? ` — ${url}` : ''}`;
+  });
+  const extra = tabs.length > maxTabs ? `\n...and ${tabs.length - maxTabs} more unshielded tab(s).` : '';
+  return `OPEN UNGUARDED TABS (${tabs.length} total; Tab Shield protected tabs are excluded):\n${lines.join('\n')}${extra}`;
+}
+
 /**
  * Detects pure tab-switching requests such as:
  *   "go to the YouTube tab"
- *   "switch to Gmail tab"
+ *   "go to the tab of partial differential equation"
+ *   "switch to the tab about ..."
+ *   "find the partial differential equation tab"
+ *   "open the PDE tab"
  *   "go back to the Amazon India tab"
  *   "switch to tab 2" / "go to the first tab"
  * Never matches "open a new tab ..." or compound tasks ("go to YouTube tab and pause").
@@ -1232,7 +1580,7 @@ export function resolveTabSwitchIntent(prompt: string): TabSwitchIntent | null {
 
   // Ordinal / numeric tab switch ("go to tab 2", "switch to the first tab", "last tab")
   const numMatch =
-    /^(?:(?:please|just|can\s+you|could\s+you)\s+)?(?:switch|go|head|jump|move|back|go\s+back|switch\s+back)\s+(?:to\s+)?(?:the\s+)?tab\s+(?:number\s+)?(\d+)$/i.exec(
+    /^(?:(?:please|just|can\s+you|could\s+you)\s+)?(?:switch|go|head|jump|move|back|go\s+back|switch\s+back|open|show(?:\s+me)?)\s+(?:to\s+)?(?:the\s+)?tab\s+(?:number\s+)?(\d+)$/i.exec(
       cleaned
     );
   if (numMatch?.[1]) {
@@ -1240,7 +1588,7 @@ export function resolveTabSwitchIntent(prompt: string): TabSwitchIntent | null {
     if (n >= 1 && n <= 99) return { kind: 'index', index: n, explicitTabWord: true };
   }
   const ordMatch =
-    /^(?:(?:please|just|can\s+you|could\s+you)\s+)?(?:switch|go|head|jump|move|back|go\s+back|switch\s+back)\s+(?:to\s+)?(?:the\s+)?(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|last)\s+tab$/i.exec(
+    /^(?:(?:please|just|can\s+you|could\s+you)\s+)?(?:switch|go|head|jump|move|back|go\s+back|switch\s+back|open|show(?:\s+me)?)\s+(?:to\s+)?(?:the\s+)?(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|last)\s+tab$/i.exec(
       cleaned
     );
   if (ordMatch?.[1]) {
@@ -1248,27 +1596,48 @@ export function resolveTabSwitchIntent(prompt: string): TabSwitchIntent | null {
     if (idx !== undefined) return { kind: 'index', index: idx, explicitTabWord: true };
   }
 
-  // Named tab switch ("go to the YouTube tab", "switch to Gmail tab", "switch back to Amazon")
-  const explicitMatch =
-    /^(?:(?:please|just|can\s+you|could\s+you)\s+)?(?:switch(?:\s+back)?|go(?:\s+back)?|head(?:\s+back)?|jump|move|focus|return|bring\s+me\s+back|take\s+me(?:\s+back)?)\s+(?:to\s+|over\s+to\s+|on\s+)?(?:the\s+|my\s+)?(.+?)\s+tab$/i.exec(
+  // Named tab switch with "tab" before topic:
+  // "go to the tab of partial differential equation", "switch to tab about PDE",
+  // "check the tab with lecture 3", "open the tab titled ..."
+  const tabOfMatch =
+    /^(?:(?:please|just|can\s+you|could\s+you)\s+)?(?:switch(?:\s+back)?|go(?:\s+back)?|head(?:\s+back)?|jump|move|focus|return|find|open(?:\s+up)?|show(?:\s+me)?|check|pull\s+up|bring(?:\s+me)?(?:\s+back|\s+up)?|take\s+me(?:\s+back)?)\s+(?:to\s+|over\s+to\s+|on\s+|at\s+)?(?:the\s+|my\s+|another\s+|other\s+)?(?:open\s+|active\s+|existing\s+)?tab\s+(?:of|about|with|for|on|named|titled|called|regarding|containing|showing|that\s+(?:has|shows|is\s+about))\s+(.+)$/i.exec(
       cleaned
     );
-  if (explicitMatch?.[1]) {
-    const q = explicitMatch[1].replace(/^(?:open|active|existing)\s+/i, '').trim();
-    if (q.length >= 1 && q.length <= 60) {
+  if (tabOfMatch?.[1]) {
+    const q = tabOfMatch[1]
+      .replace(/\s+(?:that\s+is\s+)?open(?:ed)?$/i, '')
+      .trim();
+    if (q.length >= 1 && q.length <= 100) {
       return { kind: 'query', query: q, explicitTabWord: true };
     }
   }
 
-  // Bare "switch to YouTube" / "switch back to Gmail" (without the word "tab"):
-  // only activates an existing tab if one is actually open — otherwise falls through to navigation!
+  // Named tab switch with "tab" after topic:
+  // "go to the YouTube tab", "find the partial differential equation tab", "open the PDE tab"
+  const explicitMatch =
+    /^(?:(?:please|just|can\s+you|could\s+you)\s+)?(?:switch(?:\s+back)?|go(?:\s+back)?|head(?:\s+back)?|jump|move|focus|return|find|open(?:\s+up)?|show(?:\s+me)?|check|pull\s+up|bring(?:\s+me)?(?:\s+back|\s+up)?|take\s+me(?:\s+back)?)\s+(?:to\s+|over\s+to\s+|on\s+)?(?:the\s+|my\s+|another\s+|other\s+)?(.+?)\s+tab$/i.exec(
+      cleaned
+    );
+  if (explicitMatch?.[1]) {
+    const q = explicitMatch[1].replace(/^(?:open|active|existing)\s+/i, '').trim();
+    if (q.length >= 1 && q.length <= 100) {
+      return { kind: 'query', query: q, explicitTabWord: true };
+    }
+  }
+
+  // Bare "switch to YouTube" / "switch back to Gmail" / "go to partial differential equations":
+  // only activates an existing unshielded tab if one genuinely matches — otherwise falls through!
   const implicitMatch =
-    /^(?:(?:please|just|can\s+you|could\s+you)\s+)?(?:switch(?:\s+back)?|go\s+back|return|head\s+back|bring\s+me\s+back|take\s+me\s+back)\s+(?:to\s+)?(?:the\s+|my\s+)?([a-z0-9][a-z0-9 ._-]{0,40})$/i.exec(
+    /^(?:(?:please|just|can\s+you|could\s+you)\s+)?(?:switch(?:\s+back)?|go(?:\s+back)?|return|head(?:\s+back)?|bring\s+me\s+back|take\s+me\s+back)\s+(?:to\s+)?(?:the\s+|my\s+)?([a-z0-9][a-z0-9 ._-]{0,80})$/i.exec(
       cleaned
     );
   if (implicitMatch?.[1]) {
     const q = implicitMatch[1].trim();
-    if (!/\b(drive|guide|previous|last|next|page|home)\b/i.test(q)) {
+    if (
+      !/\b(drive|guide|previous|last|next|page|home|compose|inbox|sent|drafts|settings|profile|top|bottom|menu|search|login|cart|checkout)\b/i.test(
+        q
+      )
+    ) {
       return { kind: 'query', query: q, explicitTabWord: false };
     }
   }
@@ -1278,6 +1647,8 @@ export function resolveTabSwitchIntent(prompt: string): TabSwitchIntent | null {
 
 /**
  * Deterministically picks the best matching open tab WITHOUT guessing randomly.
+ * Supports exact host/title matching plus singular/plural stems, safe prefixes,
+ * partial meaningful-token overlap, and acronyms (e.g. PDE -> Partial Differential Equations).
  * Returns null if no open tab genuinely matches the requested site/title.
  */
 export function matchOpenTab(
@@ -1312,6 +1683,7 @@ export function matchOpenTab(
     .split(/[^a-z0-9]+/i)
     .map((t) => t.trim())
     .filter((t) => t.length >= 2);
+  const qTokens = tokenizeMeaningfulTabWords(rawQuery);
   const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
   let best: OpenTabCandidate | null = null;
@@ -1326,6 +1698,9 @@ export function matchOpenTab(
     } catch {
       host = '';
     }
+    const titleWords = splitTabWords(title);
+    const titleStems = titleWords.map(stemTabToken);
+    const hostWords = splitTabWords(host);
 
     let score = 0;
     if (expectedHost && host) {
@@ -1345,6 +1720,28 @@ export function matchOpenTab(
       else if (title.includes(rawQuery)) score += 40;
       else if (tokens.length > 0 && tokens.every((tk) => new RegExp(`\\b${esc(tk)}\\b`, 'i').test(title))) {
         score += 45;
+      }
+    }
+
+    // Flexible semantic-lite token matching (singular/plural stems, safe prefixes, acronyms like PDE)
+    if (qTokens.length > 0) {
+      const perTokScores = qTokens.map((tk) =>
+        scoreTabQueryToken(tk, titleWords, titleStems, title, urlStr, hostWords)
+      );
+      const matched = perTokScores.filter((s) => s >= 0.7);
+      if (matched.length === qTokens.length) {
+        const avg = matched.reduce((a, b) => a + b, 0) / matched.length;
+        const allStrong = matched.every((s) => s >= 0.9);
+        score = Math.max(score, Math.round(45 + avg * 25 + (allStrong ? 15 : 0)));
+      } else if (
+        qTokens.length >= 2 &&
+        matched.length >= 2 &&
+        matched.length / qTokens.length >= 0.6
+      ) {
+        const avg = matched.reduce((a, b) => a + b, 0) / matched.length;
+        score = Math.max(score, Math.round(avg * 55 * (matched.length / qTokens.length)));
+      } else if (qTokens.length === 1 && perTokScores[0]! >= 0.8) {
+        score = Math.max(score, Math.round(perTokScores[0]! * 50));
       }
     }
 
@@ -1386,8 +1783,14 @@ export function resolveDirectNavigationIntent(
     /\bin\s+(?:a\s+|the\s+)?(?:new|next)\s+(?:browser\s+)?(?:tab|page)\b/i.test(cleaned) ||
     /^\s*(?:in\s+)?(?:a\s+)?new\s+tab\b/i.test(cleaned);
 
-  // Never hijack pure tab-switch commands ("go to the YouTube tab") as page navigations
-  if (!wantsNewTab && /\btab\s*$/i.test(cleaned)) {
+  // Never hijack pure tab-switch commands ("go to the YouTube tab", "open the tab of PDE") as page navigations
+  if (
+    !wantsNewTab &&
+    (/\btab\s*$/i.test(cleaned) ||
+      /\btab\s+(?:of|about|with|for|on|named|titled|called|regarding|containing|showing)\b/i.test(
+        cleaned
+      ))
+  ) {
     return null;
   }
 

@@ -1,6 +1,6 @@
 {
   "name": "vectra",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "VECTRA 2.0 — Virtual Execution, Control & Task Reasoning Agent (Chrome MV3 extension).",
   "type": "module",
   "license": "MIT",

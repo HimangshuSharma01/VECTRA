@@ -93,6 +93,10 @@ const mediaImg = document.getElementById('mediaImg') as HTMLImageElement;
 const copyMediaBtn = document.getElementById('copyMediaBtn') as HTMLButtonElement;
 const pasteMediaBtn = document.getElementById('pasteMediaBtn') as HTMLButtonElement;
 const downloadMediaBtn = document.getElementById('downloadMediaBtn') as HTMLButtonElement;
+const downloadsCard = document.getElementById('downloadsCard') as HTMLDivElement;
+const downloadsLabel = document.getElementById('downloadsLabel') as HTMLSpanElement;
+const downloadsList = document.getElementById('downloadsList') as HTMLDivElement;
+const clearDownloadsBtn = document.getElementById('clearDownloadsBtn') as HTMLButtonElement;
 const timeline = document.getElementById('timeline') as HTMLElement;
 const emptyState = document.getElementById('emptyState') as HTMLDivElement;
 const activityCard = document.getElementById('activityCard') as HTMLDivElement;
@@ -544,17 +548,76 @@ function render(state: SessionState, settings?: VectraSettings | null): void {
     planCard.classList.add('hidden');
   }
 
-  // Generated image / SVG diagram preview card with Copy, Paste, Download
+  // Generated image / SVG diagram / local toolkit result preview card with Copy, Paste, Download
   const media = state.lastGeneratedMedia;
   if (media?.dataUrl) {
-    mediaLabel.textContent =
-      media.kind === 'diagram' ? `Diagram · ${media.prompt.slice(0, 28)}` : 'Nano Banana Image';
-    if (mediaImg.src !== media.dataUrl) {
-      mediaImg.src = media.dataUrl;
+    const isPdf = media.kind === 'pdf' || media.mimeType === 'application/pdf';
+    if (isPdf) {
+      mediaLabel.textContent = `PDF · ${media.filename || media.prompt.slice(0, 28)}`;
+      mediaImg.classList.add('hidden');
+      copyMediaBtn.classList.add('hidden');
+      pasteMediaBtn.classList.add('hidden');
+    } else {
+      mediaLabel.textContent =
+        media.kind === 'diagram'
+          ? `Diagram · ${media.prompt.slice(0, 28)}`
+          : media.kind === 'toolkit'
+            ? media.filename || media.prompt.slice(0, 28)
+            : 'Nano Banana Image';
+      mediaImg.classList.remove('hidden');
+      copyMediaBtn.classList.remove('hidden');
+      pasteMediaBtn.classList.remove('hidden');
+      if (mediaImg.src !== media.dataUrl) {
+        mediaImg.src = media.dataUrl;
+      }
     }
     mediaCard.classList.remove('hidden');
   } else {
     mediaCard.classList.add('hidden');
+  }
+
+  // Per-chat Downloads area (PNG->PDF, compressed PDFs, passport photos, resized images)
+  const dlItems = state.downloads ?? [];
+  if (dlItems.length > 0) {
+    downloadsLabel.textContent = `Downloads (${dlItems.length})`;
+    downloadsList.innerHTML = '';
+    for (const item of dlItems) {
+      const row = document.createElement('div');
+      row.className = 'dl-row';
+      const meta = document.createElement('div');
+      meta.className = 'dl-meta';
+      const nm = document.createElement('span');
+      nm.className = 'dl-name';
+      nm.textContent = item.filename;
+      nm.title = item.filename;
+      const sub = document.createElement('span');
+      sub.className = 'dl-sub';
+      const tag = item.kind === 'pdf' ? 'PDF' : item.mimeType.replace('image/', '').toUpperCase();
+      const extra = item.pageCount ? ` · ${item.pageCount}p` : item.width && item.height ? ` · ${item.width}x${item.height}` : '';
+      sub.textContent = `${tag} · ${item.sizeLabel}${extra}`;
+      meta.append(nm, sub);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'text-btn';
+      btn.textContent = 'Download';
+      btn.onclick = () => {
+        void chrome.runtime
+          .sendMessage({ type: 'VECTRA_GET_DOWNLOAD_FILE', id: item.id })
+          .then((res) => {
+            const r = res as { ok?: boolean; dataUrl?: string; filename?: string } | undefined;
+            if (!r?.ok || !r.dataUrl) return;
+            const a = document.createElement('a');
+            a.href = r.dataUrl;
+            a.download = r.filename || item.filename;
+            a.click();
+          });
+      };
+      row.append(meta, btn);
+      downloadsList.appendChild(row);
+    }
+    downloadsCard.classList.remove('hidden');
+  } else {
+    downloadsCard.classList.add('hidden');
   }
 
   // Check if active provider needs key
@@ -1159,7 +1222,15 @@ function renderScorecard(state: SessionState): void {
     void chrome.runtime.sendMessage({ type: 'VECTRA_VERIFY_AUDIT' });
   };
 
-  toolRow.append(undoBtn, saveMacroBtn, auditBtn);
+  const manageWfBtn = document.createElement('button');
+  manageWfBtn.type = 'button';
+  manageWfBtn.className = 'suggest-btn';
+  manageWfBtn.textContent = 'Manage Workflows';
+  manageWfBtn.onclick = () => {
+    void chrome.runtime.sendMessage({ type: 'VECTRA_OPEN_WORKFLOWS' });
+  };
+
+  toolRow.append(undoBtn, saveMacroBtn, manageWfBtn, auditBtn);
   macroBox.appendChild(toolRow);
 
   if (state.macros && state.macros.length > 0) {
@@ -1206,6 +1277,13 @@ function renderScorecard(state: SessionState): void {
         lbl.title = macro.name;
         const acts = document.createElement('div');
         acts.className = 'wf-actions';
+        const editB = document.createElement('button');
+        editB.type = 'button';
+        editB.className = 'text-btn';
+        editB.textContent = 'Edit';
+        editB.onclick = () => {
+          void chrome.runtime.sendMessage({ type: 'VECTRA_OPEN_WORKFLOWS', macroId: macro.id });
+        };
         const renB = document.createElement('button');
         renB.type = 'button';
         renB.className = 'text-btn';
@@ -1230,7 +1308,7 @@ function renderScorecard(state: SessionState): void {
         delB.onclick = () => {
           void chrome.runtime.sendMessage({ type: 'VECTRA_DELETE_MACRO', id: macro.id });
         };
-        acts.append(renB, playB, delB);
+        acts.append(editB, renB, playB, delB);
         top.append(lbl, acts);
       }
 
@@ -1471,6 +1549,10 @@ async function mediaToPngBlob(dataUrl: string): Promise<Blob> {
   });
 }
 
+clearDownloadsBtn.addEventListener('click', () => {
+  void chrome.runtime.sendMessage({ type: 'VECTRA_CLEAR_DOWNLOADS' });
+});
+
 copyMediaBtn.addEventListener('click', async () => {
   const media = currentState?.lastGeneratedMedia;
   if (!media?.dataUrl) return;
@@ -1497,11 +1579,21 @@ downloadMediaBtn.addEventListener('click', async () => {
   const media = currentState?.lastGeneratedMedia;
   if (!media?.dataUrl) return;
   try {
-    const blob = await mediaToPngBlob(media.dataUrl);
+    const isPdf = media.kind === 'pdf' || media.mimeType === 'application/pdf';
+    const blob =
+      isPdf || media.kind === 'toolkit'
+        ? await (await fetch(media.dataUrl)).blob()
+        : await mediaToPngBlob(media.dataUrl);
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = media.kind === 'diagram' ? 'vectra-diagram.png' : 'vectra-nano-banana.png';
+    a.download =
+      media.filename ||
+      (isPdf
+        ? 'vectra-output.pdf'
+        : media.kind === 'diagram'
+          ? 'vectra-diagram.png'
+          : 'vectra-nano-banana.png');
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   } catch {

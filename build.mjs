@@ -18,6 +18,8 @@ function copyStaticAssets() {
   copyFile('src/sidepanel/sidepanel.css', path.join(outDir, 'sidepanel.css'));
   copyFile('src/options/options.html', path.join(outDir, 'options.html'));
   copyFile('src/options/options.css', path.join(outDir, 'options.css'));
+  copyFile('src/workflows/workflows.html', path.join(outDir, 'workflows.html'));
+  copyFile('src/workflows/workflows.css', path.join(outDir, 'workflows.css'));
   copyFile('src/offscreen/offscreen.html', path.join(outDir, 'offscreen.html'));
   copyFile('src/offscreen/pcm-worklet.js', path.join(outDir, 'pcm-worklet.js'));
   copyFile('src/permissions/mic.html', path.join(outDir, 'mic.html'));
@@ -110,6 +112,12 @@ async function buildExtension() {
       ...common,
       entryPoints: ['src/options/options.ts'],
       outfile: path.join(outDir, 'options.js'),
+      format: 'esm',
+    },
+    {
+      ...common,
+      entryPoints: ['src/workflows/workflows.ts'],
+      outfile: path.join(outDir, 'workflows.js'),
       format: 'esm',
     },
     {

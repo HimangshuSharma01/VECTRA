@@ -115,8 +115,8 @@ export function buildFallbackChain(
   // Never auto-switch from Gemini/OpenAI/Anthropic to local Ollama unless explicitly listed in fallbackModels!
   if (isProviderConfigured(settings, 'gemini')) {
     if (preferredModelOverride && /flash-lite/i.test(preferredModelOverride)) {
-      push('gemini', 'gemini-3.6-flash', true);
       push('gemini', 'gemini-3.5-flash', true);
+      push('gemini', 'gemini-3.6-flash', true);
       push('gemini', 'gemini-helium', true);
       if (allowHydrogen) {
         push('gemini', 'gemini-4-hydrogen', true);

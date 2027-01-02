@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  consolidateWorkflowSteps,
   createWorkflowMacro,
   estimateMacroTokensSaved,
   hasUnresolvedEmailToken,
+  inferWorkflowName,
   prepareMacroStepForReplay,
   sanitizeActionForMacro,
 } from '../src/shared/macros';
@@ -98,5 +100,33 @@ test('createWorkflowMacro saves resolved recipient emails locally while still bl
       label: 'Typing into "To recipients"...',
     }),
     { type: 'type', label: 'To recipients', text: 'manager@example.com' }
+  );
+});
+
+test('consolidateWorkflowSteps and inferWorkflowName merge whole multi-turn chat into clean workflow', () => {
+  const rawSteps = [
+    { action: { type: 'navigate' as const, url: 'https://mail.google.com/mail/u/0/#inbox' }, label: 'Open Gmail', recordedUrl: 'https://mail.google.com/mail/u/0/#inbox' },
+    { action: { type: 'navigate' as const, url: 'https://mail.google.com/mail/u/0/#inbox' }, label: 'Open Gmail', recordedUrl: 'https://mail.google.com/mail/u/0/#inbox' },
+    { action: { type: 'click' as const, label: 'Compose' }, label: 'Click "Compose"' },
+    { action: { type: 'click' as const, label: 'Compose' }, label: 'Click "Compose"' },
+    { action: { type: 'click' as const, label: 'To recipients' }, label: 'Click "To recipients"' },
+    { action: { type: 'type' as const, label: 'To recipients', text: 'bob@example.com', pressEnter: true }, label: 'Type "bob@example.com" into "To recipients"' },
+    { action: { type: 'type' as const, label: 'Subject', text: 'Draft' }, label: 'Type "Draft" into "Subject"' },
+    { action: { type: 'type' as const, label: 'Subject', text: 'Final Subject' }, label: 'Type "Final Subject" into "Subject"' },
+    { action: { type: 'type' as const, label: 'Message Body', text: 'Completed the work.' }, label: 'Type "Completed the work." into "Message Body"' },
+    { action: { type: 'click' as const, label: 'Send' }, label: 'Click "Send"' },
+  ];
+  const consolidated = consolidateWorkflowSteps(rawSteps);
+  assert.equal(consolidated.length, 6);
+  assert.equal(consolidated[3]?.action.type === 'type' ? consolidated[3].action.text : '', 'Final Subject');
+  assert.equal(consolidated[5]?.action.type === 'click' ? consolidated[5].action.label : '', 'Send');
+
+  assert.equal(
+    inferWorkflowName(consolidated, ['open gmail', 'compose', 'send'], 'mail.google.com'),
+    'Send Email to bob@example.com'
+  );
+  assert.equal(
+    inferWorkflowName(consolidated.slice(0, 5), ['open gmail', 'compose'], 'mail.google.com'),
+    'Compose Email to bob@example.com'
   );
 });

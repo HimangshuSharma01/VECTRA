@@ -18,7 +18,7 @@ import {
 import { extractDetailTargetHints } from '../shared/visual-target';
 import type { ActionExecResult, AgentAction } from '../shared/types';
 import { visualGuide } from './cursor';
-import { resolveTargetElement } from './dom';
+import { getElementLabelScore, resolveTargetElement } from './dom';
 import {
   clearExcalidrawCanvas,
   controlExcalidrawCanvasView,
@@ -43,6 +43,15 @@ import {
   controlGoogleDocsZoom,
   resizeImageInGoogleDocs,
 } from './adapters/docs-media';
+import {
+  canElementScrollInDir,
+  detectPdfPageIndicator,
+  findDrivePreviewFocusTarget,
+  findOverlayScrollContainer,
+  findPrimaryScrollContainer as findBestScrollContainer,
+  isDrivePdfPreviewActive,
+  tryAdvancePdfPage,
+} from './adapters/scroll-helper';
 import {
   CODE_EDITOR_SELECTOR,
   dispatchKeyCombo,
@@ -753,66 +762,8 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
       }
 
       const isHoriz = action.direction === 'left' || action.direction === 'right';
-      const canScrollInDir = (el: Element | Window, dir: string): boolean => {
-        if (el === window) {
-          const se = document.scrollingElement ?? document.documentElement;
-          const maxY = Math.max(0, se.scrollHeight - window.innerHeight);
-          const maxX = Math.max(0, se.scrollWidth - window.innerWidth);
-          if (dir === 'down' || dir === 'bottom') return se.scrollTop < maxY - 2;
-          if (dir === 'up' || dir === 'top') return se.scrollTop > 2;
-          if (dir === 'right') return se.scrollLeft < maxX - 2;
-          if (dir === 'left') return se.scrollLeft > 2;
-          return maxY > 4 || maxX > 4;
-        }
-        const e = el as HTMLElement;
-        const maxY = Math.max(0, e.scrollHeight - e.clientHeight);
-        const maxX = Math.max(0, e.scrollWidth - e.clientWidth);
-        if (dir === 'down' || dir === 'bottom') return e.scrollTop < maxY - 2;
-        if (dir === 'up' || dir === 'top') return e.scrollTop > 2;
-        if (dir === 'right') return e.scrollLeft < maxX - 2;
-        if (dir === 'left') return e.scrollLeft > 2;
-        return maxY > 4 || maxX > 4;
-      };
-
-      const findPrimaryScrollContainer = (dir: string): Element | null => {
-        const prioritySelectors = [
-          '.kix-appview-editor',
-          '.kix-appview-editor-container',
-          '#viewerContainer',
-          '.notion-scroller',
-          '[data-testid="conversation-panel-body"]',
-          '[role="main"]',
-          'main',
-        ];
-        for (const sel of prioritySelectors) {
-          for (const node of Array.from(document.querySelectorAll(sel))) {
-            const r = node.getBoundingClientRect();
-            if (r.width < 180 || r.height < 160 || !canScrollInDir(node, dir)) continue;
-            const st = window.getComputedStyle(node);
-            const ov = isHoriz ? st.overflowX : st.overflowY;
-            if (ov === 'auto' || ov === 'scroll' || ov === 'overlay' || node.matches('.kix-appview-editor')) {
-              return node;
-            }
-          }
-        }
-        let bestEl: Element | null = null;
-        let bestArea = 0;
-        const all = document.querySelectorAll('div, section, main, article, [role="region"], [role="document"]');
-        for (const node of Array.from(all)) {
-          if (node.closest('#vectra-overlay-root, #vectra-annotations-root')) continue;
-          const r = node.getBoundingClientRect();
-          const area = r.width * r.height;
-          if (r.width < 220 || r.height < 180 || area <= bestArea) continue;
-          if (r.bottom <= 0 || r.top >= window.innerHeight || r.right <= 0 || r.left >= window.innerWidth) continue;
-          const st = window.getComputedStyle(node);
-          const ov = isHoriz ? st.overflowX : st.overflowY;
-          if (ov !== 'auto' && ov !== 'scroll' && ov !== 'overlay') continue;
-          if (!canScrollInDir(node, dir)) continue;
-          bestArea = area;
-          bestEl = node;
-        }
-        return bestEl;
-      };
+      const pdfBefore = !isHoriz ? detectPdfPageIndicator() : null;
+      const driveActive = !isHoriz && (pdfBefore !== null || isDrivePdfPreviewActive());
 
       const readPos = (target: Window | Element) => {
         if (target === window) {
@@ -855,7 +806,7 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
       if (explicit) {
         let cur: Element | null = explicit;
         while (cur && cur !== document.body && cur !== document.documentElement) {
-          if (canScrollInDir(cur, action.direction)) {
+          if (canElementScrollInDir(cur, action.direction)) {
             explicitScrollable = cur;
             break;
           }
@@ -863,9 +814,15 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
         }
       }
 
+      // Always prefer an active fullscreen modal / Google Drive PDF preview pane BEFORE window
+      // so we never scroll the hidden Drive file list behind the preview!
+      const overlayScrollable = findOverlayScrollContainer(action.direction, isHoriz);
       const scrollTarget: Window | Element =
         explicitScrollable ??
-        (canScrollInDir(window, action.direction) ? window : (findPrimaryScrollContainer(action.direction) ?? window));
+        overlayScrollable ??
+        (!driveActive && canElementScrollInDir(window, action.direction)
+          ? window
+          : (findBestScrollContainer(action.direction, isHoriz) ?? window));
 
       const before = readPos(scrollTarget);
       applyScroll(scrollTarget, false);
@@ -873,7 +830,7 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
       let after = readPos(scrollTarget);
       let moved = Math.max(Math.abs(after.top - before.top), Math.abs(after.left - before.left));
 
-      if (moved < 4 && canScrollInDir(scrollTarget, action.direction)) {
+      if (moved < 4 && canElementScrollInDir(scrollTarget, action.direction)) {
         applyScroll(scrollTarget, true);
         await new Promise((r) => setTimeout(r, 80));
         after = readPos(scrollTarget);
@@ -881,7 +838,7 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
       }
 
       if (moved < 4 && scrollTarget === window) {
-        const inner = findPrimaryScrollContainer(action.direction);
+        const inner = findBestScrollContainer(action.direction, isHoriz);
         if (inner) {
           const innerBefore = readPos(inner);
           applyScroll(inner, true);
@@ -892,7 +849,9 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
             Math.abs(innerAfter.left - innerBefore.left)
           );
           if (innerMoved >= 4) {
-            return { ok: true, message: `Scrolled ${action.direction} (${Math.round(innerMoved)}px)` };
+            const pdfAfter = !isHoriz ? detectPdfPageIndicator() : null;
+            const pageNote = pdfAfter ? ` (page ${pdfAfter.current} of ${pdfAfter.total})` : '';
+            return { ok: true, message: `Scrolled ${action.direction} (${Math.round(innerMoved)}px)${pageNote}` };
           }
         }
       }
@@ -901,7 +860,8 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
         const hitEl: Element | null =
           scrollTarget instanceof Element
             ? scrollTarget
-            : (document.querySelector('.kix-appview-editor') ??
+            : (findDrivePreviewFocusTarget() ??
+                document.querySelector('.kix-appview-editor') ??
                 document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2));
         if (hitEl) {
           const r = hitEl.getBoundingClientRect();
@@ -922,14 +882,39 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
               clientY: r.top + r.height / 2,
             })
           );
-          await new Promise((res) => setTimeout(res, 140));
+          await new Promise((res) => setTimeout(res, 180));
           after = readPos(scrollTarget);
           moved = Math.max(Math.abs(after.top - before.top), Math.abs(after.left - before.left));
         }
       }
 
       if (moved >= 4) {
-        return { ok: true, message: `Scrolled ${action.direction} (${Math.round(moved)}px)` };
+        const pdfAfter = !isHoriz ? detectPdfPageIndicator() : null;
+        const pageNote = pdfAfter ? ` (page ${pdfAfter.current} of ${pdfAfter.total})` : '';
+        return { ok: true, message: `Scrolled ${action.direction} (${Math.round(moved)}px)${pageNote}` };
+      }
+
+      // Check whether a virtualized PDF viewer (like Google Drive preview) still has more pages!
+      if (!isHoriz && pdfBefore) {
+        const hasMore =
+          action.direction === 'down' || action.direction === 'bottom'
+            ? pdfBefore.current < pdfBefore.total
+            : action.direction === 'up' || action.direction === 'top'
+              ? pdfBefore.current > 1
+              : false;
+        if (hasMore) {
+          const pageStep = await tryAdvancePdfPage(action.direction, pdfBefore);
+          if (pageStep.moved) {
+            return {
+              ok: true,
+              message: `Scrolled PDF ${action.direction} to page ${pageStep.current} of ${pageStep.total}`,
+            };
+          }
+          return {
+            ok: false,
+            message: `PDF is still on page ${pdfBefore.current} of ${pdfBefore.total} (NOT at the end of the file). Click page ${Math.min(pdfBefore.total, pdfBefore.current + 1)} in the left thumbnail strip or inside the PDF viewer first.`,
+          };
+        }
       }
 
       const atTop = (action.direction === 'up' || action.direction === 'top') && after.top <= 2;
@@ -1511,11 +1496,11 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
         visualGuide.highlight(exact, action);
         return { ok: true, message: `Highlighted "${hint.slice(0, 40)}"` };
       }
-      if (action.id === undefined && cleanLabel) {
+      if (cleanLabel) {
         const textMatches = findVisibleTextRects(cleanLabel, 6);
         const inView =
           textMatches.find((m) => m.y >= 0 && m.y + m.h <= window.innerHeight) ?? textMatches[0];
-        if (inView) {
+        if (inView && action.id === undefined) {
           if (inView.y < 0 || inView.y + inView.h > window.innerHeight) {
             window.scrollTo({ top: Math.max(0, window.scrollY + inView.y - window.innerHeight / 3), behavior: 'smooth' });
             await new Promise((r) => setTimeout(r, 250));
@@ -1534,6 +1519,41 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
         x: action.x,
         y: action.y,
       });
+      // Guard across ALL websites: if the caller named a specific target (e.g. "Untitled document"),
+      // NEVER blindly highlight a DIFFERENT labeled button (e.g. "Bulleted list") just because guessed (x, y) landed on it!
+      if (
+        resolved.matchedBy === 'coord' &&
+        cleanLabel &&
+        resolved.element &&
+        resolved.element.tagName !== 'CANVAS' &&
+        resolved.element.tagName !== 'VIDEO' &&
+        resolved.element.tagName !== 'IMG'
+      ) {
+        const altMatches = findVisibleTextRects(cleanLabel, 4);
+        const altInView =
+          altMatches.find((m) => m.y >= 0 && m.y + m.h <= window.innerHeight) ?? altMatches[0];
+        if (altInView) {
+          visualGuide.highlight(altInView, action);
+          return { ok: true, message: `Highlighted "${cleanLabel}"` };
+        }
+        const hitName = (
+          resolved.element.getAttribute('aria-label') ||
+          resolved.element.getAttribute('title') ||
+          resolved.element.getAttribute('data-tooltip') ||
+          ''
+        ).trim();
+        if (hitName && getElementLabelScore(resolved.element, cleanLabel) < 35) {
+          const sem = findSemanticVisualTarget(cleanLabel, searchContext);
+          if (sem) {
+            visualGuide.highlight(sem.rect, action);
+            return { ok: true, message: `Highlighted "${sem.label}"` };
+          }
+          return {
+            ok: false,
+            message: `Refused wrong highlight target: coordinates landed on "${hitName}" instead of "${cleanLabel}". Use the exact element id or visible text.`,
+          };
+        }
+      }
       const elRect = resolved.rect;
       const isHugeMedia =
         action.id === undefined &&
@@ -1639,6 +1659,42 @@ export async function executeContentAction(action: AgentAction): Promise<ActionE
         x: action.x,
         y: action.y,
       });
+      // Guard across ALL websites: if the caller passed a stale/wrong id alongside a real target label
+      // (e.g. "Untitled document"), NEVER fall through to guessed coords sitting on a DIFFERENT labeled button
+      // (e.g. "Bulleted list")! Snap to the real matching input/text/control or refuse honestly.
+      if (
+        resolved.matchedBy === 'coord' &&
+        cleanLabel &&
+        resolved.element &&
+        resolved.element.tagName !== 'CANVAS' &&
+        resolved.element.tagName !== 'VIDEO' &&
+        resolved.element.tagName !== 'IMG'
+      ) {
+        const altMatches = findVisibleTextRects(cleanLabel, 4);
+        const altInView =
+          altMatches.find((m) => m.y >= 0 && m.y + m.h <= window.innerHeight) ?? altMatches[0];
+        if (altInView) {
+          visualGuide.arrow(altInView, action);
+          return { ok: true, message: `Pointed arrow to "${cleanLabel}"` };
+        }
+        const hitName = (
+          resolved.element.getAttribute('aria-label') ||
+          resolved.element.getAttribute('title') ||
+          resolved.element.getAttribute('data-tooltip') ||
+          ''
+        ).trim();
+        if (hitName && getElementLabelScore(resolved.element, cleanLabel) < 35) {
+          const sem = findSemanticVisualTarget(cleanLabel, searchContext);
+          if (sem) {
+            visualGuide.arrow(sem.rect, action);
+            return { ok: true, message: `Pointed arrow to "${sem.label}"` };
+          }
+          return {
+            ok: false,
+            message: `Refused wrong arrow target: coordinates landed on "${hitName}" instead of "${cleanLabel}". Use the exact element id or visible text.`,
+          };
+        }
+      }
       const elRect = resolved.rect;
       const isHugeMedia =
         action.id === undefined &&
